@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 import config
 
 SOURCE = (ROOT / "systems" / "chat.py").read_text()
-METHODS = {"_handle_one_request", "_game_or_video_open", "_open_answer_followup", "managed_display_active", "_player", "_watching_command",
+METHODS = {"_handle_one_request", "_game_or_video_open", "_command_pieces", "_LEADING_NOISE", "_open_answer_followup", "managed_display_active", "_player", "_watching_command",
            "_music", "_music_playing",
            "_plain_words", "_WATCHING_COMMAND", "_PART_WORDS", "_3D_REQUEST", "_show_parts_menu"}
 
@@ -33,6 +33,7 @@ def mini():
     exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(
         name="Mini", bases=[], keywords=[], body=keep, decorator_list=[])], type_ignores=[])), "m", "exec"), ns)
     ns["Mini"].on = _on
+    ns["Mini"]._project_mode = lambda self: False  # the face (2026-12-10: the workbench always needs "Hey BMO")
     m = ns["Mini"]()
     m._JUST_STARTED_SECONDS = 20.0
     m._managed_display_active, m._managed_display_cache_until = False, 0.0
@@ -64,7 +65,8 @@ class WatchingTests(unittest.TestCase):
         for heard in ("Thun away.", "Melee"):
             self.m._handle_one_request(heard)
         self.assertEqual(self.m.answered, [])
-        self.assertEqual(self.m.said, ["I'll answer that once the game or video is off."] * 2)
+        # Two short non-questions: commands he didn't catch (2026-11-28), not questions to put off
+        self.assertEqual(self.m.said, ["Sorry, I didn't catch that. Say pause, play or stop."] * 2)
 
     def test_game_and_video_commands_still_work(self):
         self.m.on(apps=("game-session",), video=True)
@@ -80,7 +82,8 @@ class WatchingTests(unittest.TestCase):
             self.m.said.clear()
             for heard in ("what's the weather?", "what's the weather? Hey Bemo what's the weather?", "what time is it?"):
                 self.m._handle_one_request(heard)
-            self.assertEqual(self.m.said, ["I'll answer that once the game or video is off."] * 3)
+            what = "game" if apps else "movie"
+            self.assertEqual(self.m.said, [f"I'll answer that once the {what} is off."] * 3)
             self.m.said.clear()
             for heard in ("close the game", "stop the show.", "pause", "turn the volume down"):
                 self.m._handle_one_request(heard)
@@ -136,6 +139,22 @@ class WatchingTests(unittest.TestCase):
     def test_closing_clears_the_just_started_time(self):
         self.assertEqual(SOURCE.count("self._watch_started_at = None"), 2)
         self.assertIn("self.supervisor.close_game()\n                self._watch_started_at = None", SOURCE)
+
+
+class FrustratedRetries(unittest.TestCase):
+    """Live 2026-11-30 during Spirited Away: "stop. Hey Bemo, stop the movie." and "No. Stop the movie." were refused."""
+
+    def test_the_command_at_the_end_is_taken(self):
+        m = mini()
+        m.on(video=True)
+        done = []
+        m._handle_local_command = lambda request: (done.append(request) or True) if request.lower() in {
+            "stop the movie", "pause"} else False
+        m._watching_command = lambda request: request.lower() in {"stop the movie", "pause"}
+        for heard in ("stop. Hey Bemo, stop the movie.", "No. Stop the movie.", "Ugh, pause!", "I said pause"):
+            m._handle_one_request(heard)
+        self.assertEqual([d.lower() for d in done], ["stop the movie", "stop the movie", "pause", "pause"])
+        self.assertEqual(m.said, [])  # no refusals
 
 
 if __name__ == "__main__":

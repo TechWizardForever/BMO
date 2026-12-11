@@ -70,6 +70,7 @@ class VoiceEndpointer:
 
     on_audio = None  # callable(raw_bytes, rate, width) or None
     on_speech_start = None  # callable() when a phrase starts: the ear on BMO's face (2026-10-31)
+    stop_waiting = None  # callable() -> True to stop waiting for a phrase to start: a typed message came (2026-12-07)
 
     def reset(self):
         """Forget audio context; call when the microphone was paused."""
@@ -129,7 +130,8 @@ class VoiceEndpointer:
                             self.on_speech_start()
                         except Exception:
                             self.on_speech_start = None
-                elif elapsed >= self.start_timeout_seconds and voiced_run == 0.0:
+                elif voiced_run == 0.0 and (elapsed >= self.start_timeout_seconds
+                                            or (self.stop_waiting is not None and self.stop_waiting())):
                     # Never time out while a voice is just starting.
                     self.last_stats = {"started": False, "peak_voice_prob": round(peak, 2)}
                     return None

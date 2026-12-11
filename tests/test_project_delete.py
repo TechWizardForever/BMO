@@ -117,6 +117,10 @@ class TheList(unittest.TestCase):
         self.manager = make_manager(self.root)
         for name in ("Garden", "Robot Arm", "Shed"):
             self.manager.create_project(name)
+            # The list puts the one worked on last first (workbench W5); made in the same second, they go A to Z.
+            meta = self.manager._read_metadata(self.manager.active_slug)
+            meta["created_at"] = meta["last_opened_at"] = "2026-12-01T10:00:00+00:00"
+            self.manager._write_metadata(self.manager.active_slug, meta)
         self.manager.close_project()
         chat = self.chat = Chat.__new__(Chat)
         chat.project_manager = self.manager
@@ -129,6 +133,13 @@ class TheList(unittest.TestCase):
             self.asked.append((question, settings))
             return self.answer
         chat._confirm_by_voice = confirm
+        # A yes here really deletes: to a stand-in Trash, never the desktop's (2026-12-09: each run left a "garden").
+        real = ProjectManager.trash_project
+        stand_in = lambda path: path.rename(self.root / f"trashed-{path.name}") or True
+        patcher = mock.patch.object(ProjectManager, "trash_project",
+                                    lambda manager, slug, trash=stand_in: real(manager, slug, trash=trash))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.chat._handle_library_command("show my projects")
         self.said.clear()
 
@@ -234,9 +245,10 @@ class TheList(unittest.TestCase):
             self.assertFalse(self.delete(said), said)
         self.assertEqual(self.asked, [])
 
-    def test_without_hey_bmo_it_starts_but_still_takes_the_yes(self):
-        self.assertTrue(self.chat._bare_library_command("delete number 1"))
-        self.assertEqual(len(self.asked), 1)
+    def test_said_without_hey_bmo_it_doesnt_start(self):
+        # 2026-12-10, the owner's call: in the workbench speech always needs "Hey BMO" (a phone was taken as a request).
+        self.assertFalse(self.chat._bare_library_command("delete number 1"))
+        self.assertEqual(self.asked, [])
 
     def test_room_talk_with_the_list_up_doesnt_start_it(self):
         for said in ("I should delete that old garden file sometime soon today", "don't delete number 1", "how do I delete a project"):
@@ -255,7 +267,7 @@ class TheConfirmation(unittest.TestCase):
         chat.speak = spoken.append
         said = iter(heard)
 
-        def listen(source):
+        def listen(source, take_typed=False):
             try:
                 return next(said)
             except StopIteration:

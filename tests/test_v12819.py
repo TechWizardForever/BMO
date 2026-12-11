@@ -19,7 +19,8 @@ CHAT = next(n for n in ast.parse(SRC).body if isinstance(n, ast.ClassDef) and n.
 
 def mini(names, **extra):
     body = [n for n in CHAT.body if isinstance(n, ast.FunctionDef) and n.name in names]
-    ns = {"config": config, "re": re, "logger": types.SimpleNamespace(info=lambda *a, **k: None,
+    from systems.typing_box import Typed
+    ns = {"config": config, "re": re, "Typed": Typed, "logger": types.SimpleNamespace(info=lambda *a, **k: None,
                                                                        warning=lambda *a, **k: None), **extra}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(
         name="Mini", bases=[], keywords=[], body=body, decorator_list=[])], type_ignores=[])), "mini", "exec"), ns)
@@ -66,7 +67,7 @@ class ShortNoTests(unittest.TestCase):
             c.voice_gate = VoiceSessionGate(wake_aliases=config.VOICE_WAKE_ALIASES)
             c.speak = lambda text: None
             replies = iter([reply])
-            c.listen = lambda source: next(replies, None)
+            c.listen = lambda source, take_typed=False: next(replies, None)
             self.assertFalse(c._confirm_by_voice("Switch?", tag="T", target="coding"), reply)
 
 

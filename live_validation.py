@@ -43,8 +43,13 @@ def main():
     parser.add_argument("--image", help="Path to an image used for the Deep Technical Vision live test")
     args = parser.parse_args()
 
+    if config.ENGINE_READY:  # the brains run through BMO's engine layer (2026-12-10): started here if BMO isn't up
+        from systems import engine
+        engine.ensure_running()
     installed = installed_names()
     print("Installed Ollama models:", ", ".join(installed) or "none")
+    # One brain in memory at a time: each is unloaded after its answer (2026-12-09: two 30B brains at once ran this
+    # 28 GB PC out of memory, and this loop kept Main loaded, keep_alive -1, while it loaded the next).
     for profile_name, profile in config.MODEL_PROFILES.items():
         model = profile["model"]
         print(f"\n[{profile_name}] {model}")
@@ -52,8 +57,11 @@ def main():
             model=model,
             stream=False,
             messages=[{"role": "user", "content": "Reply with exactly: BEMO LIVE OK"}],
-            options={"num_predict": 32, "temperature": 0.0, "num_thread": config.OLLAMA_NUM_THREAD},
-            keep_alive=profile.get("keep_alive", config.OLLAMA_KEEP_ALIVE),
+            # A brain that thinks first (Engineering) needs room to finish thinking before it answers.
+            options={"num_predict": 1024 if profile_name in config.SLOW_BRAIN_HEADS_UP else 32, "temperature": 0.0,
+                     "num_thread": config.OLLAMA_NUM_THREAD,
+                     "num_ctx": int(profile.get("num_ctx") or config.OLLAMA_NUM_CTX)},
+            keep_alive=0,
         )
         print(content(response).strip())
 
@@ -76,7 +84,7 @@ def main():
                     "images": [str(image)],
                 }],
                 options={"num_predict": 256, "temperature": 0.0, "num_thread": config.OLLAMA_NUM_THREAD},
-                keep_alive=vision.get("keep_alive", config.OLLAMA_KEEP_ALIVE),
+                keep_alive=0,
             )
             print(f"\n[{profile_name} image test]")
             print(content(response).strip())

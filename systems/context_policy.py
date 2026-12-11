@@ -158,14 +158,22 @@ def direct_specialist_route(query: str, profile: str, images_selected: bool = Fa
     return None
 
 
-def compact_history(messages: list[dict], *, max_messages: int = 32, char_budget: int = 7500, batch: int = 8) -> int:
+def compact_history(messages: list[dict], *, max_messages: int = 32, char_budget: int = 7500, batch: int = 8,
+                    to_messages: int | None = None, to_chars: int | None = None) -> int:
     """Trim whole old message batches only when needed, not every turn.
 
     Caller mutates the list and its parallel ID list together using returned
-    count. Full raw history stays persisted in SQLite.
+    count. Full raw history stays persisted in SQLite. Once over max_messages or
+    char_budget, it trims down to to_messages / to_chars (default: the same), so
+    the next trim, which makes the brain read the whole chat again, is further off.
     """
+    size = lambda: sum(len(str(m.get('content', ''))) for m in messages)
+    if len(messages) <= max_messages and size() <= char_budget:
+        return 0
+    max_messages = max_messages if to_messages is None else min(max_messages, to_messages)
+    char_budget = char_budget if to_chars is None else min(char_budget, to_chars)
     removed = 0
-    while len(messages) > max_messages or sum(len(str(m.get('content', ''))) for m in messages) > char_budget:
+    while len(messages) > max_messages or size() > char_budget:
         if len(messages) <= 2:
             break
         drop = min(max(2, batch), len(messages) - 2)
@@ -218,16 +226,22 @@ def handoff_potential(query: str) -> bool:
     q = str(query or '')
     return bool(needs_engineering(q) or needs_coding(q) or any(regex.search(q) for regex in _EXPLICIT_SPECIALIST.values()) or (IMAGE.search(q) and re.search(r"\b(analy[sz]e|inspect|describe|read|examine)\b", q, re.I)))
 
-def authorize_route(query: str, route: str, *, current_profile: str = 'normal', images_selected: bool = False, hops: int = 0, recent_context: str = '') -> tuple[bool, str]:
+def authorize_route(query: str, route: str, *, current_profile: str = 'normal', images_selected: bool = False, hops: int = 0, recent_context: str = '', project_auto: bool = False) -> tuple[bool, str]:
     """Single gate for ALL LLM-initiated handoffs (tool and ROUTE text).
 
     Ignore model-generated reasons; they are untrusted suggestions. A separate
     deterministic command may explicitly switch profiles outside this path.
+    `project_auto`: project mode with brains on Auto (2026-12-09), where a specialist stays loaded after its answer, so
+    it may hand on to another specialist the request needs, or back to Main; still one switch per turn.
     """
     q = str(query or '')
     label = str(route or '').strip().upper()
-    if current_profile != 'normal' or hops >= 1:
+    if hops >= 1 or (current_profile != 'normal' and not project_auto):
         return False, 'Specialists may not chain additional model switches during the same user turn.'
+    if label == 'MAIN':
+        if project_auto and current_profile != 'normal':
+            return True, 'back to Main in project mode'
+        return False, 'Main is already the active brain, or brains are not on Auto in project mode.'
     if label == 'ENGINEERING':
         return (True, 'engineering task') if needs_engineering(q) else (False, 'User did not request engineering analysis or a calculation.')
     if label == 'HEAVY_CODING':

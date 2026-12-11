@@ -149,7 +149,11 @@ class ClosedProjectTests(unittest.TestCase):
     def test_closing_clears_the_conversation_he_reads(self):
         src = (ROOT / "systems" / "chat.py").read_text()
         start = src.index("project_before = self.project_manager.active_slug")
-        self.assertIn("self.chat_history, self.chat_history_ids = [], []", src[start:start + 400])
+        self.assertIn("self._follow_project()", src[start:start + 400])
+        # With no project open, nothing comes back: the talk is empty (tests/test_project_page.py tries it for real).
+        changed = src[src.index("    def _project_changed(self):"):src.index("    def _follow_project(self):")]
+        self.assertIn("history, ids = [], []", changed)
+        self.assertIn("if slug and store is not None:", changed)
 
     def test_plain_chat_is_not_filed_under_the_project(self):
         c = chat(manager())

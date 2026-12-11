@@ -18,8 +18,13 @@ ROOT = os.environ.get("BEMO_TEST_CODE_ROOT", os.path.dirname(os.path.dirname(os.
 sys.path.insert(0, ROOT)
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+# Its own throwaway data folder when run outside tests/run_all.sh: a row like "my name is Sam" really saves a name
+# (2026-12-06: a run on its own wrote "Sam" into ~/.bemo/memory/user.json).
+os.environ.setdefault("BEMO_DATA_DIR", tempfile.mkdtemp(prefix="bemo-probe-"))
 
 import config  # noqa: E402
+if os.path.realpath(config.DATA_ROOT) == os.path.realpath(os.path.expanduser("~/.bemo")):
+    raise RuntimeError("The command probe would change BMO's real data in ~/.bemo; set BEMO_DATA_DIR to a scratch folder.")
 from loguru import logger  # noqa: E402
 logger.remove()
 from systems import chat as chat_module  # noqa: E402

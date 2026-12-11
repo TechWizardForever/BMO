@@ -184,6 +184,29 @@ class FaceRenderTests(unittest.TestCase):
         self.assertNotEqual(draw(runner.OVER), running)  # the flat crash mouth
         self.assertNotEqual(draw(runner.RUNNING, y=0.2), draw(runner.RUNNING))  # arms up mid-jump
 
+    def test_the_runner_bmos_eyes_match(self):
+        # 2026-12-09: his pixels came out 1 and 2 screen pixels wide, so one eye was thinner than the other: at an odd
+        # multiple of 7 pixels wide, Python's rounding of halves made his right eye 1 px and his left 2.
+        app = smoke.FakeApp()
+        renderer = FaceRenderer(app)
+        game = runner.RunnerGame(None)
+        game.state, game.y = runner.RUNNING, 0.0
+        eye = renderer._BMO_COLORS["K"]
+        for w, h in ((21, 35), (35, 58), (40, 66), (49, 82), (56, 93), (63, 105), (86, 144), (115, 192)):
+            rect = pygame.Rect(200, 150, w, h)
+            app._screen.fill((0, 0, 0))
+            renderer._draw_little_bmo(rect, game, False)
+            rows = [[x for x in range(rect.left - 5, rect.right + 5) if tuple(app._screen.get_at((x, y)))[:3] == eye]
+                    for y in range(rect.top - 5, rect.bottom)]
+            row = next(r for r in rows if r)
+            runs, start = [], row[0]
+            for a, b in zip(row, row[1:] + [None]):
+                if b != a + 1:
+                    runs.append(a - start + 1)
+                    start = b
+            self.assertEqual(len(runs), 2, (w, h))
+            self.assertEqual(runs[0], runs[1], (w, h))
+
     def test_the_libraries_draw_pictures_with_names_or_a_list_and_hold_the_saver_off(self):
         # 2026-10-28: "show my movies" / "show my games" (systems/library.py).
         from systems import library

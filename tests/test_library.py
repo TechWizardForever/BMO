@@ -253,7 +253,7 @@ class ChatTests(unittest.TestCase):
         import config
         videos = Path(tempfile.mkdtemp())
         for n in range(10):
-            touch(videos / f"Movie.Number.{n}.2001.1080p.mkv")
+            touch(videos / "Movies" / f"Movie.Number.{n}.2001.1080p.mkv")
         started = []
         with mock.patch.object(config, "MEDIA_DIRS", [videos]), \
                 mock.patch.object(config, "LIBRARY_STILLS_DIR", Path(tempfile.mkdtemp())), \
@@ -270,7 +270,14 @@ class ChatTests(unittest.TestCase):
         manager = self.chat.project_manager = mock.Mock()
         manager.list_projects.return_value = [{"name": n, "slug": s, "active": s == active}
                                               for n, s in zip(names, slugs)]
-        manager.open_project.side_effect = lambda target: self.opened.append(target) or {"name": target.title()}
+        manager.active_slug = active
+
+        def open_project(target):
+            self.opened.append(target)
+            manager.active_slug = target
+            return {"name": target.title()}
+        manager.open_project.side_effect = open_project
+        manager.close_project.side_effect = lambda: setattr(manager, "active_slug", None)
         self.chat.speak = lambda text, **kw: self.said.append(text)
         self.chat._archive_local_exchange = lambda *a: None
 
@@ -280,38 +287,39 @@ class ChatTests(unittest.TestCase):
         shot = self.chat.library_view.snapshot()
         self.assertEqual((shot["kind"], shot["grid"], shot["total"]), ("projects", False, 3))
         self.assertEqual([t["title"] for t in shot["tiles"]], ["The Arch", "Garden (open)", "Zinc"])
-        self.assertEqual(self.said[-1], "Here are your projects, 3 in all. Say open and a number.")
+        self.assertEqual(self.said[-1], "Project mode, on Garden.")  # 2026-12-09
 
     def test_a_long_project_list_scrolls_up_and_down_without_hey_bmo(self):
         self.projects([f"P{n:02}" for n in range(14)])
         self.chat._handle_library_command("show my projects")
         self.assertIn("scroll down", self.said[-1])
-        self.assertTrue(self.chat._bare_library_command("down"))
+        # 2026-12-10, the owner's call: in the workbench speech always needs "Hey BMO" (a phone was taken as a request).
+        for said in ("down", "up", "never mind", "close"):
+            self.assertFalse(self.chat._bare_library_command(said), said)
+        self.assertTrue(self.chat.library_view.active)
+        self.assertTrue(self.chat._handle_library_command("scroll down"))  # with "Hey BMO" (the gate takes it off)
         self.assertEqual(self.chat.library_view.snapshot()["first"], 11)
-        self.assertTrue(self.chat._bare_library_command("up"))
-        self.assertEqual(self.chat.library_view.snapshot()["first"], 1)
-        self.assertTrue(self.chat._bare_library_command("close"))
-        self.assertFalse(self.chat.library_view.active)
 
-    def test_a_project_opens_by_number_and_the_list_goes(self):
+    def test_a_project_opens_by_number_beside_the_list(self):
+        # The list is the projects screen's sidebar (2026-12-08): it stays, with the opened one picked.
         self.projects(["Arch", "Garden"])
         self.chat._handle_library_command("show my projects")
-        self.assertTrue(self.chat._bare_library_command("open number 2"))
+        self.assertFalse(self.chat._bare_library_command("open number 2"))  # said, it needs "Hey BMO" (2026-12-10)
+        self.assertTrue(self.chat._handle_library_command("open number 2"))
         self.assertEqual(self.opened, ["garden"])
         self.assertEqual(self.said[-1], "Opened Garden.")
-        self.assertFalse(self.chat.library_view.active)
+        self.assertEqual(self.chat.library_view.snapshot()["extra"]["slug"], "garden")
         self.assertEqual(self.played, [])  # never tried as a movie
 
-    def test_opening_or_closing_a_project_by_name_takes_the_stale_list_down(self):
+    def test_the_screen_follows_a_project_opened_or_closed_by_name(self):
         self.projects(["Arch", "Garden"])
         self.chat._handle_library_command("show my projects")
         self.assertFalse(self.chat._handle_library_command("open project garden"))  # left for the project commands
         self.chat._handle_project_command("open project garden")
-        self.assertFalse(self.chat.library_view.active)
-        self.chat._handle_library_command("show my projects")
+        self.assertEqual(self.chat.library_view.snapshot()["extra"]["slug"], "garden")
         self.assertFalse(self.chat._handle_library_command("close project"))
         self.chat._handle_project_command("close project")
-        self.assertFalse(self.chat.library_view.active)
+        self.assertIsNone(self.chat.library_view.snapshot()["extra"]["slug"])
         self.chat.library_view.open("movies", [lib.Item("Ponyo", "movie", "/v/Ponyo.mkv", Path("/p.jpg"))])
         self.chat._handle_project_command("close project")
         self.assertTrue(self.chat.library_view.active)  # a movie list stays up
@@ -323,7 +331,7 @@ class ChatTests(unittest.TestCase):
         self.assertIsNotNone(self.chat.library_view.snapshot())  # the empty list shows too, and "close" works
         self.projects(["Garden"])
         self.chat._handle_library_command("show my projects")
-        self.assertEqual(self.said[-1], "Here's your project. Say open number one to open it.")
+        self.assertEqual(self.said[-1], "Project mode. Click a project, or say open and its number.")
 
     def test_wired_in(self):
         chat = (ROOT / "systems" / "chat.py").read_text()

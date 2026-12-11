@@ -30,7 +30,8 @@ class Clock:
     def __init__(self): self.now=0
     def monotonic(self): self.now += 0.25; return self.now
 clock=Clock()
-ns={'config':config,'State':State,'logger':Logger(),'time':clock,'re':re,'available_ram_gb':lambda:16}
+from systems.typing_box import Typed
+ns={'config':config,'State':State,'logger':Logger(),'time':clock,'re':re,'available_ram_gb':lambda:16,'Typed':Typed}
 exec(compile(ast.fix_missing_locations(ast.Module(body=[mini],type_ignores=[])),'chat-mini','exec'),ns)
 ChatMini=ns['ChatMini']
 
@@ -44,11 +45,14 @@ class Harness(ChatMini):
         self.spoken=[]
         self.switch_calls=[]
         self.state=State.READY
+    def _project_mode(self): return False  # outside project mode (2026-12-09), where every switch asks
+    def _project_brains(self): return None
+    def _handoff_due(self, target): return False  # no project here (2026-12-10)
     @property
     def active_profile(self): return config.MODEL_PROFILES[self.active_profile_name]
     @property
     def active_model(self): return self.active_profile['model']
-    def listen(self,source):
+    def listen(self,source,take_typed=False):
         try: return next(self.responses)
         except StopIteration:
             clock.now += 25

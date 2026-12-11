@@ -16,7 +16,6 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape

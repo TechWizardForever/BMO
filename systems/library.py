@@ -118,11 +118,44 @@ def music_items(folders, covers: Path | None = None) -> list[Item]:
     return [Item(music.title(path), "song", str(path), music.cover_file(path, covers)) for path in music.songs(folders)]
 
 
-def project_items(projects) -> list[Item]:
-    """Every saved project by name (from ProjectManager.list_projects), the open one marked."""
-    items = [Item(str(project.get("name") or project["slug"]) + (" (open)" if project.get("active") else ""),
-                  "project", project["slug"]) for project in projects]
-    return sorted(items, key=lambda item: _sort_key(item.title))
+def _when(at: str | None, now=None) -> str:
+    """'today', 'yesterday', 'Tuesday' within the week, else 'Nov 30'."""
+    from datetime import datetime
+    try:
+        then = datetime.fromisoformat(str(at))
+    except (TypeError, ValueError):
+        return ""
+    then = then.astimezone() if then.tzinfo else then
+    now = now or datetime.now(then.tzinfo)
+    days = (now.date() - then.date()).days
+    if days <= 0:
+        return "today"
+    if days == 1:
+        return "yesterday"
+    if days < 7:
+        return then.strftime("%A")
+    return f"{then.strftime('%b')} {then.day}"
+
+
+def project_items(projects, now=None) -> list[Item]:
+    """Every saved project by name (from ProjectManager.list_projects), the open one marked, the one worked on last
+    first (workbench W5); beside each, its status when it isn't active and when it was last worked on."""
+    from datetime import datetime, timezone
+
+    def worked(project):
+        try:
+            return datetime.fromisoformat(str(project.get("last_worked_at"))).astimezone(timezone.utc)
+        except (TypeError, ValueError):
+            return datetime.min.replace(tzinfo=timezone.utc)
+    items = []
+    by_name = sorted(projects, key=lambda p: _sort_key(str(p.get("name") or p["slug"])))
+    for project in sorted(by_name, key=worked, reverse=True):  # stable: the same time goes A to Z
+        status = project.get("status") or "active"
+        when = _when(project.get("last_worked_at"), now)
+        note = ", ".join(part for part in (status if status != "active" else "", when) if part)
+        items.append(Item(str(project.get("name") or project["slug"]) + (" (open)" if project.get("active") else ""),
+                          "project", project["slug"], data={"note": note} if note else None))
+    return items
 
 
 # --- Stills from the videos ----------------------------------------------------------------------------
@@ -289,7 +322,7 @@ class LibraryView:
                     "extra": dict(self.extra), "carousel": self.carousel,
                     "nearby": [{"number": n + 1, "title": self.items[n].title,
                                 "picture": str(self.items[n].picture) if self.items[n].picture else None} for n in nearby],
-                    "tiles": [{"number": self.top + i + 1, "title": item.title, "kind": item.kind,
+                    "tiles": [{"number": self.top + i + 1, "title": item.title, "kind": item.kind, "key": item.key,
                                "picture": str(item.picture) if item.picture else None, "data": item.data}
                               for i, item in enumerate(page)]}
 
@@ -300,6 +333,9 @@ class LibraryView:
 
 # "open games" / "open the game library" stay the ES-DE game frontend (its app names), and "list games" stays the
 # spoken count, so those two verbs need "my" / "the movies".
+# Project mode's names (2026-12-09), with Whisper's "mood", "mod" and "work bench".
+_WORKBENCH = (r"(?:(?:projects?|productivity|work) (?:mode|mood|mod|modes)|(?:workbench|work bench|work bunch|word bench)"
+              r"(?: mode)?|projects? (?:area|screen|page|view|workspace))")
 _WHAT = (r"(?P<what>movies?|films?|shows?|tv shows?|videos?|movie library|movies and shows|shows and movies|cartoons|"
          r"movie list|games?|game library|gamecube games|video games|game list|projects|project list|project folders?|"
          r"music|music library|songs|song list|my songs|tunes|playlist)")
@@ -321,7 +357,11 @@ _OPEN = re.compile(
     r"(?:play|pick|choose|start|find|lets play) (?:a|some|me a) (?:game|video game)s?|(?:its )?game time|"
     r"(?:show me |tell me )?what games (?:we have|i have|you have|there are|weve got|ive got))|"
     # One "project" only after "my": "show me the project" is the open one.
-    r"(?:show|bring up|pull up|see|let me see|display)(?: me)? (?:my|all my|all of my) (?P<one>project))$")
+    r"(?:show|bring up|pull up|see|let me see|display)(?: me)? (?:my|all my|all of my) (?P<one>project)|"
+    # Project mode by its other names (2026-12-09): "project mode", "open workbench", "the project area".
+    r"(?P<workbench>(?:(?:open|open up|enter|start|go to|go into|get into|switch to|change to|turn on|activate|show|"
+    r"show me|bring up|pull up|take me to|put me in|back to|go back to|lets go to|lets do|time for) )?"
+    r"(?:the |my |your )?" + _WORKBENCH + r"))$")
 _NUMBER_WORDS = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
                  "sixteen seventeen eighteen nineteen twenty").split()
 _ORDINALS = ("zeroth first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth "
@@ -349,7 +389,7 @@ def open_request(text: str) -> str | None:
         return "games"
     if found.group("verb") or found.group("verb2") or found.group("verb3"):
         return "games" if "play" in (found.group("verb"), found.group("verb2"), found.group("verb3")) else "movies"
-    if found.group("one"):
+    if found.group("one") or found.group("workbench"):
         return "projects"
     what = (found.group("what") or found.group("what2") or found.group("opened") or found.group("asked")
             or found.group("mine") or found.group("bare"))
@@ -425,7 +465,10 @@ _CLOSE = re.compile(
     r"^(?:close|hide|exit|quit|leave|dismiss|put away)(?: (?:it|this|that|the|my))?"
     r"(?: (?:list|library|movies|games|carousel|game carousel|shows|movie library|game library|movie list|game list|projects|project list|"
     r"project folders|screen|menu|thing|window|weather alerts?|weather warnings?|alerts?|warnings?|help|help center|help menu|"
-    r"commands|command list|subjects|" + _ON_SCREEN + r"))?(?: away)?$|"
+    r"commands|command list|subjects|" + _WORKBENCH + r"|" + _ON_SCREEN + r"))?(?: away)?$|"
+    # Back to his face from project mode (2026-12-09): the owner calls the face "chat mode".
+    r"^(?:(?:go |switch |change |get )?(?:back )?(?:to )?(?:the )?chat mode|(?:go )?back to (?:chatting|chat)|"
+    r"(?:turn off|end|stop) " + _WORKBENCH + r")$|"
     # "Turn off the weather alerts" means stop them, so turning off isn't a way to close their screen.
     r"^(?:get rid of|take away) (?:the |my )?(?:weather )?(?:alerts?|warnings?)$|"
     # These also mean other things ("turn off the screen", "turn off the sound"), so they name what's showing.

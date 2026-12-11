@@ -88,15 +88,28 @@ def describe(path: Path) -> Video:
     return Video(path, " ".join(title) or name)
 
 
+# Only these folders under Videos hold BMO's movies and shows, the ones "sort my downloads" fills (2026-12-03: a
+# clip the owner exported straight into Videos showed up in the movie menu).
+LIBRARY_FOLDERS = ("movies", "tv shows")
+
+
+def _library_roots(folder: Path) -> list[Path]:
+    if folder.name.lower() in LIBRARY_FOLDERS:
+        return [folder]  # given the Movies or TV Shows folder itself
+    return [child for child in sorted(folder.iterdir()) if child.is_dir() and child.name.lower() in LIBRARY_FOLDERS]
+
+
 def library(folders) -> list[Video]:
+    """The movies and shows in the Movies and TV Shows folders of each folder given; anything else is ignored."""
     found = []
     for folder in folders:
         folder = Path(folder).expanduser()
         if not folder.is_dir():
             continue
-        for path in sorted(folder.rglob("*")):
-            if path.suffix.lower() in VIDEO_TYPES and path.is_file():
-                found.append(describe(path))
+        for root in _library_roots(folder):
+            for path in sorted(root.rglob("*")):
+                if path.suffix.lower() in VIDEO_TYPES and path.is_file():
+                    found.append(describe(path))
     return found
 
 
@@ -449,6 +462,35 @@ _WHAT_ON = re.compile(r"^(?:what(?: is|s) (?:this|playing|on|this playing|on now
                       r"what (?:movie|show|episode|film|cartoon) is (?:this|that|on|playing)|"
                       r"whats this (?:movie|show|episode|film)|what (?:episode|season) (?:is this|am i on|are we on)|"
                       r"which (?:episode|movie|show) is this|whats the name of this (?:movie|show|episode))$")
+
+
+# What Whisper writes for "pause" and "play" over a movie's sound (live 2026-11-28: "Buzz" for "pause", "Today the
+# movie" for "play the movie", both refused). Only while a video is on, and only the two harmless commands.
+_SOUNDS_LIKE_PAUSE = {"buzz", "buzzed", "bus", "paws", "pause it", "pose", "pos", "pas", "pass", "purse", "pours",
+                      "posse", "pals", "paws it", "pose it", "pass it", "paused", "pauses", "pausing", "bars", "boss"}
+_SOUNDS_LIKE_PLAY = {"lay", "clay", "plate", "pray", "blay", "flay", "played", "plays", "plane", "playing", "play it",
+                     "lay it", "pray it", "presume", "assume", "resumed", "resumes", "zoom", "today"}
+_CONTROL_PHRASES = ("pause", "pause the movie", "pause the show", "play", "play the movie", "play the show",
+                    "resume", "resume the movie", "keep going")
+
+
+def sounds_like_control(text: str) -> str | None:
+    """'pause' or 'play' for a short sentence that sounds like one while a video is on, else None."""
+    import difflib
+    from systems.media_phrases import clean
+    said = clean(text)
+    if not said or len(said.split()) > 4:
+        return None
+    if len(set(said.split())) == 1:
+        said = said.split()[0]  # "Buzz Buzz": said twice over the movie
+    if said in _SOUNDS_LIKE_PAUSE:
+        return "pause"
+    if said in _SOUNDS_LIKE_PLAY:
+        return "play"
+    best = max(_CONTROL_PHRASES, key=lambda phrase: difflib.SequenceMatcher(None, said, phrase).ratio())
+    if difflib.SequenceMatcher(None, said, best).ratio() >= 0.75:
+        return "pause" if best.startswith("pause") else "play"
+    return None
 
 
 def what_on_request(text: str) -> bool:

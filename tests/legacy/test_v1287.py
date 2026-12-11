@@ -8,7 +8,7 @@ import threading
 import time
 import types
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(os.environ.get('BEMO_TEST_CODE_ROOT', Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT))
@@ -106,6 +106,8 @@ class TestTurns(unittest.TestCase):
         obj.active_profile_name='normal'
         obj.active_model='qwen3-main:30b'
         obj._runtime_response_class=mode
+        obj._mark_project_read=lambda:None  # no project here (2026-12-10)
+        obj.chat_history=[]
         obj.stop_event=threading.Event()
         obj.interface_settings=types.SimpleNamespace(tts_enabled=tts)
         obj.state=MiniState.RESPONDING
@@ -114,6 +116,8 @@ class TestTurns(unittest.TestCase):
         obj._effective_context=lambda:8192
         obj._keep_alive=lambda:-1
         obj._ollama_options=lambda:{'num_predict':384}
+        obj._for_brain=lambda messages: messages  # Main's prompt goes as it is (2026-12-09)
+        obj._voice_on=lambda: tts  # the face: his speech setting alone (2026-12-09)
         obj._mic_capture_suspended=True
         obj.cancel_turn_event=None  # v1.28.10
         obj.voice_gate=VoiceSessionGate(wake_aliases=config.VOICE_WAKE_ALIASES)
@@ -121,15 +125,17 @@ class TestTurns(unittest.TestCase):
         return obj
 
     def test_version_and_main_prompt(self):
-        self.assertRegex(config.APP_VERSION, r'v1\.(?:28|29|30|31|32|33|34|35)\.\d')
+        self.assertRegex(config.APP_VERSION, r'v1\.(?:28|29|30|31|32|33|34|35|36|37)\.\d')
         prompt=config.MODEL_PROFILES['normal']['system_prompt']
         # v1.28.8 adds the shared grounding rule (no camera/GPS/weather/sensors).
         self.assertLess(len(prompt),2200)  # v1.28.42: + detected capability line (~200 chars)
-        self.assertIn('1-2 sentences',prompt)
+        # 2026-12-10, the owner's call: full answers on ik_llama.cpp, still no rambling.
+        self.assertIn('Answer as fully as the question needs' if config.ENGINE_READY else '1-2 sentences',prompt)
         self.assertIn('BMO from Adventure Time',prompt)
         self.assertNotIn('copilot',prompt.lower())
     def test_existing_specialist_limits(self):
-        self.assertEqual(config.MODEL_PROFILES['coding']['num_predict'],4096)
+        # 8192 on ik_llama.cpp, where Coding's long answers had been cut off at 4096 (2026-12-10).
+        self.assertEqual(config.MODEL_PROFILES['coding']['num_predict'],8192 if config.ENGINE_READY else 4096)
         self.assertEqual(config.MODEL_PROFILES['engineering']['num_predict'],12288)  # no limits on Engineering (2026-11-15)
         self.assertEqual(config.MODEL_PROFILES['deep-vision']['num_predict'],4096)
         self.assertEqual(config.EXECUTION_REQUEST_NUM_PREDICT,192)
@@ -169,13 +175,20 @@ class TestTurns(unittest.TestCase):
         self.assertTrue(ends_in_sentence('Yep!'))
         self.assertFalse(ends_in_sentence('Sentence begins If'))
     def test_short_main_ends_generation_after_two_sentences(self):
-        model=FakeOllama(['Hello there. ','I can help you. ','Here is needless text.'])
-        obj=self.make_chat(model)
-        msg,text,tools=obj._stream_chat_round([{'role':'user','content':'How are you?'}],[])
+        # On Ollama; on ik_llama.cpp how long is Main's call (2026-12-10, the owner's call), only "brief" stops early.
+        with patch.object(config, 'ENGINE_READY', False):
+            model=FakeOllama(['Hello there. ','I can help you. ','Here is needless text.'])
+            obj=self.make_chat(model)
+            msg,text,tools=obj._stream_chat_round([{'role':'user','content':'How are you?'}],[])
         self.assertEqual(text,'Hello there. I can help you.')
         self.assertEqual(model.chunks_consumed,2)
         self.assertEqual(FakeSpeech.instances[-1].items,['Hello there.','I can help you.'])
         self.assertTrue(FakeSpeech.instances[-1].finished)
+        with patch.object(config, 'ENGINE_READY', True):
+            model=FakeOllama(['Hello there. ','I can help you. ','Here is more.'])
+            obj=self.make_chat(model)
+            msg,text,tools=obj._stream_chat_round([{'role':'user','content':'How are you?'}],[])
+        self.assertEqual(text,'Hello there. I can help you. Here is more.')
         self.assertEqual(obj.live_text,text)
         self.assertEqual(msg['content'],text)
     def test_brief_main_one_sentence(self):

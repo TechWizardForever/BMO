@@ -1,0 +1,847 @@
+"""BMO's own engine layer (2026-12-10, the owner's call after the engine benchmark,
+~/BMO-dev-notes/ENGINE_BENCHMARK_2026-12-10.md).
+
+The rest of BMO talks to its brains in Ollama's language, as before. This answers on config.ENGINE_HOST in that
+language and runs ik_llama.cpp's llama-server underneath, one brain at a time, all on this PC. Measured here against
+Ollama: about twice as fast writing in a long chat, a brain loads in seconds instead of ~28 s, and a brain's read
+chat is saved to disk when it unloads and put back when it loads again (0.3 s instead of reading it all again).
+
+- Brains in config.ENGINE_MODELS run here. Their files are Ollama's own (found with /api/show) or listed in the spec.
+- Anything else (downloads, a brain not listed) passes straight through to Ollama, which stays installed. Only one
+  big brain is in memory at a time: loading one here unloads Ollama's, and the other way round.
+- Ollama's options become the server's: num_predict, temperature, top_k, top_p, repeat_penalty, min_p, stop, seed.
+  Images, tool calls and thinking are translated both ways. keep_alive works as in Ollama (0 unloads).
+- Nothing BMO or the owner says is logged: only brains, token counts and times.
+"""
+from __future__ import annotations
+
+import base64
+from datetime import datetime, timedelta, timezone
+import hashlib
+import http.client
+import http.server
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import threading
+import time
+from urllib.parse import urlparse
+
+import config
+
+LOG = logging.getLogger("bemo-engine")
+_SAMPLING = ("temperature", "top_k", "top_p", "min_p", "repeat_penalty", "seed", "presence_penalty",
+             "frequency_penalty")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def keep_alive_seconds(value, default: float) -> float:
+    """Ollama's keep_alive in seconds: 300, "10m", "1h", "-1" or -1 (forever, given as -1), 0 (unload now)."""
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return float(value) if value >= 0 else -1.0
+    text = str(value).strip().lower()
+    for unit, scale in (("ms", 0.001), ("s", 1.0), ("m", 60.0), ("h", 3600.0)):
+        if text.endswith(unit):
+            try:
+                number = float(text[:-len(unit)])
+            except ValueError:
+                break
+            return number * scale if number >= 0 else -1.0
+    try:
+        number = float(text)
+    except ValueError:
+        return default
+    return number if number >= 0 else -1.0
+
+
+def _mime(image_b64: str) -> str:
+    head = base64.b64decode(str(image_b64)[:32] + "=" * (-len(str(image_b64)[:32]) % 4), validate=False)
+    if head.startswith(b"\x89PNG"):
+        return "image/png"
+    if head.startswith(b"GIF8"):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def to_openai_messages(messages) -> list[dict]:
+    """Ollama's chat messages as the server's: pictures as data URLs, tool calls with ids, tool answers matched."""
+    out, waiting = [], []
+    for i, message in enumerate(messages or []):
+        role = str(message.get("role") or "user")
+        content = message.get("content") or ""
+        item: dict = {"role": role}
+        images = message.get("images") or []
+        if images:
+            item["content"] = ([{"type": "text", "text": content}] if content else []) + [
+                {"type": "image_url", "image_url": {"url": f"data:{_mime(image)};base64,{image}"}} for image in images]
+        else:
+            item["content"] = content
+        if role == "assistant" and message.get("tool_calls"):
+            calls = []
+            for k, call in enumerate(message["tool_calls"]):
+                function = call.get("function") or {}
+                arguments = function.get("arguments", {})
+                call_id = f"call_{i}_{k}"
+                waiting.append(call_id)
+                calls.append({"id": call_id, "type": "function", "function": {
+                    "name": function.get("name", ""),
+                    "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments)}})
+            item["tool_calls"] = calls
+        if role == "tool":
+            item["tool_call_id"] = waiting.pop(0) if waiting else f"call_{i}"
+            if message.get("tool_name"):
+                item["name"] = message["tool_name"]
+        out.append(item)
+    return out
+
+
+def parse_parameters(text: str) -> dict:
+    """An Ollama Modelfile's PARAMETER lines (from /api/show) as sampling defaults; stop words are left to the chat
+    format the server reads from the brain's file."""
+    found: dict = {}
+    for line in str(text or "").splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2 or parts[0] not in _SAMPLING:
+            continue
+        try:
+            value = float(parts[1].strip().strip('"'))
+        except ValueError:
+            continue
+        found[parts[0]] = int(value) if parts[0] in ("top_k", "seed") else value
+    return found
+
+
+def to_openai_body(body: dict, defaults: dict, extra: dict | None = None) -> dict:
+    options = dict(defaults)
+    options.update({k: v for k, v in (body.get("options") or {}).items() if v is not None})
+    out = {"messages": to_openai_messages(body.get("messages")), "stream": bool(body.get("stream", True)),
+           "cache_prompt": True}
+    if body.get("stream", True):
+        out["stream_options"] = {"include_usage": True}
+    predict = options.get("num_predict")
+    if predict is not None and int(predict) > 0:
+        out["max_tokens"] = int(predict)
+    for key in _SAMPLING:
+        if key in options:
+            out[key] = options[key]
+    if options.get("stop"):
+        out["stop"] = options["stop"]
+    if body.get("tools"):
+        out["tools"] = body["tools"]
+    if body.get("think") is not None:
+        out["chat_template_kwargs"] = {"enable_thinking": bool(body["think"])}
+    out.update(extra or {})
+    return out
+
+
+def _tool_calls_out(calls) -> list[dict]:
+    out = []
+    for call in calls or []:
+        function = call.get("function") or {}
+        arguments = function.get("arguments") or {}
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments) if arguments.strip() else {}
+            except ValueError:
+                arguments = {}
+        out.append({"function": {"name": function.get("name", ""), "arguments": arguments}})
+    return out
+
+
+def _stats(usage: dict, timings: dict, finish: str | None, started: float, load_seconds: float) -> dict:
+    prompt = usage.get("prompt_tokens")
+    if prompt is None:
+        prompt = int(timings.get("prompt_n") or 0) + int(timings.get("cache_n") or 0)
+    written = usage.get("completion_tokens")
+    if written is None:
+        written = int(timings.get("predicted_n") or 0)
+    return {"done": True, "done_reason": "length" if finish == "length" else "stop",
+            "total_duration": int((time.monotonic() - started) * 1e9), "load_duration": int(load_seconds * 1e9),
+            "prompt_eval_count": int(prompt or 0), "prompt_eval_duration": int(float(timings.get("prompt_ms") or 0) * 1e6),
+            "eval_count": int(written or 0), "eval_duration": int(float(timings.get("predicted_ms") or 0) * 1e6)}
+
+
+def chain_of(body: dict) -> list[str]:
+    """A fingerprint of each step of a request's prompt (instructions and tools first, then each message), so a saved
+    chat can be matched to a new request without keeping any of its words."""
+    head = hashlib.sha256(json.dumps({"tools": body.get("tools") or [], "think": body.get("think")},
+                                     sort_keys=True, default=str).encode()).hexdigest()
+    chain, previous = [], head
+    for message in body.get("messages") or []:
+        previous = hashlib.sha256((previous + json.dumps(message, sort_keys=True, default=str)).encode()).hexdigest()
+        chain.append(previous)
+    return chain
+
+
+def _common(a: list[str], b: list[str]) -> int:
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+class EngineError(RuntimeError):
+    pass
+
+
+class _Loaded:
+    def __init__(self, model: str, spec: dict, ctx: int, port: int, proc: subprocess.Popen, files: dict,
+                 load_seconds: float):
+        self.model, self.spec, self.ctx, self.port, self.proc, self.files = model, spec, ctx, port, proc, files
+        self.load_seconds = load_seconds
+        self.loaded_at = time.monotonic()
+        self.expires_at: float | None = None
+        self.chain: list[str] = []  # the prompt the server holds, as fingerprints
+        self.tokens = 0  # and how many tokens it is
+        self.fresh = True  # nothing read yet: a saved chat may be put back
+
+
+class Engine:
+    """Runs one brain at a time in llama-server, and talks to Ollama for everything else."""
+
+    def __init__(self, *, models: dict | None = None, servers: dict | None = None, ollama_url: str | None = None,
+                 saved_dir: Path | None = None, saved_per_brain: int | None = None, threads: int | None = None,
+                 server_flags: list | None = None, default_keep_alive=None, start_timeout: float = 600.0):
+        self.models = dict(config.ENGINE_MODELS if models is None else models)
+        self.servers = dict(config.ENGINE_SERVERS if servers is None else servers)
+        self.ollama = urlparse(ollama_url or config.OLLAMA_URL)
+        self.saved_dir = Path(saved_dir or config.ENGINE_SAVED_CHATS_DIR)
+        self.saved_per_brain = int(config.ENGINE_SAVED_CHATS_PER_BRAIN if saved_per_brain is None else saved_per_brain)
+        self.threads = int(threads or config.OLLAMA_NUM_THREAD)
+        self.server_flags = list(config.ENGINE_SERVER_FLAGS if server_flags is None else server_flags)
+        self.default_keep_alive = keep_alive_seconds(
+            config.OLLAMA_KEEP_ALIVE if default_keep_alive is None else default_keep_alive, 600.0)
+        self.start_timeout = float(start_timeout)
+        self.lock = threading.RLock()
+        self.idle = threading.Condition(self.lock)
+        self.busy = 0
+        self.loaded: _Loaded | None = None
+        self._files_cache: dict[str, dict] = {}
+        self._stop = threading.Event()
+        self._reaper = threading.Thread(target=self._reap, name="bemo-engine-reaper", daemon=True)
+        self._reaper.start()
+
+    # ---- which brains run here ------------------------------------------------------------------------------
+    def managed(self, model) -> dict | None:
+        name = str(model or "")
+        spec = self.models.get(name) or self.models.get(name.removesuffix(":latest"))
+        if spec is None or not Path(self.servers.get(spec.get("server", "ik"), "")).exists():
+            return None
+        return spec
+
+    def _files(self, model: str, spec: dict) -> dict:
+        """The brain's file, its picture reader if it has one, and its sampling defaults."""
+        if model in self._files_cache:
+            return self._files_cache[model]
+        if spec.get("files"):
+            paths = [Path(p) for p in spec["files"]]
+            found = {"model": paths[0], "mmproj": paths[1] if len(paths) > 1 else None, "defaults": {}}
+        else:
+            found = self._ollama_files(model)
+        found["defaults"] = {**found["defaults"], **(spec.get("sampling") or {})}
+        for key in ("model", "mmproj"):
+            if found[key] is not None and not found[key].exists():
+                raise EngineError(f"The file for {model} is missing: {found[key]}")
+        self._files_cache[model] = found
+        return found
+
+    def _ollama_files(self, model: str) -> dict:
+        """Where Ollama keeps a brain's file (and picture reader) and its sampling defaults. Remembered on disk, so a
+        brain still loads while Ollama is restarting (2026-12-10: it was, once, and the engine had no answer)."""
+        memo = self.saved_dir.parent / "brain-files.json"
+        try:
+            known = json.loads(memo.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            known = {}
+        try:
+            shown = self._ollama_json("POST", "/api/show", {"model": model})
+        except (OSError, EngineError, ValueError):
+            shown = None
+        if shown is not None:
+            froms = [line.split(None, 1)[1].strip() for line in str(shown.get("modelfile", "")).splitlines()
+                     if line.startswith("FROM ") and len(line.split(None, 1)) == 2]
+            if froms:
+                known[model] = {"files": froms, "defaults": parse_parameters(shown.get("parameters", ""))}
+                try:
+                    memo.parent.mkdir(parents=True, exist_ok=True)
+                    memo.write_text(json.dumps(known, indent=1), encoding="utf-8")
+                except OSError:
+                    pass
+        entry = known.get(model)
+        if not entry:
+            raise EngineError(f"BMO doesn't know where {model}'s file is, and Ollama isn't answering")
+        files = [Path(f) for f in entry["files"]]
+        return {"model": files[0], "mmproj": files[1] if len(files) > 1 else None,
+                "defaults": dict(entry.get("defaults") or {})}
+
+    # ---- Ollama, for everything else --------------------------------------------------------------------------
+    def _ollama_conn(self, timeout=3600):
+        return http.client.HTTPConnection(self.ollama.hostname or "127.0.0.1", self.ollama.port or 11434,
+                                          timeout=timeout)
+
+    def _ollama_json(self, method: str, path: str, body: dict | None = None, timeout: float = 60) -> dict:
+        conn = self._ollama_conn(timeout)
+        try:
+            conn.request(method, path, body=json.dumps(body) if body is not None else None,
+                         headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            data = response.read()
+            if response.status >= 400:
+                raise EngineError(f"Ollama {path}: {response.status}")
+            return json.loads(data or b"{}")
+        finally:
+            conn.close()
+
+    def ollama_loaded(self) -> list[str]:
+        try:
+            return [m.get("name") or m.get("model") for m in self._ollama_json("GET", "/api/ps").get("models", [])]
+        except Exception:
+            return []
+
+    def _unload_ollama(self) -> None:
+        """One big brain in memory at a time: Ollama's goes before one loads here."""
+        names = self.ollama_loaded()
+        for name in names:
+            try:
+                self._ollama_json("POST", "/api/generate", {"model": name, "keep_alive": 0})
+            except Exception:
+                LOG.warning("Could not ask Ollama to unload %s", name)
+        deadline = time.monotonic() + 30
+        while names and self.ollama_loaded() and time.monotonic() < deadline:
+            time.sleep(0.25)
+
+    # ---- loading and unloading --------------------------------------------------------------------------------
+    def ensure(self, model: str, ctx: int = 0) -> _Loaded:
+        """The brain loaded here (with at least `ctx`), loading it and unloading any other first."""
+        spec = self.managed(model)
+        if spec is None:
+            raise EngineError(f"{model} doesn't run here")
+        want = max(int(spec.get("ctx") or 0), int(ctx or 0), 2048)
+        with self.lock:
+            current = self.loaded
+            if current and current.model == model and current.ctx >= want and current.proc.poll() is None:
+                return current
+            while self.busy:
+                self.idle.wait(timeout=5)
+            if self.loaded:
+                self._unload_locked("another brain" if self.loaded.model != model else "more room")
+            self._unload_ollama()
+            self.loaded = self._start(model, spec, want)
+            return self.loaded
+
+    def _start(self, model: str, spec: dict, ctx: int) -> _Loaded:
+        files = self._files(model, spec)
+        port = _free_port()  # a new port each time: ik_llama.cpp can't reuse one for a minute after closing it
+        self.saved_dir.mkdir(parents=True, exist_ok=True)
+        command = [str(self.servers[spec.get("server", "ik")]), "--host", "127.0.0.1", "--port", str(port),
+                   "-m", str(files["model"]), "-c", str(ctx), "-t", str(self.threads), *self.server_flags,
+                   "--slot-save-path", str(self.saved_dir)]
+        if files["mmproj"] is not None:
+            command += ["--mmproj", str(files["mmproj"])]
+        command += [str(flag) for flag in spec.get("flags", [])]
+        started = time.monotonic()
+        # Its own output stays out of BMO's logs (the server can print what it reads), and it runs in BMO's private
+        # data folder, so nothing it writes lands beside BMO's code.
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True, cwd=str(self.saved_dir.parent))
+        while time.monotonic() - started < self.start_timeout:
+            if proc.poll() is not None:
+                raise EngineError(f"{model} didn't start (the server stopped with code {proc.returncode})")
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                conn.request("GET", "/health")
+                ready = conn.getresponse().status == 200
+                conn.close()
+                if ready:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.25)
+        else:
+            self._kill(proc)
+            raise EngineError(f"{model} didn't start in {self.start_timeout:.0f} s")
+        seconds = time.monotonic() - started
+        LOG.info("ENGINE loaded %s (%d tokens of room) in %.1fs", model, ctx, seconds)
+        return _Loaded(model, spec, ctx, port, proc, files, seconds)
+
+    @staticmethod
+    def _kill(proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+
+    def unload(self, model: str | None = None, reason: str = "asked") -> bool:
+        with self.lock:
+            if not self.loaded or (model and self.loaded.model != model):
+                return False
+            while self.busy:
+                self.idle.wait(timeout=5)
+            if self.loaded:
+                self._unload_locked(reason)
+            return True
+
+    def _unload_locked(self, reason: str) -> None:
+        loaded, self.loaded = self.loaded, None
+        if loaded is None:
+            return
+        if loaded.proc.poll() is None and loaded.chain:
+            self._save(loaded)
+        self._kill(loaded.proc)
+        LOG.info("ENGINE unloaded %s (%s)", loaded.model, reason)
+
+    def close(self) -> None:
+        self._stop.set()
+        with self.lock:
+            if self.loaded:
+                self._unload_locked("BMO stopped")
+
+    def _reap(self) -> None:
+        while not self._stop.wait(2.0):
+            with self.lock:
+                loaded = self.loaded
+                if loaded and loaded.proc.poll() is not None:
+                    LOG.warning("ENGINE %s stopped by itself (code %s)", loaded.model, loaded.proc.returncode)
+                    self.loaded = None
+                elif (loaded and not self.busy and loaded.expires_at is not None
+                      and time.monotonic() >= loaded.expires_at):
+                    self._unload_locked("kept long enough")
+
+    # ---- saved chats ------------------------------------------------------------------------------------------
+    def _slug(self, model: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "-", model.lower()).strip("-")
+
+    def _save(self, loaded: _Loaded) -> None:
+        """The prompt the brain has read, saved to disk, so it needn't read it again when it next loads."""
+        name = f"{self._slug(loaded.model)}-{loaded.chain[-1][:16]}.bin"
+        try:
+            started = time.monotonic()
+            reply = self._server_json(loaded, "POST", "/slots/0?action=save", {"filename": name}, timeout=120)
+            tokens = int(reply.get("n_saved") or 0)
+            if tokens < int(getattr(config, "ENGINE_SAVE_MIN_TOKENS", 256)):  # a few words: quicker to read again
+                self._remove_saved(self.saved_dir / name)
+                return
+            (self.saved_dir / (name + ".json")).write_text(json.dumps(
+                {"model": loaded.model, "chain": loaded.chain, "tokens": tokens, "saved_at": _now()}), encoding="utf-8")
+            for part in self.saved_dir.glob(name + "*"):  # ik_llama.cpp adds .tokens.json and .checkpoints: the chat too
+                os.chmod(part, 0o600)
+            LOG.info("ENGINE saved %s's read chat: %d tokens in %.2fs", loaded.model, tokens, time.monotonic() - started)
+        except Exception as exc:
+            LOG.warning("ENGINE couldn't save %s's read chat: %s", loaded.model, type(exc).__name__)
+            return
+        self._prune(loaded.model)
+
+    def _saved(self, model: str) -> list[tuple[Path, dict]]:
+        found = []
+        for side in self.saved_dir.glob(f"{self._slug(model)}-*.bin.json"):
+            try:
+                meta = json.loads(side.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if meta.get("model") == model and side.with_suffix("").exists():
+                found.append((side.with_suffix(""), meta))
+        return sorted(found, key=lambda item: item[1].get("saved_at", ""), reverse=True)
+
+    def _prune(self, model: str) -> None:
+        """Only the newest few saved chats per brain are kept (they're BMO's own working files, 0.05 MB a token)."""
+        for path, _meta in self._saved(model)[self.saved_per_brain:]:
+            self._remove_saved(path)
+
+    @staticmethod
+    def _remove_saved(path: Path) -> None:
+        """A saved chat and every file beside it that's part of it (.json here; .tokens.json, .checkpoints from
+        ik_llama.cpp)."""
+        for part in list(path.parent.glob(path.name + "*")):
+            try:
+                part.unlink()
+            except FileNotFoundError:
+                pass
+
+    def _restore(self, loaded: _Loaded, chain: list[str]) -> None:
+        best, best_n = None, 0
+        for path, meta in self._saved(loaded.model):
+            n = _common(chain, meta.get("chain") or [])
+            if n > best_n:
+                best, best_n = (path, meta), n
+        if best is None:
+            return
+        try:
+            started = time.monotonic()
+            reply = self._server_json(loaded, "POST", "/slots/0?action=restore", {"filename": best[0].name},
+                                      timeout=120)
+            LOG.info("ENGINE put back %s's saved chat: %s tokens in %.2fs (%d of %d steps match)", loaded.model,
+                     reply.get("n_restored"), time.monotonic() - started, best_n, len(chain))
+        except Exception as exc:
+            LOG.warning("ENGINE couldn't put back %s's saved chat: %s", loaded.model, type(exc).__name__)
+
+    def _server_json(self, loaded: _Loaded, method: str, path: str, body: dict | None = None, timeout=60) -> dict:
+        conn = http.client.HTTPConnection("127.0.0.1", loaded.port, timeout=timeout)
+        try:
+            conn.request(method, path, body=json.dumps(body) if body is not None else None,
+                         headers={"Content-Type": "application/json"})
+            return json.loads(conn.getresponse().read() or b"{}")
+        finally:
+            conn.close()
+
+    # ---- a request --------------------------------------------------------------------------------------------
+    def begin(self, model: str, body: dict) -> _Loaded:
+        """The brain ready for this request (loaded, its saved chat put back if it just loaded), counted as busy."""
+        ctx = int((body.get("options") or {}).get("num_ctx") or 0)
+        loaded = self.ensure(model, ctx)
+        with self.lock:
+            self.busy += 1
+        chain = chain_of(body)
+        if loaded.fresh:
+            loaded.fresh = False
+            self._restore(loaded, chain)
+        elif (loaded.chain and loaded.tokens >= int(getattr(config, "ENGINE_SAVE_MIN_TOKENS", 256))
+              and _common(chain, loaded.chain) < len(loaded.chain)):
+            # Something else (a warm-up, a tidy-up's slice, another chat) is about to take the brain's place in it: the
+            # chat it holds is saved first, so it can come back after an unload (2026-12-10: the Supervisor's standby
+            # warm-up left only itself to save). A chat that carries on shares its whole start, and isn't saved.
+            self._save(loaded)
+        return loaded
+
+    def end(self, loaded: _Loaded, body: dict, completed: bool, tokens: int = 0) -> None:
+        keep = keep_alive_seconds(body.get("keep_alive"), self.default_keep_alive)
+        with self.lock:
+            self.busy = max(0, self.busy - 1)
+            if completed:
+                loaded.chain = chain_of(body)
+                loaded.tokens = int(tokens or 0)
+            loaded.expires_at = None if keep < 0 else time.monotonic() + keep
+            self.idle.notify_all()
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    engine: Engine
+    protocol_version = "HTTP/1.0"  # a streamed answer ends when the connection closes, as BMO reads it
+
+    def log_message(self, format, *args):  # noqa: A002 - no request lines (or words) in the logs
+        return
+
+    # ---- plumbing ---------------------------------------------------------------------------------------------
+    def _body(self) -> bytes:
+        return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+
+    def _send_json(self, data: dict, status: int = 200) -> None:
+        raw = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _proxy(self, method: str, raw: bytes | None) -> None:
+        """Straight through to Ollama, streamed."""
+        conn = self.engine._ollama_conn()
+        try:
+            headers = {"Content-Type": self.headers.get("Content-Type", "application/json")}
+            conn.request(method, self.path, body=raw, headers=headers)
+            response = conn.getresponse()
+            self.send_response(response.status)
+            self.send_header("Content-Type", response.getheader("Content-Type", "application/json"))
+            self.end_headers()
+            while True:
+                chunk = response.read1(65536) if hasattr(response, "read1") else response.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except OSError as exc:
+            try:
+                self._send_json({"error": f"Ollama isn't answering: {type(exc).__name__}"}, 502)
+            except OSError:
+                pass
+        finally:
+            conn.close()
+
+    # ---- routes -----------------------------------------------------------------------------------------------
+    def do_GET(self):  # noqa: N802
+        if self.path.startswith("/api/ps"):
+            return self._ps()
+        if self.path.startswith("/api/tags"):
+            return self._tags()
+        return self._proxy("GET", None)
+
+    def do_HEAD(self):  # noqa: N802
+        self.send_response(200)
+        self.end_headers()
+
+    def do_DELETE(self):  # noqa: N802
+        return self._proxy("DELETE", self._body())
+
+    def do_POST(self):  # noqa: N802
+        try:
+            return self._post()
+        except (BrokenPipeError, ConnectionResetError):
+            return None
+        except Exception as exc:  # an error answer, never a dropped connection (and never the request's words)
+            LOG.exception("ENGINE request failed: %s", type(exc).__name__)
+            try:
+                self._send_json({"error": f"BMO's engine couldn't answer: {type(exc).__name__}"}, 500)
+            except OSError:
+                pass
+            return None
+
+    def _post(self):
+        raw = self._body()
+        path = self.path.split("?", 1)[0]
+        try:
+            body = json.loads(raw or b"{}")
+        except ValueError:
+            body = {}
+        model = body.get("model") or body.get("name")
+        if path in ("/api/chat", "/api/generate", "/api/show") and self.engine.managed(model) is None:
+            if path != "/api/show":
+                self.engine.unload(reason="an Ollama brain")  # one big brain in memory at a time
+            return self._proxy("POST", raw)
+        if path == "/api/show":
+            return self._show(model)
+        if path == "/api/chat":
+            return self._chat(model, body)
+        if path == "/api/generate":
+            return self._generate(model, body)
+        return self._proxy("POST", raw)
+
+    def _ps(self):
+        models = []
+        loaded = self.engine.loaded
+        if loaded:
+            expires = (datetime.now(timezone.utc) + timedelta(seconds=loaded.expires_at - time.monotonic())
+                       if loaded.expires_at else datetime.now(timezone.utc) + timedelta(days=3650))
+            models.append({"name": loaded.model, "model": loaded.model, "size": loaded.files["model"].stat().st_size,
+                           "digest": "", "details": {"format": "gguf"}, "expires_at": expires.isoformat(),
+                           "size_vram": 0, "context_length": loaded.ctx})
+        try:
+            models += self.engine._ollama_json("GET", "/api/ps").get("models", [])
+        except Exception:
+            pass
+        self._send_json({"models": models})
+
+    def _tags(self):
+        try:
+            tags = self.engine._ollama_json("GET", "/api/tags")
+        except Exception:
+            tags = {"models": []}
+        names = {m.get("name") for m in tags.get("models", [])}
+        for name, spec in self.engine.models.items():
+            if name not in names and spec.get("files") and self.engine.managed(name):
+                path = Path(spec["files"][0])
+                tags.setdefault("models", []).append({"name": name, "model": name, "modified_at": _now(),
+                                                      "size": path.stat().st_size, "digest": "", "details": {}})
+        self._send_json(tags)
+
+    def _show(self, model):
+        spec = self.engine.managed(model)
+        if not spec.get("files"):
+            return self._proxy("POST", json.dumps({"model": model}).encode())
+        files = spec["files"]
+        self._send_json({"modelfile": "\n".join(f"FROM {f}" for f in files), "parameters": "", "template": "",
+                         "details": {"format": "gguf"}, "model_info": {},
+                         "capabilities": ["completion"] + (["vision"] if len(files) > 1 else [])})
+
+    def _load_or_unload(self, model, body, *, generate: bool):
+        keep = keep_alive_seconds(body.get("keep_alive"), self.engine.default_keep_alive)
+        if keep == 0:
+            self.engine.unload(model, reason="asked")
+            reason = "unload"
+        else:
+            loaded = self.engine.ensure(model, int((body.get("options") or {}).get("num_ctx") or 0))
+            loaded.expires_at = None if keep < 0 else time.monotonic() + keep
+            reason = "load"
+        reply = {"model": model, "created_at": _now(), "done": True, "done_reason": reason}
+        reply.update({"response": ""} if generate else {"message": {"role": "assistant", "content": ""}})
+        self._send_json(reply)
+
+    def _generate(self, model, body):
+        if not body.get("prompt") and not body.get("images"):
+            return self._load_or_unload(model, body, generate=True)
+        chat = dict(body, messages=([{"role": "system", "content": body["system"]}] if body.get("system") else [])
+                    + [{"role": "user", "content": body.get("prompt", ""), "images": body.get("images") or []}])
+        return self._chat(model, chat, generate=True)
+
+    def _chat(self, model, body, *, generate: bool = False):
+        if not body.get("messages"):
+            return self._load_or_unload(model, body, generate=False)
+        engine = self.engine
+        started = time.monotonic()
+        try:
+            loaded = engine.begin(model, body)
+        except EngineError as exc:
+            LOG.warning("ENGINE %s", exc)
+            if not (engine.managed(model) or {}).get("files"):  # Ollama has this brain too: it answers instead
+                LOG.warning("ENGINE %s goes to Ollama this time", model)
+                return self._proxy("POST", json.dumps(dict(body, model=model)).encode())
+            return self._send_json({"error": str(exc)}, 500)
+        load_seconds = loaded.load_seconds if time.monotonic() - loaded.loaded_at < 2 else 0.0
+        spec_flags = loaded.spec.get("request", {})
+        upstream = to_openai_body(body, loaded.files["defaults"], spec_flags)
+        completed, tokens = False, 0
+        conn = http.client.HTTPConnection("127.0.0.1", loaded.port, timeout=3600)
+        try:
+            conn.request("POST", "/v1/chat/completions", body=json.dumps(upstream),
+                         headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            if response.status >= 400:
+                detail = response.read()[:300].decode("utf-8", "replace")
+                LOG.warning("ENGINE %s answered %s", model, response.status)
+                return self._send_json({"error": f"the brain couldn't answer ({response.status}): {detail}"}, 500)
+            if upstream["stream"]:
+                completed, tokens = self._relay_stream(model, response, started, load_seconds, generate)
+            else:
+                reply = json.loads(response.read() or b"{}")
+                completed = True
+                out = self._ollama_reply(model, reply, started, load_seconds, generate)
+                tokens = out["prompt_eval_count"] + out["eval_count"]
+                self._send_json(out)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # BMO hung up (the owner spoke): closing the connection below stops the brain
+        finally:
+            conn.close()
+            engine.end(loaded, body, completed, tokens)
+
+    @staticmethod
+    def _message(content: str, thinking: str = "", calls=None, generate: bool = False) -> dict:
+        if generate:
+            out = {"response": content}
+            if thinking:
+                out["thinking"] = thinking
+            return out
+        message = {"role": "assistant", "content": content}
+        if thinking:
+            message["thinking"] = thinking
+        if calls:
+            message["tool_calls"] = calls
+        return {"message": message}
+
+    def _ollama_reply(self, model, reply, started, load_seconds, generate) -> dict:
+        choice = (reply.get("choices") or [{}])[0]
+        message = choice.get("message") or {}
+        out = {"model": model, "created_at": _now()}
+        out.update(self._message(message.get("content") or "", message.get("reasoning_content") or "",
+                                 _tool_calls_out(message.get("tool_calls")), generate))
+        out.update(_stats(reply.get("usage") or {}, reply.get("timings") or {}, choice.get("finish_reason"), started,
+                          load_seconds))
+        return out
+
+    def _relay_stream(self, model, response, started, load_seconds, generate) -> bool:
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.end_headers()
+        calls: dict[int, dict] = {}
+        usage, timings, finish = {}, {}, None
+
+        def emit(data: dict) -> None:
+            self.wfile.write((json.dumps(data) + "\n").encode())
+            self.wfile.flush()
+
+        for raw in response:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            line = line[5:].strip()
+            if line == "[DONE]":
+                break
+            try:
+                chunk = json.loads(line)
+            except ValueError:
+                continue
+            usage = chunk.get("usage") or usage
+            timings = chunk.get("timings") or timings
+            for choice in chunk.get("choices") or []:
+                delta = choice.get("delta") or {}
+                text, thought = delta.get("content") or "", delta.get("reasoning_content") or ""
+                if text or thought:
+                    emit({"model": model, "created_at": _now(), "done": False,
+                          **self._message(text, thought, generate=generate)})
+                for call in delta.get("tool_calls") or []:
+                    slot = calls.setdefault(int(call.get("index", len(calls))), {"name": "", "arguments": ""})
+                    function = call.get("function") or {}
+                    slot["name"] = slot["name"] or function.get("name") or ""
+                    slot["arguments"] += function.get("arguments") or ""
+                finish = choice.get("finish_reason") or finish
+        if calls:
+            emit({"model": model, "created_at": _now(), "done": False, **self._message(
+                "", calls=_tool_calls_out([{"function": calls[k]} for k in sorted(calls)]), generate=generate)})
+        final = {"model": model, "created_at": _now(), **self._message("", generate=generate)}
+        final.update(_stats(usage, timings, finish, started, load_seconds))
+        emit(final)
+        return True, final["prompt_eval_count"] + final["eval_count"]
+
+
+class _Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def serve(engine: Engine | None = None, host: str | None = None) -> tuple[_Server, Engine]:
+    """Starts the engine's address in a thread; (server, engine). Raises OSError if the address is taken."""
+    engine = engine or Engine()
+    address = urlparse("http://" + str(host or config.ENGINE_HOST).removeprefix("http://"))
+    handler = type("Handler", (_Handler,), {"engine": engine})
+    server = _Server((address.hostname or "127.0.0.1", 11435 if address.port is None else address.port), handler)
+    threading.Thread(target=server.serve_forever, name="bemo-engine", daemon=True).start()
+    LOG.info("ENGINE answering on %s:%s", address.hostname, address.port)
+    return server, engine
+
+
+def answering(host: str | None = None, timeout: float = 1.0) -> bool:
+    address = urlparse("http://" + str(host or config.ENGINE_HOST).removeprefix("http://"))
+    try:
+        with socket.create_connection((address.hostname or "127.0.0.1", 11435 if address.port is None else address.port),
+                                      timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+_RUNNING: tuple | None = None
+
+
+def ensure_running() -> bool:
+    """The engine answering on config.ENGINE_HOST: started here unless something (the Supervisor) already is."""
+    global _RUNNING
+    if not getattr(config, "ENGINE_READY", False):
+        return False
+    if _RUNNING or answering():
+        return True
+    try:
+        _RUNNING = serve()
+    except OSError:
+        return answering()
+    return True
+
+
+def stop_running() -> None:
+    global _RUNNING
+    if _RUNNING:
+        server, engine = _RUNNING
+        _RUNNING = None
+        engine.close()
+        server.shutdown()
+        server.server_close()

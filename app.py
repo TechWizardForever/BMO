@@ -8,16 +8,30 @@ import pygame
 from pygame import K_ESCAPE, K_F11
 
 import config
-from systems.chat import Chat
+from systems.chat import Chat, State
 from systems.display import DisplayManager
 from systems.pointer import PointerHider
 from systems.render import FaceRenderer
+from systems.typing_box import TypingBox
 
 
 # The install screen's keys (systems/first_boot.py). Space works as Enter for a one-handed setup.
 SETUP_KEYS = {pygame.K_RETURN: "enter", pygame.K_KP_ENTER: "enter", pygame.K_SPACE: "enter", pygame.K_s: "skip",
               pygame.K_y: "yes", pygame.K_n: "no", pygame.K_UP: "up", pygame.K_DOWN: "down",
               **{getattr(pygame, f"K_{n}"): str(n) for n in range(1, 10)}}
+
+
+def _clipboard_text():
+    """The clipboard's text for pasting into the typing box ("" when there's none)."""
+    try:
+        if not pygame.scrap.get_init():
+            pygame.scrap.init()
+        raw = pygame.scrap.get(pygame.SCRAP_TEXT)
+    except Exception:
+        return ""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    return str(raw or "").replace("\x00", "")
 
 
 class App:
@@ -34,6 +48,8 @@ class App:
         self.viewport_rect = pygame.Rect(0, 0, self.SCREEN_WIDTH, self.SCREEN_HEIGHT)
         self.face_renderer = None
         self.chat = None
+        self.typing_box = None  # typing to BMO (systems/typing_box.py)
+        self._key_repeat_on = False
         self._gamepads = {}  # opened so the runner game and the install screen can read them
         self._display_generation = -1
         self.display_manager = DisplayManager(
@@ -107,8 +123,89 @@ class App:
         self._apply_display_state(force=True)
         self.face_renderer = FaceRenderer(self)
         self.chat = Chat(display_manager=self.display_manager)
+        self.typing_box = TypingBox(self.chat.submit_typed, hide_after=config.TYPING_BOX_HIDE_SECONDS,
+                                    paste=_clipboard_text)
         self._running = True
         return True
+
+    def _type(self, event):
+        """A key for the typing box; True when the box took it, so it isn't also Esc's or Backspace's old job."""
+        box = self.typing_box
+        if box is None or self.chat is None:
+            return False
+        if self.chat.typing_locked() and event.key not in (K_ESCAPE, K_F11):
+            return True  # BMO is tidying up a full chat: nothing typed until he's done (2026-12-09)
+        busy = self.chat.state in (State.THINKING, State.RESPONDING, State.TALKING)
+        game_keys = self.face_renderer.game_keys() if self.face_renderer else ()
+        taken = box.key(event.key, getattr(event, "mod", 0), getattr(event, "unicode", ""), busy=busy,
+                        game_keys=game_keys)
+        self._match_key_repeat()
+        return taken
+
+    def _click(self, pos):
+        """A left click on what the screen drew there (the projects sidebar, 2026-12-08); True when it was something."""
+        if self.face_renderer is None or self.chat is None:
+            return False
+        viewport = getattr(self, "viewport_rect", None)
+        if viewport is not None:
+            pos = (pos[0] - viewport.left, pos[1] - viewport.top)
+        action = self.face_renderer.click_target(pos)
+        menu_was_open = getattr(self.face_renderer, "brain_menu_open", False)
+        self.face_renderer.brain_menu_open = False  # any click closes the brain menu (2026-12-09)
+        if action is None:
+            return menu_was_open
+        if action[0] == "brain_menu":
+            self.face_renderer.brain_menu_open = not menu_was_open
+        elif action[0] == "brain":
+            self.chat.submit_brain(action[1])
+        elif action[0] == "brains":
+            self.chat.set_project_brains(action[1])
+        elif action[0] == "voice":
+            self.chat.set_project_voice(action[1])
+        elif action[0] == "unattach":
+            self.chat.unattach(action[1])
+        elif action[0] == "notes":
+            self.chat.show_notes()
+        elif action[0] == "talk_bar":
+            from systems import project_screen
+            self._dragging_talk = True  # held down: the chat follows the mouse until it's let go
+            project_screen.drag_talk(self.face_renderer, pos[1])
+        elif action[0] == "open":
+            self.chat.submit_click(action[1])
+        elif self.typing_box is not None:
+            if action[0] == "new":
+                self.typing_box.start_with("create project ")
+            else:
+                self.typing_box.show()
+            self._match_key_repeat()
+        return True
+
+    def _project_chat_scroll(self, event):
+        """The project chat scrolled with the wheel, Page Up / Down, or its bar dragged (2026-12-09). True when taken."""
+        view = getattr(self.chat, "library_view", None)
+        if self.face_renderer is None or view is None or not view.active or view.kind != "projects":
+            self._dragging_talk = False
+            return False
+        from systems import project_screen
+        if event.type == pygame.MOUSEWHEEL:
+            return project_screen.scroll_talk(self.face_renderer, notches=event.y)
+        if event.type == pygame.KEYDOWN and event.key in (pygame.K_PAGEUP, pygame.K_PAGEDOWN):
+            return project_screen.scroll_talk(self.face_renderer, pages=1 if event.key == pygame.K_PAGEUP else -1)
+        if event.type == pygame.MOUSEMOTION and getattr(self, "_dragging_talk", False):
+            y = event.pos[1] - (self.viewport_rect.top if getattr(self, "viewport_rect", None) is not None else 0)
+            return project_screen.drag_talk(self.face_renderer, y)
+        if event.type == pygame.MOUSEBUTTONUP and getattr(self, "_dragging_talk", False):
+            self._dragging_talk = False
+            return True
+        return False
+
+    def _match_key_repeat(self):
+        """Held keys repeat while the box is open (holding Backspace deletes), and not otherwise: the brain-swap game
+        would jump again and again."""
+        want = bool(self.typing_box is not None and self.typing_box.visible)
+        if want != self._key_repeat_on:
+            pygame.key.set_repeat(*((400, 35) if want else ()))
+            self._key_repeat_on = want
 
     def on_render(self):
         self.face_renderer.render()
@@ -122,6 +219,7 @@ class App:
             pygame.MOUSEMOTION,
             pygame.MOUSEBUTTONDOWN,
             pygame.MOUSEBUTTONUP,
+            pygame.MOUSEWHEEL,
         ):
             self.chat.note_user_activity()
 
@@ -143,8 +241,21 @@ class App:
             elif event.type == pygame.JOYHATMOTION and event.value[1]:
                 setup.press("up" if event.value[1] > 0 else "down")
 
+        setting_up = setup is not None and setup.active
+        if self._project_chat_scroll(event):
+            return
+        if event.type == pygame.DROPFILE and self.chat and not setting_up:
+            # A file dropped on his window (2026-12-09): into the open project in project mode, with the typing box
+            # open for what to do with it.
+            if self.chat.submit_drop(event.file) and self.typing_box is not None:
+                self.typing_box.show()
+                self._match_key_repeat()
+        typed = event.type == pygame.KEYDOWN and not setting_up and self._type(event)
+        typed = typed or (event.type == pygame.MOUSEBUTTONDOWN and getattr(event, "button", 1) == 1
+                          and not setting_up and self._click(event.pos))
+
         view = getattr(self.chat, "library_view", None)
-        if view is not None and view.active and not (setup is not None and setup.active):
+        if view is not None and view.active and not setting_up:
             if getattr(self, "_pad_navigator", None) is None:
                 from systems.pad_input import PadNavigator
                 self._pad_navigator = PadNavigator()
@@ -156,10 +267,14 @@ class App:
             # A window close, or a stop signal SDL turned into one (logged: live 2026-10-20 BMO quit on his own).
             print("BMO window: quit requested (window closed or stop signal)", flush=True)
             self._running = False
-        elif event.type == pygame.KEYDOWN:
+        elif event.type == pygame.KEYDOWN and not typed:
             if event.key == K_F11:
                 self.fullscreen = not self.fullscreen
                 self._apply_display_state(force=True)
+            elif event.key == K_ESCAPE and getattr(self.face_renderer, "brain_menu_open", False):
+                self.face_renderer.brain_menu_open = False
+            elif event.key == K_ESCAPE and self.chat and self.chat.leave_project_mode():
+                pass  # live 2026-12-09: Esc pressed to leave the projects screen closed BMO
             elif event.key == K_ESCAPE:
                 print("BMO window: Esc pressed", flush=True)
                 self._running = False
@@ -167,7 +282,7 @@ class App:
                 # Stop the current reply only; Bemo keeps running and listening.
                 self.chat.cancel_generation()
 
-        if self.face_renderer:
+        if self.face_renderer and not typed:
             self.face_renderer.handle_event(event)
 
     def on_cleanup(self):
@@ -191,6 +306,11 @@ class App:
                 self._apply_display_state()
                 for event in pygame.event.get():
                     self.on_event(event)
+                if self.typing_box is not None:
+                    if self.typing_box.visible and self.chat.typing_locked():
+                        self.typing_box.hide()  # what's typed so far stays for after
+                    self.typing_box.tick()
+                    self._match_key_repeat()
                 self._pointer.tick()
                 self.on_render()
         finally:

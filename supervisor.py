@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import config
-from systems.computer import ComputerController, ComputerControlError
+from systems.computer import ComputerController
 from systems.games import GameError, GameLibrary, discover_removable_drives
 from systems.projects import ProjectManager
 from voice_commands import COMMAND_CATALOG_VERSION, VOICE_COMMANDS
@@ -121,6 +121,7 @@ class SupervisorService:
             ),
             guarded_paths=(config.APP_ROOT, config.DATA_ROOT),
             python_executable=sys.executable,
+            projects_root=config.PROJECTS_ROOT,
         )
         # Conversations, memories and logs are the owner's alone (safety review 2026-10-19: ~/.bemo was 775).
         try:
@@ -494,6 +495,22 @@ class SupervisorService:
             LOG.warning("Could not unload model %s: %s", model, exc)
             return False, str(exc)
 
+    def _wait_until_unloaded(self, models, timeout: float | None = None) -> bool:
+        """True once Ollama no longer lists any of `models` as loaded (measured 2026-12-09: about 0.3 s after the
+        unload), or at once when it can't say. False if one is still there after `timeout` seconds."""
+        if not models:
+            return True
+        timeout = float(getattr(config, "SUPERVISOR_UNLOAD_WAIT_SECONDS", 20.0) if timeout is None else timeout)
+        deadline = time.monotonic() + timeout
+        while True:
+            loaded = self._loaded_ollama_models()
+            if not any(self._model_name_matches(old, resident) for old in models for resident in loaded):
+                return True
+            if time.monotonic() >= deadline:
+                LOG.warning("Still loaded after unloading: %s", ", ".join(loaded))
+                return False
+            time.sleep(0.25)
+
     def _preload_ollama_model(self, model: str, keep_alive: str | int) -> tuple[bool, str]:
         if self.ollama is None:
             return False, "Ollama Python client is unavailable."
@@ -580,6 +597,12 @@ class SupervisorService:
             requested_already_resident = any(
                 self._model_name_matches(model, resident) for resident in loaded
             )
+            if preload and not requested_already_resident and not self._wait_until_unloaded(seen):
+                # Two 30B brains don't fit: one loaded beside another ran Ollama out of memory (2026-12-09).
+                still = ", ".join(sorted(seen))
+                self.last_error = f"{still} still loaded"
+                self._save_state()
+                return {"ok": False, "error": f"Could not load {model}: {still} is still unloading."}
             if preload and not requested_already_resident:
                 ok, error = self._preload_ollama_model(model, keep_alive)
                 if not ok:
@@ -1109,7 +1132,10 @@ def _watching_something(service: SupervisorService) -> bool:
     """A game or movie on: no sky alert talks over it. Movies are BMO's own player, so the Supervisor looks for it."""
     if {"games", "game-session", "media"} & {key for key, proc in service.apps.items() if proc.poll() is None}:
         return True
-    return subprocess.run(["pgrep", "-x", "celluloid"], capture_output=True, check=False).returncode == 0
+    try:
+        return subprocess.run(["pgrep", "-x", "celluloid"], capture_output=True, check=False, timeout=5).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def _standby_brain_check(service: SupervisorService, now: float | None = None, free_gb: float | None = None) -> bool:
@@ -1211,6 +1237,7 @@ def run_supervised(command: list[str], *, standby: bool = False) -> int:
     _configure_logging()
     if _hand_over_to_running_supervisor(standby=standby):
         return 0
+    _start_engine()
     service = SupervisorService()
     service.start()
     shutdown = threading.Event()
@@ -1433,10 +1460,56 @@ def run_supervised(command: list[str], *, standby: bool = False) -> int:
             _terminate_child(child)
         if saver is not None:
             saver.stop()
+        _stop_wine()
         if wake_listener is not None:
             wake_listener.stop()
         service.stop()
+        _stop_engine()
     return exit_code
+
+
+def _start_engine() -> None:
+    """BMO's engine layer (systems/engine.py) on config.ENGINE_HOST, before anything asks a brain for something."""
+    if not getattr(config, "ENGINE_READY", False):
+        return
+    try:
+        from systems import engine
+        if engine.ensure_running():
+            LOG.info("Brains run on ik_llama.cpp through BMO's engine layer at %s", config.ENGINE_HOST)
+    except Exception:
+        LOG.exception("Could not start BMO's engine layer")
+
+
+def _stop_engine() -> None:
+    """The loaded brain's read chat is saved and its server stopped."""
+    try:
+        from systems import engine
+        engine.stop_running()
+    except Exception:
+        LOG.exception("Could not stop BMO's engine layer")
+
+
+def _stop_wine() -> None:
+    """Wine's helpers from the standby screensaver (winedevice.exe) ignore the stop signal: systemd waited 90 s for
+    them and called BMO failed (2026-12-09). The stop signal reaches wineserver at the same moment, so it can't end
+    them either (2026-12-10): every process of the screensaver's own Wine folder is ended here, by its PID."""
+    prefix = getattr(config, "WINDOWS_SCREENSAVER_WINEPREFIX", None)
+    if not prefix:
+        return
+    try:
+        import psutil
+    except ImportError:
+        return
+    ended = 0
+    for proc in psutil.process_iter(["pid"]):
+        try:
+            if proc.pid != os.getpid() and proc.environ().get("WINEPREFIX") == str(prefix):
+                proc.kill()
+                ended += 1
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            continue
+    if ended:
+        LOG.info("Ended %d of the screensaver's Wine processes", ended)
 
 STABLE_RUN_SECONDS = 600.0
 

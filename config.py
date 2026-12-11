@@ -51,6 +51,14 @@ apply_thread_environment(HARDWARE, _ENV_TORCH_THREADS)
 # to move the whole store to another disk.
 APP_ROOT = Path(__file__).resolve().parent
 DATA_ROOT = Path(os.environ.get("BEMO_DATA_DIR", str(Path.home() / ".bemo"))).expanduser()
+# Which engine runs the brains (2026-12-10, the owner's call after ~/BMO-dev-notes/ENGINE_BENCHMARK_2026-12-10.md):
+# "ik" is ik_llama.cpp, run by BMO's own engine layer (systems/engine.py); "ollama" is Ollama, as before. ik needs the
+# engine built in ENGINE_ROOT; without it, BMO uses Ollama.
+ENGINE_ROOT = Path(os.environ.get("BEMO_ENGINE_ROOT", str(Path.home() / "BMO-engines"))).expanduser()
+ENGINE_SERVERS = {"ik": ENGINE_ROOT / "ik_llama.cpp" / "build" / "bin" / "llama-server",
+                  "llama.cpp": ENGINE_ROOT / "llama.cpp" / "build" / "bin" / "llama-server"}
+ENGINE = os.environ.get("BEMO_ENGINE", "ik").strip().lower()
+ENGINE_READY = ENGINE == "ik" and ENGINE_SERVERS["ik"].exists()
 MEMORY_DB_PATH = DATA_ROOT / "memory" / "conversation.sqlite3"
 MEMORY_BACKUP_DIR = DATA_ROOT / "memory" / "backups"
 # "Remember that ..." outside projects (systems/personal_memory.py): the owner's own words, private, in backups.
@@ -58,7 +66,7 @@ PERSONAL_NOTES_PATH = DATA_ROOT / "memory" / "notes.json"
 BMO_CREATOR = "Tech Wizard"  # who made him: every brain is told, and he says it himself when asked
 PROJECTS_ROOT = DATA_ROOT / "projects"
 TASKS_ROOT = DATA_ROOT / "tasks"
-APP_VERSION = "supervisor-v1.36.0-radio-captions-and-bigger-letters"
+APP_VERSION = "supervisor-v1.37.0-faster-brains-and-the-workbench"
 
 # Raw messages stay indefinitely on disk. New sessions start with an empty
 # live prompt. Historical summary and archive hits are retrieved on recall.
@@ -67,7 +75,106 @@ HISTORY_CONTEXT_CHAR_BUDGET = 4800
 # Room kept for the answer in every prompt: without it a full prompt squeezed the reply (2026-10-31).
 ANSWER_RESERVE_TOKENS = 1024
 HISTORY_COMPACTION_BATCH = 8
+# A trim makes the brain read the whole chat again, so it's done after an answer when the next exchange would overflow
+# (HISTORY_TRIM_AHEAD of the room, or 2 messages short), down to HISTORY_TRIM_TO, and read while idle (2026-12-09).
+HISTORY_TRIM_AHEAD, HISTORY_TRIM_TO = 0.85, 0.60
 RECENT_MESSAGE_CHAR_LIMIT = 4000
+# Opening a project brings back its own last few messages for the brain, like returning to a chat (2026-12-08).
+# Kept small: on this processor every 1,000 characters adds about 0.7 s before the first answer after a switch.
+PROJECT_TALK_RESTORE_MESSAGES = 8
+PROJECT_TALK_RESTORE_CHARS = 2400
+# Auto-compact for project chats (2026-12-09, systems/compaction.py). In project mode a chat has more room than the
+# face's chat. At COMPACT_AT of it BMO gives a heads-up once; at COMPACT_MUST_AT (or a request near the brain's limit)
+# he says so and tidies up before he listens again, down to COMPACT_TO, keeping the newest messages as they are. While
+# he does, typing, brain switching and talking to him wait, and he says so (the owner's call). At most
+# COMPACT_MUST_MAX_SECONDS, and if that didn't help, not again for COMPACT_MUST_RETRY_SECONDS. "Compact the chat" does
+# the same at any time.
+# COMPACT_TO 0.20 since 2026-12-10 (the owner's call): a tidy-up at the limit keeps a quarter of the chat word for word,
+# not half, now the notes keep the conclusions; about twice the room before the next one. A project closing keeps
+# only its last exchange (CLOSE_KEEP_MESSAGES), so it opens again with little to read.
+COMPACT_AT, COMPACT_TO = 0.70, 0.20
+COMPACT_KEEP_MESSAGES = 6
+CLOSE_KEEP_MESSAGES = 2
+COMPACT_MUST_AT = 0.80
+COMPACT_MUST_MAX_SECONDS = 300.0  # a close's tidy-up reads the new chat too, on a PC up to 25% slower (2026-12-10)
+COMPACT_MUST_RETRY_SECONDS = 600.0
+# How full is decided by how much slower the brain writes, measured for each brain on ik_llama.cpp (2026-12-10: writing
+# speed every 1,000-3,000 tokens, three runs each, BMO's standby listening as usual). The owner's calls that day: first
+# a third slower than a fresh chat; then each brain gets the room that costs next to nothing where its curve flattens,
+# as long as it still writes about 10 tokens a second here (7 or so on a PC a quarter slower). Main 18.2 fresh, 11.8 at
+# 8,400 and 10.9 at 12,200 (a flat stretch); Coding past its sharp drop (13.7 at 5,800, 10.9 at 6,900) flat to 10.3 at
+# 8,500; Engineering 11.0 at 5,800, 10.6 at 8,500, 9.5 at 11,400; Emergency 9.9 at 8,500 and 8.2 at 11,300; Vision 11.1
+# at 11,400, so its room decides (16,384 less a 4,096-token answer). That point is COMPACT_MUST_AT full, counted against
+# the brain that's loaded. COMPACT_SLOWDOWN_MAX is for Ollama's one limit (compact_token_limit).
+COMPACT_SLOWDOWN_MAX = 0.33
+COMPACT_TOKENS_BY_BRAIN = {"normal": 12000, "coding": 8500, "engineering": 9500, "emergency": 8500, "deep-vision": 11500}
+# A fresh project chat, measured with BMO's own prompts: his instructions and the brief (the face's is 503).
+COMPACT_FRESH_TOKENS = 695
+# On Ollama (BEMO_ENGINE=ollama), one limit from Main's curve there: seconds per token = a + b x tokens held.
+OLLAMA_SPEED_CURVE = (0.05509, 1.885e-05)
+
+
+def compact_token_limit(slowdown=None) -> int:
+    """On Ollama: tokens Main may hold before it writes `slowdown` slower than in a fresh project chat."""
+    a, b = OLLAMA_SPEED_CURVE
+    fresh = a + b * COMPACT_FRESH_TOKENS
+    return int((fresh / (1 - (COMPACT_SLOWDOWN_MAX if slowdown is None else slowdown)) - a) / b)
+
+
+# BEMO_COMPACT_TOKENS sets a lower limit, the same for every brain, for a live test of the tidy-ups (2026-12-10).
+_TEST_TOKENS = int(os.environ.get("BEMO_COMPACT_TOKENS") or 0)
+COMPACT_TOKENS = _TEST_TOKENS or (COMPACT_TOKENS_BY_BRAIN["normal"] if ENGINE_READY else compact_token_limit())
+# About a minute of reading from scratch, for every brain (measured that day: 3,750 to 4,170 tokens; 2,400 took 31 s,
+# 4,900 72 s, 7,600 136 s). A project chat bigger than this is tidied up before it closes, so it opens quickly.
+COLD_READ_MINUTE_TOKENS = 4000
+CLOSE_COMPACT_TOKENS = min(COLD_READ_MINUTE_TOKENS, _TEST_TOKENS or COLD_READ_MINUTE_TOKENS)
+
+
+def compact_tokens_for(profile: str) -> int:
+    """The tokens `profile` may hold before its answers are a third slower (on Ollama, or in a live test, one limit)."""
+    if _TEST_TOKENS or not ENGINE_READY:
+        return COMPACT_TOKENS
+    return int(COMPACT_TOKENS_BY_BRAIN.get(profile, COMPACT_TOKENS))
+
+
+# Hand-offs between brains in a project (2026-12-10, systems/handoff.py): when a brain that hasn't read the chat takes
+# over a chat this big, the leaving brain writes it a hand-off and the new one reads the notes, the hand-off and the last
+# HANDOFF_KEEP_MESSAGES. Measured that day with Main handing over to Coding: the hand-off took 59-67 s to write and
+# carried all 11 settled facts the job needed (twice); Coding read it in 22 s and answered in 71-80 s in all, against
+# 104 s to read the whole chat (6,500 tokens) and 231 s in all, and it writes faster afterwards holding less. Counting the
+# first answer, a hand-off wins from about 5,000 tokens.
+HANDOFF_MIN_TOKENS = 5000
+HANDOFF_KEEP_MESSAGES = 4
+HANDOFF_NUM_PREDICT = 800  # up to about 350 words
+# The same limits in characters, for a chat the brain hasn't counted yet; once it has, its count decides. Cautious:
+# BMO's chats run 3.3 (numbers, code) to 4.4 (plain talk) characters a token. In project mode the number of messages
+# doesn't decide anything, and one message keeps up to PROJECT_MESSAGE_CHAR_LIMIT.
+CHARS_PER_TOKEN_ROOM = 3.4
+PROJECT_CHAT_CHAR_BUDGET = int((COMPACT_TOKENS - COMPACT_FRESH_TOKENS) * CHARS_PER_TOKEN_ROOM / COMPACT_MUST_AT)
+PROJECT_MAX_MESSAGES = 400
+PROJECT_MESSAGE_CHAR_LIMIT = 16000
+# Per-message condensing (systems/compaction.py): in project mode an answer's code saved in the project is a one-line
+# note for the brains at once, and an answer still longer than CONDENSE_AT_CHARS is condensed by the loaded brain while
+# BMO speaks (not by a brain that thinks first: minutes). Anything said or typed stops it.
+CONDENSE_AT_CHARS = 1500
+CONDENSE_NUM_PREDICT = 400
+# Chat mode and project mode (2026-12-10, the owner's call). Project mode (the workbench screen) keeps everything, with
+# running notes and auto-compact. Chat mode (the face) is for one-off questions: nothing said there goes in the
+# long-term history (CHAT_MODE_KEEPS); it lasts until BMO sleeps or shuts down. On ik_llama.cpp it has the same room as
+# a project chat, and when it's as full BMO offers to move it into a project, or to compact it there.
+CHAT_MODE_KEEPS = False
+# The oldest part of the chat given with the notes when the chat no longer holds it (after a restart). 12,000 since
+# 2026-12-10: on ik_llama.cpp reading is quick and writing the notes is what takes time, once per slice, so fewer,
+# bigger slices are faster and lose less in each rewrite. With 6,000 characters of notes that's about 5,600 tokens.
+COMPACT_SLICE_CHARS = 12000
+# The most of the running notes given to the brain: their start and their end. Dense notes on a scale (the owner's call,
+# 2026-12-10): about 300 words young, at most about 600 (about 1,000 tokens), so 5,000 characters leaves room; longer
+# notes than this go a slower way (a slice at a time).
+COMPACT_NOTES_CHARS = 5000
+# The brain rewrites all the notes each time; a fold cut short is thrown away, so this leaves room for them to grow.
+# Measured 2026-12-09 with Main: 750 tokens of notes took 62 s to write, in the background.
+COMPACT_NUM_PREDICT = 2048
+COMPACT_PROMPT_TOKENS = 0.80  # a request using this much of the brain's context compacts too
 SUMMARY_ARCHIVE_BATCH_MESSAGES = 12
 # Durable summaries are no longer forced into tiny word-count boxes. They are
 # stored in full on disk; prompt construction decides how much to retrieve.
@@ -296,6 +403,7 @@ STANDBY_KEEP_BRAIN_MINUTES = float(os.environ.get("BEMO_STANDBY_KEEP_BRAIN_MINUT
 STANDBY_KEEP_BRAIN_MIN_FREE_GB = 3.0
 SUPERVISOR_REQUEST_TIMEOUT_SECONDS = 3.0
 SUPERVISOR_MODEL_SWITCH_TIMEOUT_SECONDS = 180.0
+SUPERVISOR_UNLOAD_WAIT_SECONDS = 20.0  # a brain switch waits this long for the old brain to leave memory
 SUPERVISOR_PRELOAD_ACTIVE_MODEL_ON_START = True
 SUPERVISOR_PRELOAD_MODELS_ON_SWITCH = True
 SUPERVISOR_PARALLEL_PRELOAD_ON_STANDBY_WAKE = True
@@ -372,7 +480,8 @@ MEDIA_DIRS = [Path(p).expanduser() for p in os.environ.get("BEMO_MEDIA_DIRS", st
 LOG_TOOL_ARGUMENTS = False  # True logs what tools are given in full (typed text, file contents): debugging only
 MEDIA_STATE_PATH = DATA_ROOT / "media.json"
 ENABLE_RADIO = True  # internet radio by voice (systems/radio.py, 2026-11-24)
-RADIO_STATE_PATH = DATA_ROOT / "radio.json"  # the last station and the saved ones
+RADIO_STATE_PATH = DATA_ROOT / "radio.json"
+PLAN_CONTEXT_CHARS = 600  # the project plan given to a brain each turn (workbench W2); more slows the first word  # the last station and the saved ones
 MEDIA_WATCH_LATER_DIR = DATA_ROOT / "watch-later"  # where the player saves its place (systems/media.py)
 LIBRARY_STILLS_DIR = DATA_ROOT / "library-stills"  # stills for the movie library (systems/library.py)
 # Vision fallback (milestone 4): MAI-UI-2B 8-bit in llama.cpp, started on first
@@ -483,6 +592,7 @@ UI_TEXT_OUTLINE_SHARE = 1 / 16  # its width, as a share of the letter size (at l
 CAPTION_COLOR = (0, 0, 0)  # captions: black letters, no background (2026-11-24)
 CAPTION_EDGE = FACE_BACKGROUND_COLOR  # ...edged in the face's own green: unseen on the face, readable on dark screens
 CAPTION_WORDS_PER_SECOND = 2.6  # BMO's Piper voice, for turning a long caption's pages as he talks
+TYPING_BOX_HIDE_SECONDS = 15.0  # the typing box hides this long after the last key; unsent words stay (2026-12-07)
 RUNNER_SCORES_PATH = DATA_ROOT / "runner-game.json"  # its best score and level
 
 # Lip-sync sampling. The original sprite-driven animation structure is preserved.
@@ -613,7 +723,8 @@ VOICE_SESSION_TIMEOUT_SECONDS = 90.0
 # only a fallback for wake-name recognition; it does not open an always-listening session.
 VOICE_WAKE_FOLLOWUP_SECONDS = 4.0  # from when "Yeah?" finishes (2026-11-01, was 12 from when he heard the name)
 VOICE_WAKE_ACKNOWLEDGEMENT = "Yeah?"
-VOICE_STARTUP_LOADING_ANNOUNCEMENT = "Hi friend! Give me a couple minutes to full boot up and I'll let you know when Im ready!"
+# He boots far faster on ik_llama.cpp (2026-12-10, the owner's words): no "couple minutes" any more.
+VOICE_STARTUP_LOADING_ANNOUNCEMENT = "Hi friend! I'll be ready soon."
 VOICE_STARTUP_READY_ANNOUNCEMENT = "Hi friend I am all ready to talk to! All done loading"
 # Woken with the brain still loaded (STANDBY_KEEP_BRAIN_MINUTES): he isn't booting, so he doesn't say so (2026-11-01).
 VOICE_QUICK_WAKE_ANNOUNCEMENT = "One sec!"
@@ -780,6 +891,9 @@ MODEL_PROFILES = {
         ),
         # "maine"/"mane": Whisper's "main" (live 2026-10-19 "Bemo switched to Maine.").
         "aliases": ("normal", "default", "chat", "regular", "main", "main brain", "maine", "mane"),
+        # Project mode (2026-12-09): its name in the brain menu, and what it's for, told to the brains there.
+        "menu_name": "Main",
+        "does": "conversation, planning, explanations, quick answers, and ordinary computer actions",
         "num_ctx": None,
         # Main uses a Python-selected per-turn cap below this ceiling. Specialists
         # retain their large independent budgets. Keep the high ceiling so an
@@ -804,6 +918,8 @@ MODEL_PROFILES = {
             + _load_policy("emergency.md") + "\n\n" + GROUNDING_RULE
         ),
         "aliases": ("emergency", "emergency brain", "light brain", "fallback", "recovery brain"),
+        "menu_name": "Emergency",
+        "does": "a small, light brain for when memory is short; picked by hand only",
         "num_ctx": None,
         "num_predict": 1024,
         "temperature": 0.30,
@@ -820,6 +936,9 @@ MODEL_PROFILES = {
         "qualification": "locked",
         "route_label": "HEAVY_CODING",
         "route_signals": True,
+        # Its chat format in Ollama keeps only the first system message (measured 2026-12-09, Ollama 0.40.5: a second
+        # one never reached it), so BMO joins them (systems/chat.py, _one_system_message).
+        "one_system_message": True,
         "system_prompt": (
             "You are WIB, Bemo's heavy-coding specialist made by Tech Wizard.\n\n"
             + _load_policy("heavy_coding.md") + "\n\n" + GROUNDING_RULE
@@ -838,6 +957,8 @@ MODEL_PROFILES = {
             "qwen 3 coder",
             "qwen three coder",
         ),
+        "menu_name": "Coding",
+        "does": "writing, changing, debugging and testing code and the project's files",
         "num_ctx": None,
         "num_predict": 4096,
         "temperature": 0.20,
@@ -870,6 +991,8 @@ MODEL_PROFILES = {
             "deep reasoning",
             "reasoning model",
         ),
+        "menu_name": "Engineering",
+        "does": "calculations, dimensions and units, design checks, 3D parts, and deep technical reasoning",
         # No limits on talking to Engineering (2026-11-15). 2026-11-10: it reasoned through its whole 4,096 and said
         # nothing after 8 minutes, and an 8,192 context with a 4,800-character history dropped the details it was given
         # a few turns before. 16,384 is about 1.6 GB more memory on a 28 GB PC; the answer can use all that's left.
@@ -904,6 +1027,8 @@ MODEL_PROFILES = {
             # The only vision brain since 2026-10-24 (Fast Vision dropped: Qwen3-VL, 19 GB).
             "vision", "vision model", "general vision", "fast vision",
         ),
+        "menu_name": "Vision",
+        "does": "looking at photos, screenshots, drawings and other pictures",
         "num_ctx": None,
         "num_predict": 4096,
         "temperature": 0.10,
@@ -929,6 +1054,9 @@ MODEL_ROUTE_TO_PROFILE = {
 MODEL_ROUTE_TO_PROFILE.pop("SYSTEM_CONTROL", None)
 # Fast Vision was dropped (2026-10-24); a brain that still asks for it gets the one vision brain.
 MODEL_ROUTE_TO_PROFILE["FAST_VISION"] = "deep-vision"
+# Back to Main: only in project mode with brains on Auto, where a specialist stays loaded until another brain fits the
+# work better (2026-12-09; systems/context_policy.authorize_route).
+MODEL_ROUTE_TO_PROFILE["MAIN"] = MAIN_MODEL_PROFILE
 
 DEFAULT_MODEL_PROFILE = "normal"
 
@@ -960,6 +1088,68 @@ def refresh_ollama_threads():
         HARDWARE = detect_hardware()
         OLLAMA_NUM_THREAD = HARDWARE.ollama_threads
     return OLLAMA_NUM_THREAD
+
+# BMO's engine layer (systems/engine.py, 2026-12-10). It answers on ENGINE_HOST in Ollama's language and runs the brains
+# below in ik_llama.cpp's server, one at a time; anything else goes on to Ollama (OLLAMA_URL), which stays for downloads
+# and as the fallback. Every BMO process talks to ENGINE_HOST through OLLAMA_HOST, set here before Ollama's library
+# loads. Measured on this PC: ~/BMO-dev-notes/ENGINE_BENCHMARK_2026-12-10.md.
+ENGINE_HOST = os.environ.get("BEMO_ENGINE_HOST", "127.0.0.1:11435")
+_inherited_host = os.environ.get("OLLAMA_HOST", "")
+OLLAMA_URL = os.environ.get("BEMO_OLLAMA_URL") or (
+    _inherited_host if _inherited_host and ENGINE_HOST not in _inherited_host else "http://127.0.0.1:11434")
+if not OLLAMA_URL.startswith("http"):
+    OLLAMA_URL = "http://" + OLLAMA_URL
+# Each brain's server: 8-bit working memory (faster on this CPU, half the memory), flash attention, one conversation.
+# No log file: ik_llama.cpp otherwise writes llama.log where it runs.
+ENGINE_SERVER_FLAGS = ["-np", "1", "-fa", "on", "-b", "1024", "-ub", "1024", "--jinja", "-ctk", "q8_0", "-ctv", "q8_0",
+                       "--log-disable"]
+ENGINE_SAVED_CHATS_DIR = DATA_ROOT / "engine" / "saved-chats"
+# Five per brain (2026-12-10): moving among several projects doesn't push one out, so each opens with its saved
+# reading. About 0.05 MB a token each.
+ENGINE_SAVED_CHATS_PER_BRAIN = 5
+LONG_READ_SECONDS = 20.0  # a read before an answer this long is logged (CONTEXT long read)
+ENGINE_SAVE_MIN_TOKENS = 256  # a shorter chat is quicker to read again than to save
+# The Vision brain on ik_llama.cpp is Gemma 4 26B-A4B (Google's 4-bit build): InternVL3.5 reads pictures wrongly there
+# (2026-12-10: made-up labels), Gemma 4 read all 7 labels of the test diagram in 26 s. Its thinking is off.
+GEMMA_VISION_FILES = [ENGINE_ROOT / "models" / "gemma-4-26B-A4B-it" / "gemma-4-26B_q4_0-it.gguf",
+                      ENGINE_ROOT / "models" / "gemma-4-26B-A4B-it" / "gemma-4-26B-it-mmproj.gguf"]
+if ENGINE_READY:
+    os.environ["OLLAMA_HOST"] = "http://" + ENGINE_HOST
+    # Room and answers (the owner: "increase our character cap by a ton for the chats and answers"). Before, long
+    # answers were cut off: Main at 1,024 tokens, Coding at 4,096. Engineering's thinking gets its own budget, so it
+    # always leaves room for the answer (it once thought for all 12,288).
+    OLLAMA_NUM_CTX = max(int(OLLAMA_NUM_CTX), 16384)
+    MODEL_PROFILES["normal"]["num_predict"] = 3072
+    MODEL_PROFILES["emergency"]["num_predict"] = 2048
+    MODEL_PROFILES["coding"]["num_predict"] = 8192
+    MODEL_PROFILES["coding"]["num_ctx"] = 24576
+    MODEL_PROFILES["engineering"]["num_ctx"] = 32768
+    HISTORY_CONTEXT_CHAR_BUDGET = PROJECT_CHAT_CHAR_BUDGET  # chat mode: a project chat's room; its count decides
+    MAX_RECENT_MESSAGES = PROJECT_MAX_MESSAGES
+    # Opening a project brings back everything since its notes (2026-12-10): the same chat the brain held when it
+    # closed, so the engine's saved copy of it fits and there's nothing to read again. The tidy-ups keep it in bounds.
+    # Kept to a few messages, a project lost most of its recent talk until the next tidy-up folded it.
+    PROJECT_TALK_RESTORE_MESSAGES = PROJECT_MAX_MESSAGES
+    PROJECT_TALK_RESTORE_CHARS = 10 ** 9  # all of it: none is ever dropped; a project left big is tidied up as it opens
+    # Full answers, not the old 15-35 words (2026-12-10, the owner's call): how long is the brain's call; the answer
+    # room only stops a runaway. Wording for the owner's OK.
+    MAIN_LENGTH_RULE = ("Handle normal questions in 1-2 sentences, 15-35 words; 2-4 short sentences if needed; expand "
+                        "only when needed or asked.")
+    MODEL_PROFILES["normal"]["system_prompt"] = MODEL_PROFILES["normal"]["system_prompt"].replace(
+        MAIN_LENGTH_RULE, "Answer as fully as the question needs: a sentence or two for a quick one, a complete answer "
+                          "for a real one; no padding or rambling.")
+    if all(path.exists() for path in GEMMA_VISION_FILES) and not os.environ.get("BEMO_DEEP_VISION_MODEL"):
+        MODEL_PROFILES["deep-vision"]["model"] = "gemma4-vision:26b"
+ENGINE_MODELS = {
+    MODEL_PROFILES["normal"]["model"]: {"ctx": 16384},
+    MODEL_PROFILES["emergency"]["model"]: {"ctx": 16384},
+    MODEL_PROFILES["coding"]["model"]: {"ctx": 24576},
+    MODEL_PROFILES["engineering"]["model"]: {"ctx": 32768, "flags": ["--reasoning-format", "deepseek",
+                                                                     "--reasoning-budget", "8192"]},
+    "gemma4-vision:26b": {"ctx": 16384, "files": [str(path) for path in GEMMA_VISION_FILES],
+                          "sampling": {"top_k": 64, "top_p": 0.95},
+                          "request": {"chat_template_kwargs": {"enable_thinking": False}}},
+}
 
 # Compatibility aliases for older code/config references.
 CHAT_MODEL = MODEL_PROFILES[DEFAULT_MODEL_PROFILE]["model"]

@@ -51,7 +51,11 @@ class NotesTests(unittest.TestCase):
         self.notes.add("my sister's birthday is May 3rd")
         self.assertIn("- my sister's birthday is May 3rd", self.notes.context())
         source = (ROOT / "systems" / "chat.py").read_text()
-        self.assertIn("notes = self._personal_notes().context()", source)
+        self.assertIn("owner_notes = self._personal_notes().context()", source)
+        build = source[source.index("    def _ollama_messages("):]
+        # Right after the brain's instructions, before the chat: they seldom change, so they stay read (2026-12-09).
+        self.assertLess(build.index("owner_notes = self._personal_notes().context()"),
+                        build.index("prior_history = list(self.chat_history)"))
 
 
 class ChatTests(unittest.TestCase):

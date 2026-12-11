@@ -1,0 +1,178 @@
+"""A project's work log (workbench W1, 2026-12-06): after every brain turn in an open project, BMO writes one entry
+from what he saw for himself, not from what a brain chose to report: which brains worked on it, which tools and
+checks ran and whether they worked, which project files were written, and the start of the request and the answer.
+
+Before this, the brains' own checkpoint tool was the only record, and it was used in 4 of 412 tasks. The log lives in
+the project folder (worklog.jsonl), so it goes wherever the project goes. Read back with "what did we do on this
+project?", and given to a specialist brain when it takes over.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+import json
+from pathlib import Path
+import re
+
+FILE_NAME = "worklog.jsonl"
+KEEP = 1000           # entries kept once the file grows past MAX_BYTES
+MAX_BYTES = 1_000_000
+
+BRAIN_NAMES = {"normal": "Main", "coding": "Coding", "engineering": "Engineering", "deep-vision": "Deep Vision",
+               "fast-vision": "Vision", "emergency": "Emergency"}
+
+
+def first_sentence(text: str, limit: int) -> str:
+    """The start of a request or answer, cut at the first sentence or `limit` characters, whichever comes first."""
+    text = " ".join(str(text or "").split())
+    found = re.match(r"(.+?[.!?])(?:\s|$)", text)
+    text = found.group(1) if found else text
+    return text if len(text) <= limit else text[:limit - 3].rsplit(" ", 1)[0] + "..."
+
+
+def tool_worked(output) -> bool:
+    """Whether a tool's answer reads as done, not as an error or a refusal."""
+    text = str(output or "").strip().lower()
+    if re.match(r"^(?:tool error|not done|not run|error|unknown|unsupported|no active project|no current|"
+                r"refuse|refused|refusing|failed|could not|couldn't)\b", text):
+        return False
+    return '"ok": false' not in text and "'ok': false" not in text
+
+
+def check_result(output) -> bool | None:
+    """A run_project_check answer: True passed, False failed, None when it didn't run."""
+    text = str(output or "")
+    found = re.match(r"exit=(-?\d+)", text)
+    if found:
+        return found.group(1) == "0"
+    return False if text.startswith("Check timed out") else None
+
+
+class WorkLog:
+    def __init__(self, project_dir: str | Path):
+        self.path = Path(project_dir) / FILE_NAME
+
+    def add(self, entry: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, sort_keys=True) + "\n")
+        if self.path.stat().st_size > MAX_BYTES:
+            kept = self.recent(KEEP)
+            tmp = self.path.with_name(FILE_NAME + ".tmp")
+            tmp.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in kept), encoding="utf-8")
+            tmp.replace(self.path)
+
+    def recent(self, count: int = 5) -> list[dict]:
+        """The last `count` entries, oldest first; a damaged line is skipped."""
+        try:
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        entries = []
+        for line in lines[-max(count * 2, count):]:
+            try:
+                entry = json.loads(line.lstrip("\x00"))
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+        return entries[-count:]
+
+
+def entry(*, at: datetime, brains: list[str], asked: str, answer: str, tools: list[dict], files: list[str],
+          checks: list[dict], outcome: str, step: int | None = None, goal: str = "") -> dict:
+    """One turn. `step` and `goal` say which plan step it worked on (workbench W3), when it was one."""
+    distinct = []
+    for brain in brains:
+        if brain and brain not in distinct:
+            distinct.append(brain)
+    item = {"at": at.isoformat(timespec="seconds"), "brains": distinct, "asked": first_sentence(asked, 120),
+            "answer": first_sentence(answer, 160), "tools": tools[:30], "files": sorted(set(files))[:20],
+            "checks": checks[:10], "outcome": outcome}
+    if step is not None:
+        item.update(step=int(step), goal=str(goal)[:80])
+    return item
+
+
+def step_files(entries: list[dict], step: int, goal: str) -> list[str]:
+    """The files written while working on a plan's step before, newest last."""
+    found = []
+    for item in entries:
+        if item.get("step") == step and item.get("goal") == str(goal)[:80]:
+            for name in item.get("files") or []:
+                if name in found:
+                    found.remove(name)
+                found.append(name)
+    return found
+
+
+def _when(at: str, now: datetime) -> str:
+    try:
+        then = datetime.fromisoformat(at)
+    except (TypeError, ValueError):
+        return "Some time ago"
+    clock = then.strftime("%I:%M %p").lstrip("0")
+    days = (now.date() - then.date()).days
+    if days == 0:
+        return f"Today at {clock}"
+    if days == 1:
+        return f"Yesterday at {clock}"
+    if 1 < days < 7:
+        return f"On {then.strftime('%A')}"
+    return f"On {then.strftime('%B')} {then.day}"
+
+
+def _names(files: list[str]) -> str:
+    names = [Path(f).name for f in files]
+    if len(names) <= 3:
+        return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    return f"{', '.join(names[:2])} and {len(names) - 2} more"
+
+
+def describe(item: dict, now: datetime) -> str:
+    """One entry as a sentence BMO can say."""
+    brains = " then ".join(BRAIN_NAMES.get(b, str(b).replace("-", " ").title()) for b in item.get("brains") or []) or "I"
+    when = _when(item.get("at", ""), now)
+    asked = item.get("asked") or ""
+    about = f", for \"{first_sentence(asked, 70).rstrip('.!?')}\"," if asked else ""
+    if item.get("outcome") == "error":
+        did = "ran into a problem and stopped"
+    elif item.get("outcome") == "stopped":
+        did = "was stopped before finishing"
+    else:
+        pieces = []
+        if item.get("files"):
+            pieces.append("changed " + _names(item["files"]))
+        for check in item.get("checks") or []:
+            pieces.append(f"the {check.get('kind', 'check')} check " + ("passed" if check.get("passed") else "failed"))
+        if not pieces:
+            answer = first_sentence(item.get("answer", ""), 90).rstrip(".!?")
+            pieces.append(f"answered: {answer}" if answer else "answered")
+        did = ", and ".join(pieces)
+    return f"{when}{about} {brains} {did}."
+
+
+def spoken(entries: list[dict], project_name: str, now: datetime | None = None, count: int = 3) -> str:
+    """The latest entries, newest first, for "what did we do on this project?"."""
+    now = now or datetime.now()
+    if not entries:
+        return f"Nothing's logged for {project_name} yet. I keep track from now on, whenever a brain works on it."
+    latest = list(reversed(entries))[:count]
+    return f"Here's the latest on {project_name}. " + " ".join(describe(item, now) for item in latest)
+
+
+def for_brain(entries: list[dict], count: int = 3) -> str:
+    """The last few entries as short lines for a brain taking over (no times: what matters is what was done)."""
+    lines = []
+    for item in entries[-count:]:
+        brains = "+".join(BRAIN_NAMES.get(b, b) for b in item.get("brains") or [])
+        bits = [f"asked: {item.get('asked', '')}"]
+        if item.get("files"):
+            bits.append("files: " + ", ".join(item["files"][:8]))
+        for check in item.get("checks") or []:
+            bits.append(f"{check.get('kind')}: {'passed' if check.get('passed') else 'failed'}")
+        if item.get("outcome") != "done":
+            bits.append(str(item.get("outcome")))
+        elif item.get("answer"):
+            bits.append(f"answer: {item['answer']}")
+        lines.append(f"- [{brains}] " + "; ".join(bits))
+    return "\n".join(lines)

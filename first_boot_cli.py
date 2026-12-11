@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import argparse
 
-from systems.first_boot import DONE, PENDING, SKIPPED, STEP_ORDER, FirstBootState
+from systems.first_boot import DONE, SKIPPED, STEP_ORDER, FirstBootState
 
 
 def main(argv=None) -> int:

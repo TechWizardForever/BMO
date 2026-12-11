@@ -18,6 +18,10 @@ from systems.chat import Chat, State
 from systems.render import FaceRenderer
 
 
+# On ik_llama.cpp Engineering holds the project chat up to the 33% point beside its thinking (2026-12-10).
+ENGINEERING_ROOM = 32768 if config.ENGINE_READY else 16384
+
+
 def chat_on(profile):
     chat = Chat.__new__(Chat)
     chat.active_profile_name = profile
@@ -28,7 +32,7 @@ def chat_on(profile):
 class TheLimits(unittest.TestCase):
     def test_engineering_has_room(self):
         options = chat_on("engineering")._ollama_options()
-        self.assertEqual(options["num_ctx"], 16384)
+        self.assertEqual(options["num_ctx"], ENGINEERING_ROOM)
         self.assertGreaterEqual(options["num_predict"], 12288)
         self.assertGreater(options["num_ctx"], options["num_predict"])  # the answer still fits beside the question
 
@@ -48,13 +52,13 @@ class TheLimits(unittest.TestCase):
         self.assertEqual(Chat.history_char_budget(config.MODEL_PROFILES["normal"]), config.HISTORY_CONTEXT_CHAR_BUDGET)
 
     def test_the_supervisor_loads_it_at_that_size(self):
-        self.assertEqual(supervisor._context_for(config.MODEL_PROFILES["engineering"]["model"]), 16384)
+        self.assertEqual(supervisor._context_for(config.MODEL_PROFILES["engineering"]["model"]), ENGINEERING_ROOM)
         self.assertEqual(supervisor._context_for(config.MODEL_PROFILES["normal"]["model"]), int(config.OLLAMA_NUM_CTX))
         self.assertEqual(supervisor._context_for("something-else:1b"), int(config.OLLAMA_NUM_CTX))
 
     def test_it_fits_in_memory(self):
-        # Qwen3-30B-A3B: 48 layers x 4 KV heads x 128 x 2 (K and V) x 2 bytes per token.
-        kv_gb = 16384 * 48 * 4 * 128 * 2 * 2 / 1024 ** 3
+        # Qwen3-30B-A3B: 48 layers x 4 KV heads x 128 x 2 (K and V) x 2 bytes per token (1 on ik_llama.cpp: 8-bit).
+        kv_gb = ENGINEERING_ROOM * 48 * 4 * 128 * 2 * (1 if config.ENGINE_READY else 2) / 1024 ** 3
         self.assertLess(kv_gb, 2.0)
 
 

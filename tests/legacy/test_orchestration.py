@@ -15,7 +15,7 @@ BASE=Path(os.environ.get('BEMO_TEST_CODE_ROOT', Path(__file__).resolve().parents
 sys.path.insert(0,str(BASE))
 import config
 from systems.context_policy import (
-    needs_archive_memory, direct_specialist_route, tool_names_for_request,
+    needs_archive_memory, direct_specialist_route, tool_names_for_request, needs_engineering,
     compact_history, authorize_route, requires_verified_computer_action, PROJECT, PROJECT_FILE_QUESTION,
 )
 from systems.routing import parse_route_signal
@@ -33,7 +33,9 @@ tree=ast.parse(source)
 original_chat=next(c for c in tree.body if isinstance(c,ast.ClassDef) and c.name=='Chat')
 # Extract the actual production functions to test without GPU/ALSA/Whisper.
 method_names={'_project_context_wanted','_shared_tool_schemas','_tool_schemas_for_active_profile','_ollama_messages','_execute_shared_tool','_recent_routing_context','_ground_execution_response','_main_response_token_budget','respond','_turn_cancelled','_save_code_blocks'}
-method_names|={'_offer_just_accepted', 'history_char_budget'}  # v1.28.58: _save_code_blocks asks it (review 2026-10-19)
+method_names|={'_offer_just_accepted', 'history_char_budget', '_chat_room'}
+method_names|={'_answer_budget', '_counted_by_tokens'}  # answer room and the counted chat (2026-12-10)
+method_names|={'_start_work_log', '_note_tool_for_work_log', '_finish_work_log', '_work_log_for_brain', '_plan_for_brain'}  # workbench W1-W2 (2026-12-06)  # v1.28.58: _save_code_blocks asks it (review 2026-10-19)
 methods=[m for m in original_chat.body if isinstance(m,ast.FunctionDef) and m.name in method_names
          or isinstance(m,ast.Assign) and getattr(m.targets[0],'id','') in {'_AGREEMENT','_OFFER_TO_WRITE'}]
 classnode=ast.ClassDef(name='ChatUnderTest',bases=[],keywords=[],body=methods,decorator_list=[])
@@ -41,7 +43,7 @@ exec(compile(ast.fix_missing_locations(ast.Module(body=[classnode],type_ignores=
     'config':config,'logger':logger,'time':time,'json':json,'re':re,'os':os,'Path':Path,
     'PROJECT':PROJECT,'PROJECT_FILE_QUESTION':PROJECT_FILE_QUESTION,
     'tool_names_for_request':tool_names_for_request,'needs_archive_memory':needs_archive_memory,
-    'direct_specialist_route':direct_specialist_route,'parse_route_signal':parse_route_signal,'authorize_route':authorize_route,'requires_verified_computer_action':requires_verified_computer_action,
+    'direct_specialist_route':direct_specialist_route,'needs_engineering':needs_engineering,'parse_route_signal':parse_route_signal,'authorize_route':authorize_route,'requires_verified_computer_action':requires_verified_computer_action,
     'engineering_tool_schemas':lambda:[{'function':{'name':n}} for n in ['calculate_python','solve_math','convert_units','mechanical_calculator','inspect_cad','thermal_calculator','electrical_calculator']],
     'vision_tool_schemas':lambda:[{'function':{'name':n}} for n in ['crop_zoom_image','ocr_image']],
     'diagnostics_tool_schema':lambda:{'function':{'name':'hardware_diagnostics'}},
@@ -80,11 +82,17 @@ class BaseHarness(ChatUnderTest):
     chat_history=[]
     chat_history_ids=[]
     conversation_summary='OLD MEMORY SUMMARY'
+    brains_mode=None  # project mode's Auto / Manual toggle (2026-12-09); None outside project mode
+    def _project_brains(self):return self.brains_mode
+    def _handoff_view(self):return None  # no hand-offs without a project folder (2026-12-10)
+    def _project_mode(self):return self.brains_mode is not None  # the workbench is up when it has a brain mode
+    def _brain_menu_name(self,profile):return config.MODEL_PROFILES[profile].get('menu_name',profile)
     def _effective_context(self):return 8192
     def _older_memory_context(self,q):return 'OLD SEARCH RESULT'
     def _project_tool_schemas(self):return []
     def _apply_project_classification(self,q):return None
     def _record_message(self,role,content):pass
+    def _condense_newest(self):pass  # per-message condensing (2026-12-10), tested in test_compaction
     def _set_live_assistant_text(self,content):pass
     def speak(self,*args,**kw):pass
     def _coding_spoken_text(self,text):return 'Coding done.'
@@ -188,6 +196,52 @@ class OrchestrationTests(unittest.TestCase):
         self.c._run_model_agent=lambda q, **kw:'ROUTE: ENGINEERING' if not kw.get('suppress_handoffs') else 'Direct answer.'
         self.c.respond('Can you help with this?')
         self.assertEqual(self.c.switch_calls,[])
+    def test_project_mode_auto_hands_on_from_a_specialist(self):
+        # 2026-12-09: on Auto a specialist stays loaded, so a request plainly for another one goes to it.
+        self.c.brains_mode='auto'
+        self.c._switch_profile('coding')
+        self.c.switch_calls=[]
+        said=[]
+        self.c.speak=lambda text,**kw:said.append(text)
+        self.c.respond('Calculate the shaft torque and bearing load')
+        self.assertEqual(self.c.switch_calls,['engineering'])
+        self.assertIn('Switching to the Engineering brain.',said)
+    def test_project_mode_auto_lets_a_specialist_go_back_to_main(self):
+        self.c.brains_mode='auto'
+        self.c._switch_profile('coding')
+        self.c.switch_calls=[]
+        self.c._run_model_agent=lambda q, **kw:'ROUTE: MAIN' if not kw.get('suppress_handoffs') else 'Direct answer.'
+        self.c.respond('What should I name the shelf?')
+        self.assertEqual(self.c.switch_calls,['normal'])
+    def test_project_mode_auto_doesnt_keep_the_slow_brain_for_chat(self):
+        # 2026-12-09: Engineering thinks for minutes before every answer; on Auto a "thanks" goes back to Main.
+        self.c.brains_mode='auto'
+        self.c._switch_profile('engineering')
+        self.c.switch_calls=[]
+        self.c.respond('Thanks, that helps.')
+        self.assertEqual(self.c.switch_calls,['normal'])
+        self.c._switch_profile('engineering')
+        self.c.switch_calls=[]
+        self.c.respond('Calculate the shaft torque and bearing load')
+        self.assertEqual(self.c.switch_calls,[])  # its own work stays with it
+        self.c.brains_mode='manual'
+        self.c.respond('Thanks, that helps.')
+        self.assertEqual(self.c.switch_calls,[])  # Manual: only the owner switches
+    def test_back_to_main_only_in_project_mode(self):
+        self.c._switch_profile('coding')
+        self.c.switch_calls=[]
+        self.c._run_model_agent=lambda q, **kw:'ROUTE: MAIN' if not kw.get('suppress_handoffs') else 'Direct answer.'
+        self.c.respond('What should I name the shelf?')
+        self.assertEqual(self.c.switch_calls,[])
+    def test_project_mode_manual_answers_and_names_the_better_brain(self):
+        self.c.brains_mode='manual'
+        said=[]
+        self.c.speak=lambda text,**kw:said.append(text)
+        self.c.respond('Calculate the shaft torque and bearing load')
+        self.assertEqual(self.c.switch_calls,[])
+        self.assertEqual(self.c.role_calls,[('normal',True)])  # answered here, without offering a hand-off
+        self.assertEqual(said[-1],'The Engineering brain would do this better. Pick it in the brain menu, or say use '
+                                  'the engineering brain.')
     def test_missing_model_switch_fails_without_fake_success(self):
         self.c._switch_profile=lambda profile:(False,'Could not load specialist')
         self.c.respond('Calculate the shaft torque')

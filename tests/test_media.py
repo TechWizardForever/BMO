@@ -95,6 +95,21 @@ class MediaTests(unittest.TestCase):
         self.assertIsNone(m.play_request("what's playing"))
 
 
+class OnlyTheLibraryFolders(unittest.TestCase):
+    def test_videos_outside_movies_and_tv_shows_are_ignored(self):
+        # 2026-12-03: a clip exported straight into Videos ("SecondRender.mp4") showed up in the movie menu.
+        videos = Path(tempfile.mkdtemp())
+        (videos / "Movies").mkdir()
+        (videos / "Movies" / "Ponyo.2008.mkv").write_bytes(b"x")
+        (videos / "tv shows" / "Show" / "Season 1").mkdir(parents=True)
+        (videos / "tv shows" / "Show" / "Season 1" / "Show - S01E01.mkv").write_bytes(b"x")
+        (videos / "SecondRender.mp4").write_bytes(b"x")
+        (videos / "Screencasts").mkdir()
+        (videos / "Screencasts" / "clip.mp4").write_bytes(b"x")
+        self.assertEqual(sorted(v.path.name for v in m.library([videos])), ["Ponyo.2008.mkv", "Show - S01E01.mkv"])
+        self.assertEqual([v.path.name for v in m.library([videos / "Movies"])], ["Ponyo.2008.mkv"])  # the folder itself
+
+
 class BareCommandTests(unittest.TestCase):
     def test_movie_commands_always_need_hey_bmo(self):
         # 2026-10-31: a movie's or game's own sound talks too, so nothing for them works without "Hey BMO"

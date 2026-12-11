@@ -18,6 +18,7 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 import config
+from systems.typing_box import Typed
 from systems import gui_control
 from systems.apps import AppEntry, match_app, spoken_app_name
 from systems.computer import ComputerController, ComputerControlError
@@ -557,7 +558,7 @@ class ApprovalListeningTests(unittest.TestCase):
         ns = {"config": config, "re": re, "logger": types.SimpleNamespace(info=lambda *a, **k: None,
                                                                           warning=lambda *a, **k: None),
               "time": types.SimpleNamespace(monotonic=lambda: self.now[0]),
-              "State": types.SimpleNamespace(RESPONDING="r", THINKING="t")}
+              "State": types.SimpleNamespace(RESPONDING="r", THINKING="t"), "Typed": Typed}
         src_norm = next((n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name == "_normalize_command_text"), None)
         self.assertIsNotNone(src_norm)
         exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(
@@ -570,7 +571,7 @@ class ApprovalListeningTests(unittest.TestCase):
         c._active_microphone, c.stop_event = object(), types.SimpleNamespace(is_set=lambda: False)
         c.spoken, heard = [], list(heard)
 
-        def listen(source):
+        def listen(source, take_typed=False):
             self.now[0] += 5.0
             return heard.pop(0) if heard else None
         c.listen, c.speak = listen, c.spoken.append

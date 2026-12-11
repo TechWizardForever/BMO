@@ -98,3 +98,57 @@ class ToolRoundTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LongChatTests(unittest.TestCase):
+    """Where tidy-ups keep the chat in bounds (project mode, and chat mode on ik_llama.cpp) it gets all the room they
+    allow (2026-12-10): capped at half the prompt, a long chat lost its oldest message from the front on every turn, so
+    the brain read the whole chat again each time, and what it lost wasn't in the notes yet."""
+
+    def talk(self, exchanges):
+        return [m for n in range(exchanges) for m in (
+            {"role": "user", "content": f"Question {n}: " + "how should I wire the next part? " * 18},
+            {"role": "assistant", "content": f"Answer {n}: " + "use the 2/0 cable and the Class T fuse. " * 15})]
+
+    def test_a_long_chat_keeps_its_start_turn_after_turn(self):
+        from unittest import mock
+        history = self.talk(10)  # about 12,000 characters: more than half the prompt
+        with mock.patch.object(config, "ENGINE_READY", True):
+            c = chat(history + [{"role": "user", "content": "And next?"}])
+            first = [m["content"] for m in c._ollama_messages("And next?") if m["role"] != "system"]
+            self.assertTrue(first[0].startswith("Question 0: "), first[0][:40])
+            self.assertNotIn("[prompt-truncated", "".join(first))
+            c.chat_history = history + self.talk(11)[-2:] + [{"role": "user", "content": "Then?"}]
+            second = [m["content"] for m in c._ollama_messages("Then?") if m["role"] != "system"]
+            self.assertEqual(second[:len(first) - 1], first[:-1])  # the same start: only what's new is read
+        with mock.patch.object(config, "ENGINE_READY", False):  # on Ollama the face's chat keeps its old half
+            c = chat(history + [{"role": "user", "content": "And next?"}])
+            kept = [m["content"] for m in c._ollama_messages("And next?") if m["role"] != "system"]
+            self.assertFalse(kept[0].startswith("Question 0: "))
+
+    def test_the_older_conversations_summary_comes_after_the_chat(self):
+        from systems.context_policy import needs_archive_memory
+        question = "Do you remember what we talked about last week?"
+        self.assertTrue(needs_archive_memory(question))
+        c = chat(self.talk(2) + [{"role": "user", "content": question}])
+        c.conversation_summary = "Last week: a garage shelf, 3/4 inch plywood."
+        messages = c._ollama_messages(question)
+        where = next(n for n, m in enumerate(messages) if "Long-term conversation summary" in m["content"])
+        last_chat = max(n for n, m in enumerate(messages) if m["content"].startswith("Answer 1: "))
+        self.assertGreater(where, last_chat)  # after the conversation: its start stays the same
+
+    def test_a_counted_chat_is_budgeted_at_its_real_characters_a_token(self):
+        # 2026-12-10: at the cautious 2.6 characters a token, plain talk (about 4.4) ran out of characters long before
+        # the brain's limit in tokens, and lost its oldest message every turn.
+        from unittest import mock
+        history = self.talk(20)  # about 24,000 characters: more than the cautious budget holds
+        with mock.patch.object(config, "ENGINE_READY", True):
+            c = chat(history + [{"role": "user", "content": "And next?"}])
+            cautious = [m["content"] for m in c._ollama_messages("And next?") if m["role"] != "system"]
+            self.assertFalse(cautious[0].startswith("Question 0: "))  # not counted yet: the cautious budget
+            c._last_prompt_ratio = 4.4
+            counted = [m["content"] for m in c._ollama_messages("And next?") if m["role"] != "system"]
+            self.assertTrue(counted[0].startswith("Question 0: "), counted[0][:40])
+            c._last_prompt_ratio = 9.0  # never more than 4.5 a token, whatever was measured
+            self.assertLessEqual(sum(len(t) for t in [m["content"] for m in c._ollama_messages("And next?")]),
+                                 int(8192 * 4.5))

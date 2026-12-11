@@ -7,21 +7,18 @@ than giving models permanent root access.
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
 
 import psutil
 
 from systems.gui_control import (
-    CHANGE, CRITICAL, NAVIGATE, action_summary, classify, compact_view, host_accessibility_backend,
+    CHANGE, CRITICAL, NAVIGATE, action_summary, classify, compact_view,
     snapshot_changed, step_level, verify,
 )
 
@@ -116,6 +113,7 @@ class ComputerController:
         python_executable: str | None = None,
         gui_backend=None,
         protected_pids=None,
+        projects_root: str | Path | None = None,
     ):
         self.screenshot_dir = Path(screenshot_dir).expanduser()
         self.action_timeout_seconds = max(1.0, float(action_timeout_seconds))
@@ -128,6 +126,8 @@ class ComputerController:
         self.python_executable = python_executable
         self._gui_backend = gui_backend
         self._protected_pids = protected_pids or _bemo_process_tree
+        # BMO's projects: git in a repo BMO made there runs unasked; anywhere else it's asked first.
+        self.projects_root = Path(projects_root).expanduser() if projects_root is not None else None
 
     def _gui(self):
         if self._gui_backend is None:
@@ -352,6 +352,10 @@ class ComputerController:
             asked = self._extra_command_rules(exe, args, command)
             if asked:
                 return asked
+            if exe == "git" and self._git_needs_asking(argv, cwd):
+                return {"confirmation_required": True,
+                        "summary": "Run git in a folder BMO didn't make (its own settings could run a program): "
+                                   + command}
         if not admin and exe in self.PRIVILEGE_WRAPPERS:
             return {
                 "blocked": True,
@@ -507,6 +511,29 @@ class ComputerController:
                                              "--verbose", "--prop", "--version"} for a in args):
             return ask("Change the screen")
         return None
+
+    def _git_needs_asking(self, argv: list[str], cwd: str | None) -> bool:
+        """Git in a repo BMO didn't make is asked first (the owner's call, 2026-12-09): a repo's own settings
+        (fsmonitor, filters, diff drivers) can run a program even on "git status". Outside any repo, git reads none."""
+        folder = Path(cwd).expanduser() if cwd else Path.cwd()
+        rest = [str(a) for a in argv[1:]]
+        while rest and rest[0].startswith("-"):
+            option = rest.pop(0)
+            if option == "-C" and rest:
+                folder = folder / Path(rest.pop(0)).expanduser()
+            elif option not in {"--no-pager", "-P", "--version", "--help"}:
+                return True  # --git-dir, --work-tree, --bare and the like point git somewhere else
+        if not rest or rest[0] in {"version", "help"}:
+            return False
+        try:
+            folder = folder.resolve(strict=False)
+        except OSError:
+            return True
+        top = next((p for p in (folder, *folder.parents) if (p / ".git").exists()), None)
+        if top is None:
+            return False
+        from systems.projects import bemo_made_repo
+        return self.projects_root is None or not bemo_made_repo(top, self.projects_root)
 
     @staticmethod
     def _unwrap(argv: list[str]) -> list[str] | None:
@@ -832,10 +859,7 @@ class ComputerController:
             raise ComputerControlError(f"Source does not exist: {source}")
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists() or destination.is_symlink():
-            if destination.is_dir() and not destination.is_symlink():
-                shutil.rmtree(destination)
-            else:
-                destination.unlink()
+            self._discard(destination)  # what it replaces goes to the Trash (2026-12-09)
         if source.is_dir() and not source.is_symlink():
             shutil.copytree(source, destination, symlinks=True)
         else:
@@ -851,10 +875,7 @@ class ComputerController:
             raise ComputerControlError(f"Source does not exist: {source}")
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists() or destination.is_symlink():
-            if destination.is_dir() and not destination.is_symlink():
-                shutil.rmtree(destination)
-            else:
-                destination.unlink()
+            self._discard(destination)  # what it replaces goes to the Trash (2026-12-09)
         shutil.move(str(source), str(destination))
         return {"ok": True, "source": str(source), "destination": str(destination)}
 
@@ -864,19 +885,27 @@ class ComputerController:
         if not path.exists() and not path.is_symlink():
             # Not a success: Main read "already missing" as done (live 2026-10-20).
             raise ComputerControlError(f"Path does not exist: {path}; nothing was deleted")
+        if path.is_dir() and not path.is_symlink() and not bool(payload.get("recursive")):
+            raise ComputerControlError("Deleting a directory requires recursive=true and confirmation.")
+        if self._discard(path):
+            return {"ok": True, "path": str(path), "trashed": True}
+        return {"ok": True, "path": str(path), "deleted": True}
+
+    def _discard(self, path: Path) -> bool:
+        """`path`, a file or a whole folder, to the desktop Trash, where the owner can get it back; deleted for good only
+        when there's no Trash (the owner's rule, 2026-12-09: folders and replaced files went for good before). True
+        when it went to the Trash."""
+        trash = self._trash_command()
+        if trash:
+            completed = subprocess.run([*trash, str(path)], capture_output=True, text=True, timeout=60, check=False)
+            if completed.returncode != 0:
+                raise ComputerControlError((completed.stderr or completed.stdout or "Moving to trash failed.").strip())
+            return True
         if path.is_dir() and not path.is_symlink():
-            if not bool(payload.get("recursive")):
-                raise ComputerControlError("Deleting a directory requires recursive=true and confirmation.")
             shutil.rmtree(path)
         else:
-            trash = self._trash_command()
-            if trash:
-                completed = subprocess.run([*trash, str(path)], capture_output=True, text=True, timeout=30, check=False)
-                if completed.returncode != 0:
-                    raise ComputerControlError((completed.stderr or completed.stdout or "Moving to trash failed.").strip())
-                return {"ok": True, "path": str(path), "trashed": True}
             path.unlink()
-        return {"ok": True, "path": str(path), "deleted": True}
+        return False
 
     @staticmethod
     def _trash_command() -> list[str] | None:
@@ -934,7 +963,7 @@ class ComputerController:
 
     def launch(self, payload: dict) -> dict:
         argv = self._resolve_program(self._argv(payload))
-        assessment = self._command_assessment(argv)
+        assessment = self._command_assessment(argv, cwd=payload.get("cwd"))
         if assessment.get("blocked"):
             raise ComputerControlError(assessment.get("summary", "Command is blocked."))
         proc = subprocess.Popen(

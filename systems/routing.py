@@ -11,6 +11,7 @@ KNOWN_ROUTE_LABELS = {
     "ENGINEERING",
     "FAST_VISION",
     "DEEP_TECHNICAL_VISION",
+    "MAIN",  # back to Main from a specialist, in project mode with brains on Auto only (2026-12-09)
 }
 
 _ROUTE_RE = re.compile(r"^\s*ROUTE\s*:\s*([A-Z0-9 _-]+)\s*$", re.IGNORECASE)

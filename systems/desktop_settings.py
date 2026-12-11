@@ -184,7 +184,9 @@ class RevertJournal:
 
     def record(self, kind: str, previous) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps({"kind": kind, "previous": previous}), encoding="utf-8")
+        temp = self.path.with_suffix(".tmp")  # whole or not at all: a torn file would lose the value to put back
+        temp.write_text(json.dumps({"kind": kind, "previous": previous}), encoding="utf-8")
+        os.replace(temp, self.path)
 
     def clear(self) -> None:
         self.path.unlink(missing_ok=True)

@@ -66,6 +66,53 @@ def _to_trash(path: Path) -> bool:
         return False
 
 
+# A repo's own settings that can't run a program. Others can, even on "git status" or "git add": fsmonitor, filters,
+# diff and merge drivers, pagers, editors, includes (2026-12-09).
+_PLAIN_GIT_SETTING = re.compile(
+    r"(?:core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf"
+    r"|eol|safecrlf|quotepath|abbrev|compression|longpaths|checkstat|trustctime)"
+    r"|user\.(name|email)|init\.defaultbranch|pull\.(rebase|ff)|push\.(default|autosetupremote)|fetch\.prune"
+    r"|gc\.auto|extensions\.objectformat"
+    r"|remote\..+\.(url|pushurl|fetch|tagopt|prune|mirror|skipdefaultupdate)"
+    r"|branch\..+\.(remote|pushremote|merge|rebase|description|vscode-merge-base)"
+    r"|submodule\..+\.(url|active|branch))\Z", re.S)
+
+
+def git_settings_safe(workspace: Path) -> bool:
+    """Whether the repo in `workspace` has only plain settings of its own, so git can run there without running one
+    of its programs. A .git that points somewhere else isn't."""
+    git_dir = Path(workspace) / ".git"
+    if (not git_dir.is_dir() or git_dir.is_symlink() or (git_dir / "commondir").exists()
+            or (git_dir / "config.worktree").exists()):
+        return False
+    try:
+        listed = subprocess.run(["git", "config", "--file", str(git_dir / "config"), "--list", "--name-only", "-z"],
+                                capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return listed.returncode == 0 and all(_PLAIN_GIT_SETTING.fullmatch(name)
+                                          for name in listed.stdout.split("\0") if name)
+
+
+def bemo_made_repo(top: Path, projects_root: Path) -> bool:
+    """Whether the repo at `top` is one BMO made: a project's workspace whose .git BMO started itself (not one that
+    came with an import), with only plain settings. Git anywhere else is asked first (the owner's call, 2026-12-09)."""
+    try:
+        top, root = Path(top).resolve(), Path(projects_root).resolve()
+    except OSError:
+        return False
+    if top.name != "workspace" or top.parent.parent != root:
+        return False
+    try:
+        metadata = json.loads((top.parent / "project.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    made = metadata.get("git_made_by_bemo") if isinstance(metadata, dict) else False
+    if made is None:  # projects from before 2026-12-09: BMO started the git of every project it didn't import
+        made = not (metadata.get("imported_at") or metadata.get("import_source"))
+    return made is True and git_settings_safe(top)
+
+
 def _slugify(value: str) -> str:
     value = re.sub(r"[^a-zA-Z0-9]+", "-", value.strip().lower()).strip("-")
     return value[:64] or "project"
@@ -123,6 +170,7 @@ class ProjectManager:
     ):
         self.data_root = Path(data_root).expanduser()
         self.projects_root = Path(projects_root).expanduser()
+        self.written: list[str] = []  # project files BMO wrote since the work log last took them (systems/worklog.py)
         self.state_path = self.data_root / "project_state.json"
         self.import_staging_root = self.data_root / "imports"
         self.projects_root.mkdir(parents=True, exist_ok=True)
@@ -209,8 +257,62 @@ class ProjectManager:
                 continue
             metadata = self._read_metadata(child.name)
             metadata["active"] = child.name == self._active_slug
+            metadata.setdefault("status", "active")
+            worked = self.last_worked_on(child.name, metadata)
+            metadata["last_worked_at"] = worked.isoformat(timespec="seconds") if worked else None
             projects.append(metadata)
         return projects
+
+    # A project's status (workbench W5, 2026-12-06): active, on hold or done, set by voice. Only a word in project.json;
+    # nothing is closed, moved or locked by it.
+    STATUSES = ("active", "on hold", "done")
+
+    def set_project_status(self, slug: str, status: str) -> dict:
+        if status not in self.STATUSES:
+            raise ValueError(f"Unknown project status: {status}")
+        metadata = self._read_metadata(slug)
+        metadata["status"] = status
+        metadata["updated_at"] = _utc_now()
+        self._write_metadata(slug, metadata)
+        return metadata
+
+    def rename_project(self, slug: str, name: str) -> dict:
+        """The name BMO says and shows; the folder keeps its first name, so nothing that points at it breaks."""
+        name = " ".join(str(name).split()).strip(" .")
+        if not name:
+            raise ValueError("A project needs a name.")
+        metadata = self._read_metadata(slug)
+        metadata["name"] = name
+        metadata["updated_at"] = _utc_now()
+        self._write_metadata(slug, metadata)
+        return metadata
+
+    def last_worked_on(self, slug: str, metadata: dict | None = None) -> datetime | None:
+        """When a brain last worked on it (the work log's newest entry), else when it was last opened or made."""
+        times = []
+        try:
+            with (self._project_dir(slug) / "worklog.jsonl").open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, handle.tell() - 4096))
+                tail = handle.read().decode("utf-8", "replace").splitlines()
+            for line in reversed(tail):
+                try:
+                    times.append(json.loads(line.lstrip("\x00"))["at"])
+                    break
+                except (ValueError, KeyError, TypeError):
+                    continue
+        except OSError:
+            pass
+        metadata = metadata if metadata is not None else self._read_metadata(slug)
+        times += [metadata.get("last_opened_at"), metadata.get("created_at")]
+        found = []
+        for value in times:
+            try:
+                when = datetime.fromisoformat(str(value))
+            except (TypeError, ValueError):
+                continue
+            found.append(when.astimezone())  # the log's times have no zone: they're this computer's
+        return max(found) if found else None
 
     def resolve_project(self, name_or_slug: str) -> str | None:
         wanted = _slugify(name_or_slug)
@@ -257,6 +359,8 @@ class ProjectManager:
             "last_opened_at": _utc_now(),
             "project_summary_last_message_id": 0,
         }
+        if import_from is not None:
+            metadata["import_source"] = str(source)
         self._write_metadata(slug, metadata)
         _atomic_write_text(
             self._memory_path(slug),
@@ -996,7 +1100,7 @@ class ProjectManager:
     # ------------------------------------------------------------------
     # Sandboxed project file tools used by coding models
     # ------------------------------------------------------------------
-    def _safe_workspace_path(self, relative_path: str, *, must_exist: bool = False) -> Path:
+    def _safe_workspace_path(self, relative_path: str, *, must_exist: bool = False, writing: bool = False) -> Path:
         slug = self._active_slug
         if not slug:
             raise RuntimeError("No active project")
@@ -1009,6 +1113,8 @@ class ProjectManager:
             candidate.relative_to(workspace)
         except ValueError as exc:
             raise ValueError("Path escapes the active project workspace") from exc
+        if writing and ".git" in candidate.relative_to(workspace).parts:
+            raise ValueError("The project's .git folder is BMO's history; it isn't written by tools")
         if must_exist and not candidate.exists():
             raise FileNotFoundError(str(relative_path))
         return candidate
@@ -1050,16 +1156,18 @@ class ProjectManager:
         return "\n".join(f"{i}: {line}" for i, line in enumerate(selected, start=start))
 
     def write_workspace_file(self, relative_path: str, content: str) -> str:
-        path = self._safe_workspace_path(relative_path, must_exist=False)
+        path = self._safe_workspace_path(relative_path, must_exist=False, writing=True)
         if len(content.encode("utf-8")) > self.max_file_bytes * 2:
             raise ValueError("Refusing an unexpectedly large generated file")
         path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(path, content)
         self._last_index_time[self._active_slug] = 0.0
-        return f"wrote {path.relative_to(self._workspace(self._active_slug)).as_posix()}"
+        relative = path.relative_to(self._workspace(self._active_slug)).as_posix()
+        self.written.append(relative)
+        return f"wrote {relative}"
 
     def replace_workspace_text(self, relative_path: str, old_text: str, new_text: str, count: int = 1) -> str:
-        path = self._safe_workspace_path(relative_path, must_exist=True)
+        path = self._safe_workspace_path(relative_path, must_exist=True, writing=True)
         text = path.read_text(encoding="utf-8")
         occurrences = text.count(old_text)
         if occurrences == 0:
@@ -1068,7 +1176,17 @@ class ProjectManager:
         updated = text.replace(old_text, new_text, replace_count)
         _atomic_write_text(path, updated)
         self._last_index_time[self._active_slug] = 0.0
+        self.written.append(path.relative_to(self._workspace(self._active_slug)).as_posix())
         return f"replaced {min(occurrences, replace_count)} occurrence(s) in {relative_path}"
+
+    def take_written(self) -> list[str]:
+        """The project files written since the last call, and start over."""
+        taken, self.written = list(getattr(self, "written", [])), []
+        return taken
+
+    def project_dir(self, slug: str | None = None) -> Path | None:
+        slug = slug or self._active_slug
+        return self._project_dir(slug) if slug else None
 
     def search_workspace_text(self, query: str, limit: int = 5) -> str:
         results = self.search_project(query, limit=max(1, min(int(limit), 10)))
@@ -1148,8 +1266,10 @@ class ProjectManager:
         return shutil.which("git") is not None
 
     def _git(self, slug: str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+        # No hooks and no fsmonitor: a project's own .git (one imported from a USB stick, say) could otherwise run a
+        # program at BMO's next snapshot, with no spoken yes (2026-12-09).
         return subprocess.run(
-            ["git", *args],
+            ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
             cwd=self._workspace(slug),
             text=True,
             stdout=subprocess.PIPE,
@@ -1165,6 +1285,23 @@ class ProjectManager:
         workspace = self._workspace(slug)
         if not (workspace / ".git").exists():
             self._git(slug, "init")
+            metadata = self._read_metadata(slug)
+            metadata["git_made_by_bemo"] = True
+            self._write_metadata(slug, metadata)
+        if not git_settings_safe(workspace):
+            # A repo with settings that run programs (one imported from a USB stick, say): BMO's own git leaves it be.
+            return False
+        # Python's caches from a compile check (workbench W4) stay out of snapshots and undo. In .git/info/exclude, so
+        # none of the owner's files change.
+        exclude = workspace / ".git" / "info" / "exclude"
+        try:
+            text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+            if "__pycache__/" not in text.splitlines():
+                exclude.parent.mkdir(parents=True, exist_ok=True)
+                exclude.write_text(text + ("\n" if text and not text.endswith("\n") else "")
+                                   + "# BMO: Python's caches\n__pycache__/\n*.pyc\n", encoding="utf-8")
+        except OSError:
+            pass
         # Local-only identity; no GitHub or network connection is required.
         self._git(slug, "config", "user.name", self.git_name)
         self._git(slug, "config", "user.email", self.git_email)
@@ -1175,7 +1312,7 @@ class ProjectManager:
         if not slug:
             return {"ok": False, "reason": "no-active-project"}
         if not self.ensure_git(slug):
-            return {"ok": False, "reason": "git-not-installed"}
+            return {"ok": False, "reason": "git-settings-unsafe" if self.git_available() else "git-not-installed"}
         self._git(slug, "add", "-A")
         diff = self._git(slug, "diff", "--cached", "--quiet", check=False)
         if diff.returncode == 0:
@@ -1438,6 +1575,7 @@ class ProjectManager:
                     "import_source": str(source),
                     "import_verified": True,
                     "imported_bemo_bundle": True,
+                    "git_made_by_bemo": False,  # set when BMO starts its git; never taken from the stick
                 })
                 metadata.setdefault("created_at", _utc_now())
                 metadata.setdefault("project_summary_last_message_id", 0)
@@ -1462,6 +1600,7 @@ class ProjectManager:
                         "import_source": str(source),
                         "import_verified": True,
                         "imported_bemo_bundle": False,
+                        "git_made_by_bemo": False,  # set when BMO starts its git
                     },
                 )
 

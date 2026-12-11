@@ -49,5 +49,41 @@ class StandbyBrainTests(unittest.TestCase):
         self.assertIn("service.standby_unload_at = None  # after a crash loop", src)
 
 
+class UnloadWaitTests(unittest.TestCase):
+    """A brain switch loads the new brain only once the old one has left memory: two 30B brains don't fit, and one
+    loaded beside another ran Ollama out of memory (2026-12-09)."""
+
+    def fake(self, listings):
+        listings = iter(listings)
+        last = []
+
+        def loaded():
+            nonlocal last
+            last = next(listings, last)
+            return last
+        return types.SimpleNamespace(_loaded_ollama_models=loaded,
+                                     _model_name_matches=supervisor.SupervisorService._model_name_matches)
+
+    def test_waits_until_the_old_brain_is_gone(self):
+        service = self.fake([["qwen3-main:30b"], ["qwen3-main:30b"], []])
+        with mock.patch.object(supervisor.time, "sleep") as slept:
+            self.assertTrue(supervisor.SupervisorService._wait_until_unloaded(service, {"qwen3-main:30b"}, 5))
+        self.assertEqual(slept.call_count, 2)
+
+    def test_gives_up_while_it_is_still_loaded(self):
+        service = self.fake([["qwen3-main:30b"]])
+        with mock.patch.object(supervisor.time, "sleep"), \
+                mock.patch.object(supervisor.time, "monotonic", side_effect=[0.0, 1.0, 21.0]):
+            self.assertFalse(supervisor.SupervisorService._wait_until_unloaded(service, {"qwen3-main:30b"}, 20))
+
+    def test_nothing_to_wait_for(self):
+        self.assertTrue(supervisor.SupervisorService._wait_until_unloaded(self.fake([["other:7b"]]), {"qwen3-main:30b"}))
+        self.assertTrue(supervisor.SupervisorService._wait_until_unloaded(self.fake([]), set()))
+
+    def test_wired_in(self):
+        src = (ROOT / "supervisor.py").read_text()
+        self.assertIn("if preload and not requested_already_resident and not self._wait_until_unloaded(seen):", src)
+
+
 if __name__ == "__main__":
     unittest.main()

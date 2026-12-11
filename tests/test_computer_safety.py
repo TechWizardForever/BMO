@@ -51,7 +51,8 @@ class SafetyReviewTests(unittest.TestCase):
         self.assertAsked(self.run_asks("trash-empty"), critical=True)
 
     def test_everyday_read_only_commands_stay_free(self):
-        for argv in (["ls", "-la"], ["git", "status"], ["git", "log", "-5"], ["pip", "list"], ["pip3", "show", "pygame"],
+        # git status and git log: free only in a project repo BMO made (test_git_ask_first.py, 2026-12-09).
+        for argv in (["ls", "-la"], ["pip", "list"], ["pip3", "show", "pygame"],
                      ["tar", "-tf", "a.tar"], ["unzip", "-l", "a.zip"], ["systemctl", "--user", "status", "bemo"],
                      ["xrandr", "--query"], ["xrandr"], ["wmctrl", "-l"], ["gio", "info", "x"], ["df", "-h"]):
             self.assertFree(self.run_asks(*argv))

@@ -163,7 +163,7 @@ class SpeakPausesMicTests(unittest.TestCase):
         src = (ROOT / "systems" / "chat.py").read_text()
         chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
         methods = [n for n in chat.body if isinstance(n, ast.FunctionDef)
-                   and n.name in {"speak", "_suspend_microphone_capture", "_microphone_stream"}]
+                   and n.name in {"speak", "_suspend_microphone_capture", "_microphone_stream", "_voice_on"}]
         order = []
 
         class Pipeline:

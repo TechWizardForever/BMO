@@ -13,11 +13,9 @@ import csv
 import io
 import json
 import math
-import os
 import re
 import shutil
 import socket
-import statistics
 import subprocess
 import time
 import urllib.parse

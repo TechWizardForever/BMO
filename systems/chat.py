@@ -1,4 +1,5 @@
 import re
+from collections import deque
 import http.client
 import json
 import os
@@ -34,7 +35,7 @@ from systems.context_policy import (
     PROJECT, PROJECT_FILE_QUESTION, READ_ONLY_PROJECT_TOOLS,
     needs_archive_memory, tool_names_for_request, direct_specialist_route,
     compact_history, authorize_route, requires_verified_computer_action,
-    coding_work_request,
+    coding_work_request, needs_engineering,
 )
 from systems.windows_screensaver import WindowsScreensaverManager
 from systems.first_boot import SetupView
@@ -48,6 +49,7 @@ from systems.sound import host_sound, needs_ok, parse_sound_command, plan_change
 from systems import calibration
 from systems import desktop_settings
 from systems.spoken_match import closest as closest_spoken
+from systems.typing_box import BrainPicked, Clicked, DropHint, Typed
 from systems.gui_control import (
     GUI_TOOL_SCHEMA, ROLE_HINTS, display_name, find_controls, numbered_view, open_dialog_text, parse_gui_command,
     resolve_window, view_changes,
@@ -114,6 +116,32 @@ class _Caption:
         self.text = text
 
 
+def _one_system_message(messages):
+    """The same prompt for a brain whose chat format keeps only its first system message (Qwen3-Coder in Ollama 0.40.5,
+    measured 2026-12-09): the system messages before the chat joined into one, and a later one put at the start of the
+    user message right after it, or sent as a user message when nothing follows. The words are unchanged."""
+    out, waiting = [], []
+    for message in messages:
+        if message.get("role") == "system":
+            if out and all(m.get("role") == "system" for m in out):
+                out[0] = {**out[0], "content": f"{out[0]['content']}\n\n{message.get('content', '')}"}
+            elif not out:
+                out.append(dict(message))
+            else:
+                waiting.append(str(message.get("content", "")))
+            continue
+        if waiting and message.get("role") == "user":
+            message = {**message, "content": "\n\n".join(waiting + [str(message.get("content", ""))])}
+            waiting = []
+        elif waiting:
+            out.append({"role": "user", "content": "\n\n".join(waiting)})
+            waiting = []
+        out.append(message)
+    if waiting:
+        out.append({"role": "user", "content": "\n\n".join(waiting)})
+    return out
+
+
 class _StreamingSpeechPipeline:
     """Ollama text -> persistent Piper voice -> bounded live PCM audio pipeline.
 
@@ -147,7 +175,7 @@ class _StreamingSpeechPipeline:
             self.cancelled.is_set()
             or self.chat.stop_event.is_set()
             or self.chat._turn_cancelled()
-            or not self.chat.interface_settings.tts_enabled
+            or not self.chat._voice_on()
         )
 
     def _start(self):
@@ -249,7 +277,7 @@ class _StreamingSpeechPipeline:
                 item = self.audio_queue.get()
                 if item is self._STOP:
                     break
-                if self.cancelled.is_set() or not self.chat.interface_settings.tts_enabled:
+                if self.cancelled.is_set() or not self.chat._voice_on():
                     continue
                 if isinstance(item, _Caption):
                     self.chat._set_caption(item.text)
@@ -387,6 +415,7 @@ class Chat:
         self._live_user_text = ""
         self._live_assistant_text = ""
         self._caption_text = ""
+        self._typed = deque()  # messages from the typing box (systems/typing_box.py), oldest first
 
         self.desktop_idle_monitor = DesktopIdleMonitor(query_interval_seconds=0.25)
 
@@ -558,6 +587,30 @@ class Chat:
         with self._visual_lock:
             self._last_user_activity_monotonic = time.monotonic()
 
+    # --- Typing to BMO (2026-12-07, systems/typing_box.py) ------------------------------------------------------------
+
+    def _typed_inbox(self):
+        inbox = getattr(self, "_typed", None)
+        if inbox is None:
+            inbox = self._typed = deque()
+        return inbox
+
+    def submit_typed(self, text):
+        """A message from the typing box, taken like "Hey BMO, <text>" as soon as he's listening again (after the turn
+        under way). Called from the window's thread. Its words stay out of the log, like anything typed."""
+        text = " ".join(str(text or "").split())
+        if text:
+            self._typed_inbox().append(Typed(text))
+            self.note_user_activity()
+            logger.info("TYPED message waiting ({} words)", len(text.split()))
+
+    def typed_waiting(self) -> int:
+        return len(self._typed_inbox())
+
+    def _take_typed(self):
+        inbox = self._typed_inbox()
+        return inbox.popleft() if inbox else None
+
     def _begin_model_switch_visual(self, from_label: str, to_label: str):
         with self._visual_lock:
             self._model_switch_generation += 1
@@ -607,7 +660,47 @@ class Chat:
         status["caption_started"] = getattr(self, "_caption_started", None)
         status["falling_asleep"] = getattr(self, "_falling_asleep_since", None)
         status["idle_seconds"] = self.desktop_idle_monitor.idle_seconds(internal_idle)
+        if (status["library"] or {}).get("kind") == "projects":
+            status["project_mode"] = self._project_mode_status(status, now)
         return status
+
+    def _project_mode_status(self, status, now):
+        """For the projects screen (2026-12-09): the status line above the input (what BMO is doing, with seconds while
+        he thinks or loads a brain), the brain toggle and menu, and what's been said this turn but isn't saved yet."""
+        state = self.state
+        busy = state in (State.THINKING, State.RESPONDING, State.TALKING)
+        if busy and getattr(self, "_turn_seen_at", None) is None:
+            self._turn_seen_at = now
+        elif not busy:
+            self._turn_seen_at = None
+        with self._visual_lock:
+            live_user, live_assistant = self._live_user_text, self._live_assistant_text
+        since = None
+        if status.get("model_switch_active"):
+            to = str(status.get("model_switch_to") or "")
+            profile = (config.MAIN_MODEL_PROFILE if to == "HANDLE_YOURSELF"
+                       else config.MODEL_ROUTE_TO_PROFILE.get(to, to))
+            line, since = f"Loading the {self._brain_menu_name(profile)} brain...", status.get("model_switch_started")
+        elif getattr(self, "_compacting_since", None) and (not busy or self.typing_locked()):
+            line, since = "Tidying up the chat...", self._compacting_since
+        elif state is State.TALKING:
+            line = "BMO is talking"
+        elif state in (State.THINKING, State.RESPONDING):
+            line, since = ("BMO is writing..." if live_assistant else "BMO is thinking..."), self._turn_seen_at
+        elif status.get("indicator") == "listening":
+            line = "Listening..."
+        else:
+            line = "Ready"
+        settings = getattr(self, "interface_settings", None)
+        return {"line": line, "since": since, "talking": state is State.TALKING, "indicator": status.get("indicator"),
+                "busy": busy or bool(status.get("model_switch_active")),
+                "brains": getattr(settings, "project_brains", "auto") if settings is not None else "auto",
+                "brain": self.active_profile_name, "brain_name": self._brain_menu_name(self.active_profile_name),
+                "choices": list(getattr(self, "_brain_choice_cache", None) or []),
+                "attached": [path.name for path in self._attachments()], "copying": int(getattr(self, "_copying", 0)),
+                "chat_full": self._chat_fullness_percent(), "typing_locked": self.typing_locked(),
+                "voice": bool(getattr(settings, "project_voice", True)) if settings is not None else True,
+                "live_user": live_user, "live_assistant": live_assistant}
 
     def _music_on_screen(self):
         """Whether music is playing, for the screen (systems/music_screen.py): asked of the Supervisor at most every
@@ -1381,8 +1474,11 @@ class Chat:
             return self._delete_from_list(command, asked)
         if asked:  # deleted from the list, by number or name. Never "number 1" with a stray word in front: that plays it.
             return self._open_project_list(command, to_delete=True) if asked["says_project"] else False
+        if view is not None and view.kind == "projects" and (self._screen_back(view, command)
+                                                             or self._handle_project_switch(command)):
+            return True
         if self._closes_carousel(command):
-            view.close()
+            self._close_screen(view)
             self.state = State.READY
             return True
         if view is None or not view.active:
@@ -1629,7 +1725,7 @@ class Chat:
             view.scroll(1 if action == "next" else -1)
             return True
         if action == "back":
-            view.close()
+            self._close_screen(view)
             return True
         if action == "shuffle" and view.kind == "music":
             threading.Thread(target=self._library_action, args=("controller", "shuffle"), name="bemo-pad-shuffle",
@@ -1646,6 +1742,10 @@ class Chat:
         view = getattr(self, "library_view", None)
         if view is None or not view.active or len(str(heard).split()) > 5:
             return False
+        if view.kind == "projects":
+            # Live 2026-12-10: a phone in the room was taken as a request. In the workbench speech always needs
+            # "Hey BMO" (the owner's call); typing never does.
+            return False
         if self._music_playing():
             return False  # a song's words could scroll, play or close it: "Hey BMO" first, as with a movie
         from systems import library
@@ -1654,12 +1754,18 @@ class Chat:
         asked = library.delete_request(heard)
         if asked:
             return self._delete_from_list(heard, asked) if view.kind == "projects" else False  # it still takes "Hey BMO, yes"
+        if view.kind == "projects" and (self._screen_back(view, heard) or self._handle_project_switch(heard)):
+            return True
         if self._closes_carousel(heard):
-            view.close()
+            self._close_screen(view)
             return True
         action = library.command(heard)
         if action is None or not self._screen_takes(view, action):
             return False
+        if (view.kind == "projects" and action[0] == "close"
+                and not re.search(r"^\W*(?:close|hide|exit|quit|leave|dismiss)\b"
+                                  r"|\b(?:projects?|work ?bench|work mode|productivity|chat|screen)\b", str(heard).lower())):
+            return False  # project mode stays until it's closed: a stray "never mind" in the room doesn't (2026-12-09)
         logger.info("LIBRARY {} without Hey BMO", action[0])
         try:
             return self._library_action(heard, *action)
@@ -1703,20 +1809,20 @@ class Chat:
         return self._say_local(command, line)
 
     def _open_project_list(self, command, to_delete=False):
-        """'Hey BMO, show my projects' (2026-11-02): a plain list on the library's screen."""
-        from systems import library
-        items = library.project_items(self.project_manager.list_projects())
+        """'Hey BMO, show my projects' (2026-11-02): the projects screen, a sidebar with the open one's conversation
+        beside it (2026-12-08)."""
+        items = self._show_projects()
         view = self.library_view
-        view.open("projects", items, grid=False)
-        self.note_user_activity()
+        slug = self.project_manager.active_slug
         if not items:
-            line = "I don't have any projects yet. Say, Hey BMO, create project, and a name."
+            line = "Project mode. You don't have any projects yet. Click new project, or say create project, and a name."
         elif to_delete:
             line = "Here are your projects. Say delete and its number."
-        elif len(items) == 1:
-            line = "Here's your project. Say open number one to open it."
+        elif slug:
+            name = next((str(item.title).removesuffix(" (open)") for item in items if item.key == slug), slug)
+            line = f"Project mode, on {name}."
         else:
-            line = f"Here are your projects, {len(items)} in all. Say open and a number"
+            line = "Project mode. Click a project, or say open and its number"
             line += ", or scroll down." if len(items) > view.per_page else "."
         logger.info("LIBRARY projects open: {} items", len(items))
         return self._say_local(command, line)
@@ -1724,7 +1830,6 @@ class Chat:
     def _delete_from_list(self, command, asked):
         """'Delete number 2' with the project list up (2026-11-03). He names it and it takes "Hey BMO, yes"; silence, or
         anything he can't hear, keeps it. It goes to the Trash, so it can be restored."""
-        from systems import library
         view, manager = self.library_view, self.project_manager
         self.note_user_activity()
         if "number" in asked:
@@ -1757,15 +1862,8 @@ class Chat:
             logger.exception("Could not move the project to the Trash")
             return self._say_local(command, f"I couldn't move {name} to the Trash, so it's still here.")
         logger.info("PROJECT moved to the Trash: {}", item.key)
-        if view.active and view.kind == "projects":
-            view.open("projects", library.project_items(manager.list_projects()), grid=False)
+        self._follow_project()  # the open one was closed on the way to the Trash
         return self._say_local(command, f"{name} is in the Trash, if you change your mind.")
-
-    def _close_project_list(self):
-        """The list marks which project is open, so it goes once that changes."""
-        view = getattr(self, "library_view", None)
-        if view is not None and view.kind == "projects":
-            view.close()
 
     def _library_action(self, command, action, number=0):
         view = self.library_view
@@ -1782,7 +1880,7 @@ class Chat:
             self.state = State.READY
             return True
         if action == "close":
-            view.close()
+            self._close_screen(view)
             self.state = State.READY
             return True
         if action == "shuffle":  # all of them, in any order (2026-11-17)
@@ -1800,7 +1898,7 @@ class Chat:
             return self._say_local(command, f"There's no number {number}. The list goes up to "
                                             f"{len(view.items)}.")
         if item.kind == "project":
-            return self._handle_project_command(f"open project {item.key}")
+            return self._switch_project(command, item.key)
         if item.kind == "song":  # that song, then the ones after it (2026-11-15)
             paths = [row.key for row in view.items if row.kind == "song"]
             view.close()
@@ -1878,7 +1976,7 @@ class Chat:
                         else f"Playing {video.spoken} from the beginning.")
         self._watch_started_at = time.monotonic()
         if getattr(self, "library_view", None) is not None:
-            self.library_view.close()
+            self._close_screen(self.library_view)
         queue = media.queue_for(video, videos)
         player.play_files(queue, from_start=from_start)
         memory.remember(video)
@@ -2039,7 +2137,7 @@ class Chat:
         options["temperature"] = 0.0
         kwargs = {
             "model": self.active_model,
-            "messages": messages,
+            "messages": self._for_brain(messages),  # as a real turn sends them, so the reading is reused
             "stream": False,
             "options": options,
             "keep_alive": self._keep_alive(),
@@ -2165,13 +2263,41 @@ class Chat:
 
                     self._awaiting_answer_until = 0.0
                     self._tracer().finish()  # the last turn is over: its stopwatch line is written
-                    prompt = self.listen(source)
+                    if self._chat_mode_full():  # chat mode as full as a project chat gets: move it, or compact it
+                        self._offer_move_or_compact(source)
+                        continue
+                    if self._open_tidy_due():  # a project left big without its tidy-up (2026-12-10)
+                        self._tidy_up_on_open()
+                        continue
+                    if self._compaction_required():  # nearly full: tidied up before he listens again (2026-12-09)
+                        self._compact_before_talking()
+                        continue
+                    if self._compaction_heads_up_due():  # getting full: said once, after his answer (2026-12-09)
+                        self._compaction_heads_up()
+                        continue
+                    prompt = self.listen(source, take_typed=True)
                     if not prompt:
                         self.state = State.READY
                         continue
+                    self._stop_condense()  # the owner comes first (2026-12-10)
+                    self._last_round = None  # this turn's own round is condensed after it, never an older one
 
-                    self._current_turn_explicit_wake = self.voice_gate.has_wake_prefix(prompt)
-                    gated_prompt = self._apply_command_gate(prompt)
+                    if isinstance(prompt, (Clicked, BrainPicked, DropHint)):  # a click or drop on the screen (2026-12-08)
+                        self.state = State.THINKING
+                        if isinstance(prompt, Clicked):
+                            self._open_clicked(prompt)
+                        elif isinstance(prompt, BrainPicked):
+                            self._pick_brain(prompt)
+                        else:
+                            self.state = State.RESPONDING
+                            self.speak("Files go into a project. Say project mode, open a project, and drop it on my "
+                                       "screen again.")
+                        self.state = State.DONE
+                        continue
+                    # Typed in the typing box: meant for BMO, so no "Hey BMO" needed (2026-12-07).
+                    typed = isinstance(prompt, Typed)
+                    self._current_turn_explicit_wake = typed or self.voice_gate.has_wake_prefix(prompt)
+                    gated_prompt = self.voice_gate.parse(prompt)[1] if typed else self._apply_command_gate(prompt)
                     # Without "Hey BMO" only the library's scroll / pick / close (nothing plays while it's open).
                     # Movie and game commands always need it: the movie's or game's own sound talks too
                     # (2026-10-31; plain "pause" / "play" during a video, 2026-10-20 to 10-31, went).
@@ -2204,7 +2330,12 @@ class Chat:
                         self._keep_movie_ducked = True
                         self.note_user_activity()
                         self.state = State.RESPONDING
-                        self.speak(config.VOICE_WAKE_ACKNOWLEDGEMENT)
+                        if self._game_or_video_open():
+                            # No "Yeah?" over a movie or game: the sound dipping says he heard, and talking turns his
+                            # microphone off just as the command comes (live 2026-11-28: "pause" lost that way).
+                            logger.info("Wake phrase heard during a movie or game: listening without answering")
+                        else:
+                            self.speak(config.VOICE_WAKE_ACKNOWLEDGEMENT)
                         # The owner's time starts when "Yeah?" ends, not while he's still saying it.
                         self.voice_gate.followup_armed_until = (time.monotonic()
                                                                 + float(config.VOICE_WAKE_FOLLOWUP_SECONDS))
@@ -2212,7 +2343,10 @@ class Chat:
                         continue
 
                     logger.info("VOICE isolated user turn; microphone capture paused until reply ends")
-                    logger.info("Heard accepted speech: {}", gated_prompt)
+                    if typed:
+                        logger.info("Typed request ({} words)", len(gated_prompt.split()))
+                    else:
+                        logger.info("Heard accepted speech: {}", gated_prompt)
                     self.state = State.THINKING  # working on it, whether it's the brain's or BMO's own command
                     self._woken = False
                     self.note_user_activity()
@@ -2335,6 +2469,8 @@ class Chat:
             return  # the game's or movie's own sound would count as the follow-up (live 2026-10-20)
         if self._music_playing():
             return  # so would a song's words (2026-11-17)
+        if self._project_mode():
+            return  # in the workbench speech always needs "Hey BMO"; typing never does (the owner's call, 2026-12-10)
         self.voice_gate.wake()
         # Never shorter than a window an offer already opened ("say detailed scan": 20 s).
         self.voice_gate.followup_armed_until = max(self.voice_gate.followup_armed_until, time.monotonic() + seconds)
@@ -2526,8 +2662,36 @@ class Chat:
             # "Melee", got two answers from Main; 2026-10-22 "what's the weather?" was answered during both.
             if self._watching_command(request) and self._handle_local_command(request):
                 return
-            logger.info("WATCHING: not a game or video command ({} words)", len(str(request).split()))
-            self._say_local(request, "I'll answer that once the game or video is off.")
+            from systems import media
+            try:
+                movie_on = bool(self._player().bmo_player_open())  # the same check as watching itself
+            except Exception:
+                movie_on = False
+            # A repeat or a word in front makes the whole sentence miss ("stop. Hey Bemo, stop the movie.",
+            # "No. Stop the movie.", live 2026-11-30): the last piece is the one meant, so it's tried first.
+            for piece in reversed(self._command_pieces(request)):
+                if piece != request and self._watching_command(piece) and self._handle_local_command(piece):
+                    logger.info("WATCHING: took the command from the end of a longer sentence ({} words)",
+                                len(piece.split()))
+                    return
+            meant = None
+            if movie_on:
+                for piece in reversed(self._command_pieces(request) or [request]):
+                    meant = media.sounds_like_control(piece)
+                    if meant:
+                        break
+            if meant and self._handle_local_command(meant):
+                logger.info("WATCHING: a short command heard as something else, taken as {!r}", meant)
+                return
+            words = len(str(request).split())
+            logger.info("WATCHING: not a game or video command ({} words)", words)
+            what = "movie" if movie_on else "game"
+            # A question waits for the end; a few words that aren't one were a command he didn't catch, not something
+            # to put off (live 2026-11-28: "Buzz" for "pause" got "I'll answer that once the game or video is off").
+            question = bool(re.match(r"^\W*(?:what|whats|what's|when|where|who|why|how|is|are|can|could|do|does|will|"
+                                     r"would|should|did|tell me)\b", str(request), re.IGNORECASE)) or "?" in str(request)
+            self._say_local(request, "Sorry, I didn't catch that. Say pause, play or stop." if words <= 4 and not question
+                            else f"I'll answer that once the {what} is off.")
             return
         if self._handle_local_command(request):
             return
@@ -2563,6 +2727,25 @@ class Chat:
         r"cloze|post|quit|exit|end|turn|volume|mute|unmute|louder|quieter|go (?:back )?to sleep|"
         r"shut ?down yourself)\b"
         r"|\b(?:volume|louder|quieter|mute|unmute|episode|game|games|movie|show|video|film|restart|beginning)\b")
+
+    _LEADING_NOISE = re.compile(r"^(?:no+|nope|nah|ugh|come on|i said|please|okay|ok|hey|just|wait|stop it|again)\W+",
+                                re.IGNORECASE)
+
+    @classmethod
+    def _command_pieces(cls, request):
+        """The sentence split at full stops and at any "Hey BMO" inside it, each without "no", "ugh", "I said" and the
+        like in front, in the order said: ["stop", "stop the movie"] for "stop. Hey Bemo, stop the movie."."""
+        parts = re.split(r"[.!?;]+|\b(?:hey\W+)?(?:bemo|beemo|bmo)\b\W*", str(request or ""), flags=re.IGNORECASE)
+        pieces = []
+        for part in parts:
+            part = part.strip(" ,")
+            previous = None
+            while part and part != previous:
+                previous = part
+                part = cls._LEADING_NOISE.sub("", part).strip(" ,")
+            if part:
+                pieces.append(part)
+        return pieces
 
     def _watching_command(self, request):
         """A game, movie, sound or sleep command, said any of the ways BMO knows (2026-10-28)."""
@@ -2648,12 +2831,21 @@ class Chat:
             endpointer.reset()
         logger.debug("VOICE capture RESUMED, discarded {} stale input frames", discarded)
 
-    def listen(self, source):
+    def listen(self, source, take_typed=False, show=True):
+        """What was said next (None when nobody spoke in about a second). With take_typed, a message from the typing
+        box comes back first, as a Typed string; only the main loop and yes/no questions take them. show=False: the
+        face keeps what it shows (BMO listens while he tidies up the chat)."""
         # Listening means the previous turn is over; a cancel never carries over.
         if self.cancel_turn_event is not None:
             self.cancel_turn_event.clear()
+        if take_typed:
+            typed = self._take_typed()
+            if typed is not None:
+                self._suspend_microphone_capture(source)  # as after a phrase: nothing buffers while he answers
+                return typed
         self._resume_microphone_capture(source)
-        self.state = State.LISTENING
+        if show:
+            self.state = State.LISTENING
         self._woken = False
         self._tracer().listen_started()
         listen_started = time.monotonic()
@@ -2672,6 +2864,7 @@ class Chat:
                 endpointer.on_audio = (lambda raw, rate, width: [feed(raw, rate, width) for feed in feeds]
                                        ) if feeds else None
                 endpointer.on_speech_start = self._heard_speech_start
+                endpointer.stop_waiting = (lambda: bool(self._typed_inbox())) if take_typed else None
                 audio = endpointer.capture(source)
                 if audio is None:
                     peak = float(endpointer.last_stats.get("peak_voice_prob", 0.0))
@@ -2680,7 +2873,10 @@ class Chat:
                         # seems not to have heard someone.
                         logger.debug("VOICE near miss: peak voice prob {:.2f} (a phrase starts at {:.2f})",
                                      peak, config.STT_VAD_START_THRESHOLD)
-                    return None
+                    typed = self._take_typed() if take_typed else None
+                    if typed is not None:
+                        self._suspend_microphone_capture(source)
+                    return typed
                 stats = endpointer.last_stats
                 logger.debug("VOICE phrase {:.2f}s, ended: {}, peak voice prob {:.2f}",
                              stats.get("phrase_seconds", 0.0), stats.get("end_reason"), stats.get("peak_voice_prob", 0.0))
@@ -2809,6 +3005,14 @@ class Chat:
         max_ratio = max((float(getattr(s, "compression_ratio", 0.0) or 0.0) for s in segments), default=0.0)
         reason = None
         extra = set(getattr(self, "_stt_app_hotwords", ()))
+        echo = self._hint_echo(text, extra)
+        if echo is not None:
+            # Whisper wrote its own hint over a movie: "Bemo Thun", "Bemo Thunar you find the valley in danger"
+            # (live 2026-11-28, four false wakes in one film). Nobody says "Bemo Thunar": it isn't a wake.
+            logger.warning("STT dropped the hotword hint Whisper wrote at the start ({} words left)", len(echo.split()))
+            if not echo:
+                return None
+            text = echo
         heard = re.findall(r"[a-z]+", text.lower())
         if config.STT_FILTER_REPETITION_LOOPS and is_runaway_repetition(text):
             reason = "repetition loop"
@@ -2832,6 +3036,17 @@ class Chat:
                 return config.CANONICAL_WAKE_PHRASE
             return None
         return text
+
+    @staticmethod
+    def _hint_echo(text, app_hotwords):
+        """What's left when `text` starts with Whisper echoing its hint (BMO's name, then the start of an app hotword
+        such as "Thun" for Thunar); None when it doesn't."""
+        names = [w.lower() for w in app_hotwords if len(w) >= 4]
+        if not names:
+            return None
+        starts = "|".join(re.escape(name[:4]) + r"\w*" for name in names)
+        found = re.match(rf"^\W*(?:hey\W+)?(?:bemo|beemo|bmo)\W+(?:{starts})\b\W*", text, re.IGNORECASE)
+        return text[found.end():].strip() if found else None
 
     def _recover_dropped_wake(self, audio, text, started):
         """Whisper sometimes drops a leading "Hey BMO" from a long recording.
@@ -3827,13 +4042,15 @@ class Chat:
         while not self.stop_event.is_set() and time.monotonic() < deadline:
             # listen() performs the existing local Whisper transcription, no
             # new model or LLM call. It uses the already calibrated microphone.
-            utterance = self.listen(source)
+            utterance = self.listen(source, take_typed=True)
             if not utterance:
                 continue
             # parse() has no side effects: a wake heard here must not arm the
             # normal follow-up window (v1.28.7 leaked it into the next capture).
             # A clipped "Hey B-" ("Nemo yes") counts here: BMO just asked.
-            woke, spoken = self.voice_gate.clipped_wake(utterance)
+            # A typed answer is as good as "Hey BMO, ..." (2026-12-07): it was typed at his keyboard.
+            typed = isinstance(utterance, Typed)
+            woke, spoken = (True, self.voice_gate.parse(utterance)[1]) if typed else self.voice_gate.clipped_wake(utterance)
             answer = self._normalize_command_text(spoken).strip(". ")
             if answer not in affirmative and answer not in negative:
                 # "Oh yes." was ignored as unrelated speech (live 2026-10-19): interjections in front and
@@ -3887,17 +4104,26 @@ class Chat:
                 self._last_confirm_outcome = "approved"
                 self.state = State.THINKING
                 return True
+            if typed:
+                # Something else typed while he waits: that's a no, and the message is taken next (2026-12-07).
+                self._typed_inbox().appendleft(utterance)
+                logger.info("{} declined target={}: a typed message came instead", tag, target)
+                self._last_confirm_outcome = "declined"
+                self.state = State.THINKING
+                return False
             logger.info("{} ignored unrelated speech ({} words)", tag, len(str(utterance or "").split()))
         logger.info("{} expired target={} (no change)", tag, target)
         self.state = State.THINKING
         return False
 
-    def _switch_profile(self, profile_name, *, preload=None, pin=False, ask=True):
+    def _switch_profile(self, profile_name, *, preload=None, pin=False, ask=True, plan_approved=False, quiet=False,
+                        chosen=False):
         """Switch models after user approval.
 
         pin=True marks a chosen specialist that stays loaded until the
         owner switches again; delegated one-shot work leaves pin False so the
-        normal offer to return to Main still applies.
+        normal offer to return to Main still applies. plan_approved=True is
+        for a plan's steps, which the owner's one yes for the plan covers.
         """
         if profile_name not in config.MODEL_PROFILES:
             return False, "I don't know that model profile."
@@ -3911,7 +4137,19 @@ class Chat:
         # Approval must be received BEFORE unloading/loading either model.
         # ask=False only for the owner's own spoken "switch to main" (decided
         # 2026-10-19: the yes was heard as "Thun" and BMO stayed on Coding).
-        if ask or profile_name != config.MAIN_MODEL_PROFILE:
+        if plan_approved:
+            # The owner's one "Hey BMO, yes" for a plan covers the brains its steps need (workbench W3, decided
+            # 2026-12-06). Changing files and running code still ask each time.
+            logger.info("MODEL_APPROVAL covered by the plan's yes: {}", profile_name)
+        elif chosen:
+            # Back to the brain the owner had, after Main tidied up for it (2026-12-10).
+            logger.info("MODEL_APPROVAL not needed: back to the owner's brain after a tidy-up: {}", profile_name)
+        elif self._project_brains() is not None:
+            # Project mode (2026-12-09): on Auto BMO changes brains as the work needs, and on Manual only the owner
+            # changes them (the brain menu, "use the coding brain"), so neither asks.
+            logger.info("MODEL_APPROVAL not needed in project mode, brains on {}: {}", self._project_brains(),
+                        profile_name)
+        elif ask or profile_name != config.MAIN_MODEL_PROFILE:
             if not self._confirm_specialist_switch(profile_name):
                 return False, "USER_DECLINED_MODEL_SWITCH"
         else:
@@ -3946,6 +4184,8 @@ class Chat:
         if free_now:
             logger.info("Available RAM before model switch: {:.1f} GiB", free_now)
 
+        if not chosen and self._handoff_due(profile_name):  # not back after a tidy-up: the chat is small now
+            self._write_handoff(profile_name)  # while the leaving brain still holds the chat (2026-12-10)
         old_model = self.active_model
         old_profile = self.active_profile_name
         old_label = str(
@@ -3976,11 +4216,12 @@ class Chat:
             # Deterministic readiness announcement: no extra LLM call, and the
             # caller does not continue until Piper has finished speaking it.
             prior_state = self.state
-            self.state = State.RESPONDING
-            self.speak(f"{self._profile_spoken_name(profile_name)} here. I'm loaded and ready.")
-            heads_up = getattr(config, "SLOW_BRAIN_HEADS_UP", {}).get(profile_name)
-            if heads_up:
-                self.speak(heads_up)
+            if not quiet:  # a tidy-up's switches say one line of their own (2026-12-10)
+                self.state = State.RESPONDING
+                self.speak(f"{self._profile_spoken_name(profile_name)} here. I'm loaded and ready.")
+                heads_up = getattr(config, "SLOW_BRAIN_HEADS_UP", {}).get(profile_name)
+                if heads_up:
+                    self.speak(heads_up)
             self.state = State.THINKING if prior_state is not State.READY else State.READY
             if getattr(config, "WARM_PROMPT_AFTER_SWITCH", True):
                 try:
@@ -3993,6 +4234,14 @@ class Chat:
 
     def _return_to_main_after_specialist(self, completed_profile_name):
         if not config.AUTO_RETURN_SPECIALISTS_TO_MAIN:
+            return
+        if getattr(self, "_plan_step", None):
+            # Working through a plan: the step decides (the next step may need this brain too).
+            return
+        if self._project_mode():
+            # Project mode (2026-12-09): the brain stays for the next message until another fits the work better, so
+            # the owner doesn't wait half a minute for a reload every time.
+            logger.info("Specialist {} stays loaded in project mode", completed_profile_name)
             return
         if getattr(self, "_manual_profile_pin", False):
             # The owner chose this specialist; only the owner switches it back.
@@ -4023,46 +4272,380 @@ class Chat:
         if not self.project_manager.active_slug:
             return None
         if role == "user":
-            self._turn_about_project = self._project_context_wanted(content)
+            # In project mode everything said or typed goes in the open project's chat (live 2026-12-09: "what are you
+            # talking about?" said on the projects screen never showed there). Its notes still go only when wanted.
+            wanted = self._project_context_wanted(content)
+            self._turn_about_project = wanted or self._project_mode()
         return self.project_manager.active_slug if getattr(self, "_turn_about_project", True) else None
 
+    def _voice_on(self):
+        """Whether BMO says things out loud: his speech setting, and on the projects screen its voice toggle (2026-12-09,
+        the owner's request). Everything he says is shown as text either way."""
+        settings = self.interface_settings
+        if not settings.tts_enabled:
+            return False
+        view = getattr(self, "library_view", None)
+        return bool(getattr(settings, "project_voice", True) or view is None or not view.active
+                    or view.kind != "projects")
+
+    def _for_brain(self, messages):
+        """`messages` as the loaded brain can take them: see _one_system_message."""
+        profile = getattr(self, "active_profile", None) or {}
+        return _one_system_message(messages) if profile.get("one_system_message") else messages
+
+    def _project_mode(self):
+        """The projects screen is up with a project open: it's that project's chat."""
+        view = getattr(self, "library_view", None)
+        return bool(view is not None and view.active and view.kind == "projects" and self.project_manager.active_slug)
+
+    def _project_brains(self):
+        """'auto' or 'manual' in project mode (the toggle on the projects screen), None outside it."""
+        if not self._project_mode():
+            return None
+        settings = getattr(self, "interface_settings", None)
+        return getattr(settings, "project_brains", "auto") if settings is not None else "auto"
+
+    @staticmethod
+    def _brain_menu_name(profile_name):
+        """A brain's short name: "Coding", "Main"."""
+        profile = config.MODEL_PROFILES.get(str(profile_name)) or {}
+        return str(profile.get("menu_name") or str(profile_name).replace("-", " ").title())
+
+    def _brain_choices(self):
+        """The brains in the menu, Main first: every profile whose model is installed, so one added later shows up
+        without changing the screen. All of them when Ollama can't be asked."""
+        try:
+            have = self._installed_ollama_models()
+            installed = [name for name, profile in config.MODEL_PROFILES.items()
+                         if any(self._model_name_matches(profile["model"], model) for model in have)]
+        except Exception:
+            installed = list(config.MODEL_PROFILES)
+        main = config.MAIN_MODEL_PROFILE
+        order = [main] + [name for name in installed if name != main]
+        if self.active_profile_name not in order:
+            order.append(self.active_profile_name)
+        return [{"key": name, "name": self._brain_menu_name(name)} for name in order
+                if name in config.MODEL_PROFILES]
+
+    def _cached_brain_choices(self):
+        """The brain menu's list, asked of Ollama once each time project mode opens, not every turn or frame."""
+        choices = getattr(self, "_brain_choice_cache", None)
+        if choices is None:
+            choices = self._brain_choice_cache = self._brain_choices()
+        return choices
+
+    def _project_mode_brief(self, brains):
+        """What a brain is told in project mode: it's one of BMO's brains working on the owner's project, which brains
+        there are and what each is for, and how switching works on Auto or Manual (2026-12-09)."""
+        slug = self.project_manager.active_slug
+        name = (self.project_manager._read_metadata(slug) or {}).get("name") or slug
+        me = self.active_profile_name
+        lines = []
+        for choice in self._cached_brain_choices():
+            profile = config.MODEL_PROFILES.get(choice["key"]) or {}
+            if profile.get("qualification") == "fallback" and choice["key"] != me:
+                continue  # Emergency: picked by hand only
+            label = "MAIN" if choice["key"] == config.MAIN_MODEL_PROFILE else profile.get("route_label")
+            does = profile.get("does") or str(label).replace("_", " ").lower()
+            lines.append(f"- {choice['name']} (ROUTE: {label}): {does}." + (" That's you." if choice["key"] == me else ""))
+        brief = (f"PROJECT MODE. You are the {self._brain_menu_name(me)} brain, one of BMO's brains, working with the "
+                 f"owner on their project \"{name}\". Everything said here is part of this project's chat.\n"
+                 "BMO's brains (one is loaded at a time, and loading another takes the owner about half a minute):\n"
+                 + "\n".join(lines) + "\n")
+        if brains == "auto":
+            return brief + (
+                "Brains are on Auto: BMO switches without asking the owner, and the brain that answers stays loaded "
+                "for the next message. Do the work yourself when you can do it well. When another brain would clearly "
+                "do this request better, reply with only its ROUTE line, for example ROUTE: HEAVY_CODING, and nothing "
+                "else; it gets the same request, with the project's notes and plan. Don't switch for a short question "
+                "you can answer, and never route to yourself.")
+        return brief + (
+            "Brains are on Manual: the owner picks the brain, so never reply with a ROUTE line. Do the work yourself as "
+            "well as you can. If another brain would clearly do it better, end with one short sentence saying which, "
+            "like: The Coding brain would do this better.")
+
+    def set_project_brains(self, mode):
+        """The Auto / Manual toggle, from the window's thread. The brains hear it from their next turn."""
+        mode = self.interface_settings.set_project_brains(mode)
+        logger.info("PROJECT brains set to {}", mode)
+        self.note_user_activity()
+        return mode
+
+    def set_project_voice(self, on):
+        """The voice toggle on the projects screen, from the window's thread: answers said out loud as well, or only
+        shown in the chat (2026-12-09)."""
+        on = self.interface_settings.set_project_voice(bool(on))
+        logger.info("PROJECT voice {}", "on" if on else "off")
+        self.note_user_activity()
+        return on
+
+    def submit_brain(self, profile_name):
+        """From the window's thread: a brain picked in the menu. Picking one is Manual; it loads when BMO is listening
+        again."""
+        from systems.typing_box import BrainPicked
+        if self.typing_locked():  # tidying up the chat: no switching until he's done, and he says so (2026-12-09)
+            self._brain_refused = True
+            self.note_user_activity()
+            return
+        self.interface_settings.set_project_brains("manual")
+        self._typed_inbox().append(BrainPicked(profile_name))
+        self.note_user_activity()
+
+    def _pick_brain(self, picked):
+        """A brain picked in the menu (systems/typing_box.BrainPicked): loaded without a yes, as the owner chose it."""
+        logger.info("PROJECT brain picked: {}", picked.profile)
+        if picked.profile not in config.MODEL_PROFILES:
+            return
+        if picked.profile == self.active_profile_name:
+            self.state = State.RESPONDING
+            self.speak(f"I'm already using the {self._brain_menu_name(picked.profile)} brain.")
+            return
+        ok, message = self._switch_profile(picked.profile, pin=True, ask=False)
+        if not ok:
+            self.state = State.RESPONDING
+            self.speak(message)
+
+    # --- Files into a project (2026-12-09, systems/project_files.py) --------------------------------------------------
+    def _attachments(self):
+        """The files waiting to go with the next message, in the project."""
+        with self._visual_lock:
+            return list(getattr(self, "_attached", None) or [])
+
+    def _attach(self, paths):
+        with self._visual_lock:
+            have = list(getattr(self, "_attached", None) or [])
+            self._attached = have + [path for path in paths if path not in have]
+
+    def unattach(self, name):
+        """A click on a file's x above the typing box: it won't go with the message. It stays in the project."""
+        with self._visual_lock:
+            self._attached = [path for path in getattr(self, "_attached", None) or [] if path.name != name]
+
+    def submit_drop(self, path):
+        """A file or folder dropped on BMO's window, from the window's thread. In project mode it's copied into the open
+        project now, beside the typing box, and goes with the next message: True. Elsewhere BMO says how when he's
+        listening: False."""
+        from systems import project_files
+        slug = self.project_manager.active_slug if self._project_mode() else None
+        self.note_user_activity()
+        if not slug:
+            self._typed_inbox().append(DropHint())
+            return False
+        workspace = self.project_manager.active_workspace
+        with self._visual_lock:
+            self._copying = getattr(self, "_copying", 0) + 1
+
+        def copy():
+            try:
+                placed = project_files.copy_in([Path(path)], workspace)
+                if self.project_manager.active_slug == slug:
+                    self._attach(placed)
+                logger.info("FILES dropped into {}: {}", slug, len(placed))
+                self._refresh_project_page()
+            except Exception:
+                logger.exception("Could not copy a dropped file into the project")
+            finally:
+                with self._visual_lock:
+                    self._copying -= 1
+        threading.Thread(target=copy, name="bemo-drop", daemon=True).start()
+        return True
+
+    def _take_attachments(self, user_input):
+        """The files waiting go with this message: their names in the chat, pictures to the brain as pictures, and the
+        rest told about in _files_brief(). The message as it's kept."""
+        from systems import project_files
+        with self._visual_lock:
+            files, self._attached = list(getattr(self, "_attached", None) or []), []
+        self._turn_files = files
+        if not files:
+            return user_input
+        for path in files:
+            if path.suffix.lower() in project_files.IMAGE_TYPES:
+                self._selected_image_paths.append(str(path))
+                if config.ENABLE_TASK_LEDGER and getattr(self, "_active_task_id", None):
+                    try:
+                        self.task_ledger.add_asset(str(path), kind="image")
+                    except Exception:
+                        logger.exception("Could not record the picture on the task")
+        logger.info("FILES going with this message: {}", len(files))
+        return f"{user_input}\n[Attached: {', '.join(path.name for path in files)}]"
+
+    def _files_brief(self, room=None):
+        """What the brain is told about this message's files, their words cut (and marked) to fit `room`."""
+        from systems import project_files
+        files = [path for path in getattr(self, "_turn_files", None) or [] if path.exists()]
+        if not files:
+            return ""
+        words = project_files.SHOWN_CHARS if room is None else max(0, min(project_files.SHOWN_CHARS, room - 400))
+        return project_files.brief(files, self.project_manager.active_workspace or files[0].parent,
+                                   sees_pictures=bool(self.active_profile.get("vision")), room=words)
+
+    def _handle_bring_files(self, command):
+        """"Bring in bracket.stl from downloads", "add the newest download to the project", "import my notes from
+        documents": copied into the open project, and they go with the next message. Always a copy."""
+        from systems import project_files
+        asked = project_files.request(command)
+        if asked is None:
+            return False
+        home = getattr(self, "_files_home", None) or Path.home()
+        named = asked["folder"]
+        folder = project_files.folder_for(named, home) if named else None
+        if named and folder is None and not asked["to_project"]:
+            return False  # "add milk in the morning", "get the news from reddit": not about files
+        if not self.project_manager.active_slug:
+            return self._say_local(command, "Open a project first, and then I'll bring it in.")
+        if named and folder is None:
+            return self._say_local(command, f"I couldn't find a folder called {named}.")
+        places = [folder] if folder else [home / "Downloads", home / "Desktop", home / "Documents"]
+        found, where = [], places[0]
+        for place in places:
+            found = project_files.find(asked, place) if place.is_dir() else []
+            if found:
+                where = place
+                break
+        label = "your home folder" if where == home else where.name
+        if not found:
+            what = (f"anything called {asked['name']}" if asked["name"] else "any pictures" if asked["pictures"]
+                    else "any files")
+            return self._say_local(command, f"I couldn't find {what} in {label}.")
+        count, total = project_files.size_of(found)
+        if count > project_files.MANY_FILES or total > project_files.MANY_BYTES:
+            size = f"{total / (1 << 30):.1f} gigabytes" if total >= 1 << 30 else f"{total // (1 << 20)} megabytes"
+            if not self._confirm_by_voice(f"That's {count} files, {size}. Copy them all into the project? Say Hey BMO, "
+                                          "yes, or no.", tag="FILES", target=label):
+                return self._say_local(command, "Okay, I left them where they are.")
+        slug = self.project_manager.active_slug
+        try:
+            placed = project_files.copy_in(found, self.project_manager.active_workspace)
+        except Exception:
+            logger.exception("Could not copy files into the project")
+            return self._say_local(command, "I couldn't copy that into the project.")
+        try:
+            self.project_manager.index_project(slug, force=True)
+        except Exception:
+            logger.exception("Could not index the project's new files")
+        self._attach(placed)
+        self._refresh_project_page()
+        logger.info("FILES brought into {}: {}", slug, len(placed))
+        one = len(placed) == 1
+        line = (f"Got {placed[0].name} from {label}. It goes with your next message." if one
+                else f"Got {len(placed)} files from {label}. They go with your next message.")
+        if asked["move"]:
+            line += (f" I copied it, so the original is still in {label}." if one
+                     else f" I copied them, so the originals are still in {label}.")
+        return self._say_local(command, line)
+
+    # "Auto brains", "brains on manual", "let me pick the brains" (2026-12-09), with Whisper's "brain's", "brian".
+    _BRAINS_MODE = re.compile(
+        r"^(?:(?:set|put|turn|switch|change|make)(?: the)? (?:brains?|brain s|brian) (?:to|on|onto)? ?"
+        r"|(?:brains?|brain s|brian) (?:on |to )?)(?P<mode>auto|automatic|automatically|manual|manually)(?: mode)?$"
+        r"|^(?P<mode2>auto|automatic|manual)(?: brains?| brain s| brain mode| brain switching)$"
+        r"|^(?P<auto>(?:you |bmo )?(?:pick|choose|switch) (?:the )?brains?(?: for me| yourself| automatically| as needed))$"
+        r"|^(?P<manual>(?:let me|i ll|ill|i will|i want to) (?:pick|choose) (?:the )?brains?(?: myself)?)$")
+
+    # On the projects screen: BMO's answers spoken too, or text only (2026-12-09). "text mode", "mute" and "stop talking"
+    # keep their old jobs; "voice of" / "boys off" are Whisper's spellings.
+    _PROJECT_VOICE = re.compile(
+        r"^(?:please )?(?:"
+        r"(?P<off>(?:turn|switch|shut) off (?:your |the )?(?:voice|voices|speech|tts|talking)"
+        r"|(?:turn|switch|shut) (?:your |the )?(?:voice|voices|speech|tts) off"
+        r"|(?:voice|voices|boys|speech|tts) (?:off|of)"
+        r"|(?:mute|disable|silence) (?:your |the )?(?:voice|speech|tts)|mute yourself"
+        r"|text only|only text|just text|text answers only|(?:answer|answers|reply|replies) in text(?: only)?"
+        r"|no (?:voice|talking)|(?:quiet|silent) mode|(?:stop|don t|do not) (?:talking|speaking|talk|speak) (?:out loud|aloud))"
+        r"|(?P<on>(?:turn|switch) on (?:your |the )?(?:voice|voices|speech|tts|talking)"
+        r"|(?:turn|switch) (?:your |the )?(?:voice|voices|speech|tts) (?:back )?on"
+        r"|(?:voice|voices|boys|speech|tts) (?:back )?on"
+        r"|(?:unmute|enable) (?:your |the )?(?:voice|speech|tts)|unmute yourself"
+        r"|(?:talk|speak|say (?:your )?answers|read (?:your )?answers) (?:out loud|aloud)(?: again)?)"
+        r")(?: please| again)?$")
+
+    def _handle_project_voice(self, command):
+        """The voice toggle by voice, on the projects screen only (the face always talks)."""
+        found = self._PROJECT_VOICE.match(self._normalize_command_text(command).strip(" .?!"))
+        view = getattr(self, "library_view", None)
+        if not found or view is None or not view.active or view.kind != "projects":
+            return False
+        on = self.set_project_voice(bool(found.group("on")))
+        line = ("Voice on. I'll say my answers out loud too." if on
+                else "Voice off. My answers will just be text in the chat.")
+        return self._say_local(command, line)
+
+    def _handle_brains_mode(self, command):
+        """The toggle by voice, in project mode only (elsewhere every brain switch still asks)."""
+        found = self._BRAINS_MODE.match(self._normalize_command_text(command).strip(" .?!"))
+        if not found or not self._project_mode():
+            return False
+        said = found.group("mode") or found.group("mode2") or ("auto" if found.group("auto") else "manual")
+        mode = self.set_project_brains("manual" if said.startswith("manual") else "auto")
+        line = ("Brains on Auto. I'll switch to the brain the work needs, and tell you when I do." if mode == "auto"
+                else f"Brains on Manual. I'll stay on the {self._brain_menu_name(self.active_profile_name)} brain "
+                     "until you pick another.")
+        return self._say_local(command, line)
+
     def _record_message(self, role, content):
-        """Persist the full message immediately, keep only a bounded RAM copy."""
-        message_id = self.memory_store.add_message(
-            session_id=self.session_id,
-            role=role,
-            content=content,
-            project_slug=self._project_for_message(role, content),
-            model_profile=self.active_profile_name,
-            model_name=self.active_model,
-        )
+        """Persist the full message immediately, keep only a bounded RAM copy. Chat mode (no project) keeps it for this
+        session only (the owner's call, 2026-12-10): it's gone when BMO sleeps or shuts down, unless moved into a
+        project ("move this chat into a project")."""
+        project_slug = self._project_for_message(role, content)
+        if project_slug or getattr(config, "CHAT_MODE_KEEPS", True):
+            message_id = self.memory_store.add_message(
+                session_id=self.session_id,
+                role=role,
+                content=content,
+                project_slug=project_slug,
+                model_profile=self.active_profile_name,
+                model_name=self.active_model,
+            )
+        else:
+            self._session_only_id = int(getattr(self, "_session_only_id", 0)) - 1  # ids of its own, never the store's
+            message_id = self._session_only_id
         if message_id:
             prompt_content = str(content)
-            if len(prompt_content) > config.RECENT_MESSAGE_CHAR_LIMIT:
+            limit = int(config.PROJECT_MESSAGE_CHAR_LIMIT if self._project_mode() else config.RECENT_MESSAGE_CHAR_LIMIT)
+            if len(prompt_content) > limit:
                 prompt_content = (
-                    prompt_content[: config.RECENT_MESSAGE_CHAR_LIMIT]
+                    prompt_content[:limit]
                     + "\n[older part preserved in persistent archive]"
                 )
             self.chat_history.append({"role": role, "content": prompt_content})
             self.chat_history_ids.append(int(message_id))
             # Keep the cache prefix append-only across most turns, then
             # compact in whole batches. Never drop one oldest turn per reply.
+            # Outside project mode (auto-compact keeps that chat), trim after an answer when the next exchange would
+            # overflow, down to HISTORY_TRIM_TO, and read the new prompt while the owner is quiet: the turn after a
+            # trim waited for the brain to read the whole chat again (logs since Oct 15: median 9.1 s, others 0.9 s).
+            # On ik_llama.cpp chat mode isn't trimmed ahead: when it's full BMO asks first (_offer_move_or_compact).
+            ahead = role == "assistant" and not self._project_mode() and not config.ENGINE_READY
+            room, most = self._chat_room(), self._chat_max_messages()
+            # Where the brain's count decides (project mode, and chat mode on ik_llama.cpp), no message is ever dropped
+            # for its characters: the tidy-ups at each brain's limit in tokens keep the chat in bounds (the owner's
+            # call, 2026-12-10).
+            counted = self._counted_by_tokens()
             removed = compact_history(
                 self.chat_history,
-                max_messages=config.MAX_RECENT_MESSAGES,
-                char_budget=self.history_char_budget(getattr(self, "active_profile", None)),
+                max_messages=most - (2 if ahead else 0),
+                char_budget=(10 ** 12 if counted else int(room * (config.HISTORY_TRIM_AHEAD if ahead else 1.0))),
                 batch=config.HISTORY_COMPACTION_BATCH,
+                to_messages=int(most * config.HISTORY_TRIM_TO),
+                to_chars=int(room * config.HISTORY_TRIM_TO),
             )
             if removed:
                 del self.chat_history_ids[:removed]
                 logger.info("CONTEXT compacted {} older active-session messages; archive preserved", removed)
+                if ahead:
+                    self._warm_runtime_prompt(background=True)
             with self._visual_lock:
                 self._display_log.append({"role": str(role), "content": str(content)})
                 self._display_log = self._display_log[-10:]
-                if str(role) == "user" and self._live_user_text == str(content).strip():
+                if str(role) == "user":
+                    # Said and now kept: the live copy goes (2026-12-09: two requests in one breath, or a message
+                    # with files, are kept differently from how they were heard, and showed twice in project mode).
                     self._live_user_text = ""
                 if str(role) == "assistant":
                     self._live_assistant_text = ""
+            if project_slug:
+                self._refresh_project_page()
         return message_id
 
     def _archive_local_exchange(self, command, response):
@@ -4070,6 +4653,83 @@ class Chat:
         self._record_message("assistant", response)
         # Raw messages are durable; do not launch a competing LLM summarization
         # request while the conversational model should stay warm.
+
+    # --- A project's status and name (workbench W5) -------------------------------------------------------------------
+    # "Put the project on hold", "mark the garage shelf done", "take it off hold" ("this/the/my project", a project's
+    # name, or "number 2" with the project list up), "rename the project to Bike Rack". Whisper's "on hole" counts.
+    _THIS_PROJECT = r"(?:this|the|my|our|current|open) project"
+    _PROJECT_STATUS = re.compile("|".join((
+        r"^(?:put|place|set|mark) (?P<hold>.+?) (?:on hold|on hole|on old|as on hold)$",
+        r"^(?:pause|shelve|park) (?P<hold2>" + _THIS_PROJECT + r")$",
+        r"^(?:mark|set) (?P<done>.+?) (?:as )?(?:done|finished|complete|completed)$",
+        r"^(?P<done2>" + _THIS_PROJECT + r") is (?:all )?(?:done|finished|complete|completed)$",
+        r"^(?:we re|were|we are|i m|im|i am) (?:all )?(?:done|finished) with (?P<done3>" + _THIS_PROJECT + r")$",
+        r"^(?:take|bring) (?P<active>.+?) off (?:hold|hole)$",
+        r"^(?:mark|set) (?P<active2>.+?) (?:as )?active(?: again)?$",
+        r"^(?:unpause|resume|reactivate) (?P<active3>" + _THIS_PROJECT + r")$",
+        r"^(?:rename|re name) (?P<rename>.+?) (?:to|as) (?P<to>.+)$",
+        r"^(?:call|name) (?P<rename2>" + _THIS_PROJECT + r") (?P<to2>.+)$",
+        r"^change (?:the name of )?(?P<rename3>" + _THIS_PROJECT + r")(?: s)?(?: name)? to (?P<to3>.+)$",
+    )))
+
+    def _project_target(self, target):
+        """(slug, name) for "this project", a project's name, or "number 2" on the project list; "" when it's this
+        project and none is open; None when it isn't a project at all."""
+        pm = self.project_manager
+        target = re.sub(r"^(?:the|my|our) (?=.+ project$)", "", target.strip())
+        if re.fullmatch(self._THIS_PROJECT, target):
+            slug = pm.active_slug
+        else:
+            view = getattr(self, "library_view", None)
+            number = re.fullmatch(r"(?:project )?(?:number )?(\d+|[a-z]+)", target)
+            if (number and view is not None and view.active and view.kind == "projects"
+                    and (target.startswith(("number", "project")) or number.group(1).isdigit())):
+                from systems import library
+                item = view.item(library.spoken_number(number.group(1)) or 0)
+                slug = item.key if item is not None else None
+            else:
+                slug = pm.resolve_project(re.sub(r" project$", "", target)) or pm.resolve_project(target)
+            if not slug:
+                return None
+        if not slug:
+            return ""
+        return slug, (pm._read_metadata(slug) or {}).get("name") or slug
+
+    def _handle_project_status(self, command):
+        said = self._normalize_command_text(command).strip(" .?!")
+        found = self._PROJECT_STATUS.match(said)
+        if not found:
+            return False
+        groups = {k: v for k, v in found.groupdict().items() if v}
+        key = next(k for k in groups if not k.startswith("to"))
+        target = self._project_target(groups[key])
+        if target is None:
+            return False  # "put the movie on hold", "mark step 2 done": not about a project
+        if target == "":
+            return self._say_local(command, "No project is open. Say open project, and its name.")
+        slug, name = target
+        pm = self.project_manager
+        action = key.rstrip("23")
+        if action == "rename":
+            heard = next(v for k, v in groups.items() if k.startswith("to"))
+            # As written, not as lowered for matching: "Bike Rack", or capitals added when Whisper gave none.
+            spelled = re.search(r"\b" + r"\W+".join(map(re.escape, heard.split())) + r"\b", str(command), re.I)
+            new = spelled.group(0) if spelled else heard
+            if new == new.lower():
+                new = " ".join(word[:1].upper() + word[1:] for word in new.split())
+            other = pm.resolve_project(new)
+            if other and other != slug:
+                return self._say_local(command, f"There's already a project called {new}.")
+            pm.rename_project(slug, new)
+            reply = f"Okay, {name} is called {new} now."
+        else:
+            status = {"hold": "on hold", "done": "done", "active": "active"}[action]
+            pm.set_project_status(slug, status)
+            reply = {"on hold": f"Okay, {name} is on hold.", "done": f"Okay, {name} is marked done.",
+                     "active": f"Okay, {name} is active again."}[status]
+        logger.info("PROJECT {} {}", slug, action)
+        self._follow_project()
+        return self._say_local(command, reply)
 
     def _handle_project_command(self, command):
         normalized = self._normalize_command_text(command)
@@ -4280,6 +4940,8 @@ class Chat:
         if create_match:
             name = re.sub(r"[\s.!?,]+$", "", create_match.group(1)).strip()  # live 2026-10-23: "Garden."
             try:
+                if (self.project_manager.resolve_project(name) or "") != self.project_manager.active_slug:
+                    self._compact_before_closing()  # the project being left, if its chat is big (2026-12-10)
                 if self.project_manager.resolve_project(name):
                     # Said twice (live 2026-10-23 that made "garden-2"): the one there is opened instead.
                     metadata = self.project_manager.open_project(name)
@@ -4287,7 +4949,7 @@ class Chat:
                 else:
                     metadata = self.project_manager.create_project(name)
                     response = f"Created and opened {metadata['name']}."
-                self._close_project_list()
+                self._follow_project()
             except Exception:
                 logger.exception("Could not create project")
                 response = "I couldn't create that project."
@@ -4306,9 +4968,11 @@ class Chat:
         if open_match:
             target = open_match.group(1).strip()
             try:
+                if (self.project_manager.resolve_project(target) or "") != self.project_manager.active_slug:
+                    self._compact_before_closing()  # the project being left, if its chat is big (2026-12-10)
                 metadata = self.project_manager.open_project(target)
                 response = f"Opened {metadata['name']}."
-                self._close_project_list()
+                self._follow_project()
             except KeyError:
                 response = "I couldn't find that project."
             except Exception:
@@ -4320,8 +4984,9 @@ class Chat:
             return True
 
         if normalized in {"close project", "unload project"}:
+            self._compact_before_closing()  # a big project chat is tidied up first (2026-12-10)
             self.project_manager.close_project()
-            self._close_project_list()
+            self._follow_project()
             response = "Project closed."
             self.state = State.RESPONDING
             self.speak(response)
@@ -4855,7 +5520,7 @@ class Chat:
                 if result.get("ok"):
                     self._watch_started_at = time.monotonic()
                     if getattr(self, "library_view", None) is not None:
-                        self.library_view.close()
+                        self._close_screen(self.library_view)
                     title = (result.get("game") or {}).get("title") or query
                     response = f"Launching {title}."
                 else:
@@ -6614,6 +7279,7 @@ class Chat:
         if normalized.strip(" .!?") in set(getattr(config, "VOICE_SLEEP_PHRASES", ("go to sleep",))):
             # 2026-10-20: means back to standby (as "shutdown yourself" does): the
             # Supervisor stops BMO and his brain is unloaded; the next "Hey BMO" starts him again.
+            self._compact_before_closing()  # a big project chat is tidied up first (2026-12-10)
             self._close_voice_session()
             self.state = State.RESPONDING
             self.speak(config.VOICE_SLEEP_ACKNOWLEDGEMENT)
@@ -6706,6 +7372,10 @@ class Chat:
         if self._handle_radio_command(command):
             return True
 
+        # Files into the open project (2026-12-09): "bring in bracket.stl from downloads".
+        if self._handle_bring_files(command):
+            return True
+
         # The movie and game libraries (2026-10-28): before the player and the games, which also hear "play".
         if self._handle_library_command(command):
             return True
@@ -6764,6 +7434,8 @@ class Chat:
             return True
 
         # Persistent presentation controls are local and model-independent.
+        if self._handle_project_voice(command):  # before the face's own speech switch (2026-12-09)
+            return True
         if self._handle_interface_command(command):
             return True
 
@@ -6809,14 +7481,38 @@ class Chat:
         if self._handle_learn_voice(command):
             return True
 
+        if self._handle_work_on_step(command):
+            return True
+        if self._handle_make_plan(command):
+            return True
+        if self._handle_project_page(command):
+            return True
+        if self._handle_brains_mode(command):
+            return True
+        if self._handle_move_chat_command(command):
+            return True
+        if self._handle_compact_command(command):
+            return True
+        if self._handle_show_notes(command):
+            return True
+
+        if self._handle_plan_command(command):
+            return True
+
+        if self._handle_work_log_question(command):
+            return True
+
+        if self._handle_project_status(command):
+            return True
+
         # Project commands are deliberately model-independent and work even if
         # the currently selected LLM is weak or a future model changes behavior.
         project_before = self.project_manager.active_slug
         handled = self._handle_project_command(command)
         if self.project_manager.active_slug != project_before:
-            # Another project or none: the last one's talk leaves this conversation too (2026-11-01).
-            self.chat_history, self.chat_history_ids = [], []
-            self._last_turn_project = False
+            # Another project or none: the last one's talk leaves this conversation too (2026-11-01), and the new
+            # one's own last few messages come back (2026-12-08).
+            self._follow_project()
         if handled:
             return True
 
@@ -6958,7 +7654,7 @@ class Chat:
                 logger.exception("Could not reinforce retrieved conversation memory")
         return "\n".join(pieces)
 
-    def _ollama_messages(self, user_input="", *, tool_schema_chars=0):
+    def _ollama_messages(self, user_input="", *, tool_schema_chars=0, prefix_only=False):
         """Build a bounded, prefix-cache-friendly Ollama prompt.
 
         Ordering matters. The immutable role/personality policy is always first,
@@ -6968,6 +7664,7 @@ class Chat:
         possible prefix identical across turns so Ollama can reuse its prompt/KV
         cache while a model remains resident.
         """
+        handoff_view = self._handoff_view()
         tool_mode = bool(
             config.ENABLE_PROJECT_TOOLS
             and self.project_manager.active_slug
@@ -6992,23 +7689,66 @@ class Chat:
         system_prompt = self.active_profile.get("system_prompt") or config.INITIAL_MESSAGE
         messages = [{"role": "system", "content": system_prompt}]
         used = len(system_prompt)
+        if hasattr(self, "_personal_notes"):
+            # The owner's own notes ("remember that ..."), for every brain (2026-10-24). Here, not in the turn's own
+            # part before the new message: they seldom change, and that part made the brain read the last exchange
+            # again every turn (measured 2026-12-09 with Main: 1.7-2.0 s a turn there, 0.5 s here).
+            try:
+                owner_notes = self._personal_notes().context()
+            except Exception:
+                logger.exception("Could not read the owner's notes")
+                owner_notes = ""
+            if owner_notes:
+                messages.append({"role": "system", "content": owner_notes})
+                used += len(owner_notes)
+        brains = self._project_brains()
+        if brains:
+            # Project mode (2026-12-09): the same words every turn while the project, brain and toggle stay the same.
+            piece = self._project_mode_brief(brains)
+            messages.append({"role": "system", "content": piece})
+            used += len(piece)
+            notes = self._running_notes()
+            if notes:
+                # The chat before the messages below, summed up by auto-compact; it changes only when it compacts.
+                from systems.compaction import NOTES_LABEL, fitted_notes
+                piece = NOTES_LABEL + fitted_notes(notes, int(config.COMPACT_NOTES_CHARS))
+                messages.append({"role": "system", "content": piece})
+                used += len(piece)
+            if handoff_view:
+                # A hand-off from the brain before it (2026-12-10, systems/handoff.py): in place of the chat between
+                # the notes and the messages below, which it never read.
+                from systems.handoff import HANDOFF_LABEL
+                piece = (HANDOFF_LABEL.format(brain=self._brain_menu_name(handoff_view.get("from") or "normal"))
+                         + str(handoff_view["text"]))
+                messages.append({"role": "system", "content": piece})
+                used += len(piece)
+        elif getattr(self, "_chat_notes", "") and not self.project_manager.active_slug:
+            # Chat mode compacted (2026-12-10): its notes, kept only until BMO sleeps or shuts down.
+            from systems.compaction import CHAT_NOTES_LABEL, fitted_notes
+            piece = CHAT_NOTES_LABEL + fitted_notes(self._chat_notes, int(config.COMPACT_NOTES_CHARS))
+            messages.append({"role": "system", "content": piece})
+            used += len(piece)
 
-        # SLOW-CHANGING PREFIX: the durable summary only changes when archival
-        # summarization advances, so normal consecutive turns keep this identical.
+        # The durable summary, only for a turn that asks about past conversations: it goes after the conversation,
+        # with the turn's other pieces. In front of it, it made the brain read the whole chat again on that turn and the
+        # next (2026-12-10). Its room is set aside here.
+        summary_piece = ""
         if self.conversation_summary and needs_archive_memory(user_input):
             summary_cap = min(
                 int(config.CONVERSATION_MEMORY_CONTEXT_CHAR_BUDGET),
                 max(800, int(budget * 0.16)),
             )
-            summary_text = self.conversation_summary[:summary_cap]
-            piece = "Long-term conversation summary: " + summary_text
-            messages.append({"role": "system", "content": piece})
-            used += len(piece)
+            summary_piece = "Long-term conversation summary: " + self.conversation_summary[:summary_cap]
+            used += len(summary_piece)
 
         # The current user turn was persisted immediately before this function is
         # called. Keep it out of the reusable history prefix so turn-specific
         # retrieval can sit directly in front of it.
         prior_history = list(self.chat_history)
+        if handoff_view:
+            ids = list(getattr(self, "chat_history_ids", []) or [])
+            if len(ids) == len(prior_history):
+                prior_history = [m for m, i in zip(prior_history, ids) if int(i) >= int(handoff_view["from_id"])]
         current_message = {"role": "user", "content": str(user_input)}
         if prior_history and prior_history[-1].get("role") == "user":
             # respond() records the live user turn immediately before calling the
@@ -7041,10 +7781,19 @@ class Chat:
 
         # APPEND-ONLY CONVERSATION PREFIX: newest history wins within a bounded
         # budget. Dynamic retrieval no longer sits in front of this whole block.
+        # Where the brain's count keeps the chat in bounds (tidy-ups), it gets all the room the tidy-ups allow: capped at
+        # half the prompt, a long project chat lost its oldest message from the front on every turn, so the brain read
+        # the whole chat again each time, and the messages it lost weren't in the notes yet (2026-12-10).
+        counted = self._counted_by_tokens()
+        # A chat the brain has counted is budgeted at the characters a token it really is (2026-12-10): at the cautious
+        # 2.6, plain talk (about 4.4) ran out of characters well before the brain's limit in tokens and lost its oldest
+        # message every turn. Within 5% of the last request's, and never under the cautious ratio.
+        measured = float(getattr(self, "_last_prompt_ratio", 0) or 0) * 0.95 if counted else 0.0
+        per_token = float(config.PROMPT_CHAR_PER_TOKEN_BUDGET)
+        history_room = int(budget * min(4.5, max(per_token, measured)) / per_token)
         history_budget = min(
-            self.history_char_budget(getattr(self, "active_profile", None)),
-            max(1600, int(budget * 0.50)),
-            max(0, budget - used - current_used - 400),  # a long request squeezes the history, not itself
+            history_room if counted else min(self._chat_room(), max(1600, int(budget * 0.50))),
+            max(0, history_room - used - current_used - 400),  # a long request squeezes the history, not itself
         )
         prior_selected = []
         prior_used = 0
@@ -7060,6 +7809,8 @@ class Chat:
         prior_selected.reverse()
         messages.extend(prior_selected)
         used += prior_used
+        if prefix_only:  # the chat as a turn's prompt starts, without the turn's own part (auto-compact's fold)
+            return messages
 
 
         # TURN-SPECIFIC TAIL: task handoff state, query-specific project
@@ -7068,6 +7819,8 @@ class Chat:
         # static policy + most of the conversation prefix.
         turn_budget = max(0, budget - used - current_used)
         turn_pieces = []
+        if summary_piece:
+            messages.append({"role": "system", "content": summary_piece})
         last_part = self._recent_3d_part() if hasattr(self, "_recent_3d_part") else None
         if last_part:
             # Simple changes to the last part (2026-10-22): its numbers, so "make the hole bigger" is a
@@ -7094,6 +7847,7 @@ class Chat:
                     "read its shape and sizes from it, e.g. an inner cylinder cut out means walls), and give it the "
                     "same name so it is saved beside the old one:\n" + "\n".join(lines))
         turn_used = 0
+        log_given = False
 
         if config.ENABLE_TASK_LEDGER and turn_budget > 200:
             task_context = self.task_ledger.prompt_context(
@@ -7108,17 +7862,44 @@ class Chat:
                         + task_context[:cap]
                     )
                     turn_used += min(len(task_context), cap)
+                    # A brain taking over also gets the project's last few log entries (workbench W1). Only here,
+                    # at a handoff or resume: an everyday answer gets nothing extra, so it isn't slowed.
+                    recent = self._work_log_for_brain()
+                    if recent and turn_budget - turn_used > len(recent) + 100:
+                        turn_pieces.append("Recent work on this project (BMO's log, oldest first):\n" + recent)
+                        turn_used += len(recent)
+                        log_given = True
 
-        if turn_budget - turn_used > 300 and hasattr(self, "_personal_notes"):
-            # The owner's own notes ("remember that ..."), for every brain (2026-10-24).
-            try:
-                notes = self._personal_notes().context()
-            except Exception:
-                logger.exception("Could not read the owner's notes")
-                notes = ""
-            if notes:
-                turn_pieces.append(notes[: turn_budget - turn_used])
-                turn_used += min(len(notes), turn_budget - turn_used)
+        # A plan's step (workbench W3): the step itself, the files earlier work on it wrote, and the project's recent
+        # work. Only on a step's turn. Wording shown to the owner before it ships (2026-12-06).
+        step = getattr(self, "_plan_step", None)
+        if step:
+            piece = (f"You're doing step {step['number']} of this project's plan: {step['text']}. Do this step only. "
+                     "Finish by saying what you did, and what's still left for this step, if anything.")
+            if step.get("files"):
+                piece += "\nFiles from earlier work on this step: " + ", ".join(step["files"][-8:])
+            turn_pieces.append(piece)
+            turn_used += len(piece)
+            recent = "" if log_given else self._work_log_for_brain()
+            if recent and turn_budget - turn_used > len(recent) + 100:
+                turn_pieces.append("Recent work on this project (BMO's log, oldest first):\n" + recent)
+                turn_used += len(recent)
+
+        # Files that came with this message (2026-12-09, systems/project_files.py): their words, or where they are.
+        room = turn_budget - turn_used - 100
+        files_text = self._files_brief(room) if hasattr(self, "_files_brief") and room > 200 else ""
+        if files_text:
+            files_text = files_text[:room]
+            turn_pieces.append(files_text)
+            turn_used += len(files_text)
+
+        # The project's plan, a few short lines (workbench W2): only while a project with a plan is open, and capped,
+        # since every character here slows the first word on this processor. Wording shown to the owner before it
+        # ships (2026-12-06).
+        plan_text = self._plan_for_brain()
+        if plan_text and turn_budget - turn_used > len(plan_text) + 100:
+            turn_pieces.append("This project's plan (PLAN.md; steps are ticked off once checked):\n" + plan_text)
+            turn_used += len(plan_text)
 
         if (
             config.PROJECT_CONTEXT_ENABLED
@@ -7189,7 +7970,7 @@ class Chat:
         """The open project's notes go to the main brain only when the request is about the project, or carries on
         from a turn that was (live 2026-11-01: "what's the capital of Australia?" got the cup's wall thickness, and
         every plain question spent seconds re-reading the notes). The specialists always get them: it's their work."""
-        if self.active_profile_name != config.MAIN_MODEL_PROFILE:
+        if self.active_profile_name != config.MAIN_MODEL_PROFILE or getattr(self, "_plan_step", None):
             return True
         text = str(user_input or "")
         wanted = bool(PROJECT.search(text) or PROJECT_FILE_QUESTION.search(text)
@@ -7203,12 +7984,31 @@ class Chat:
         """How much of the conversation a brain sees: more for one with a bigger context, like Engineering."""
         return int((profile or {}).get("history_char_budget") or config.HISTORY_CONTEXT_CHAR_BUDGET)
 
+    def _chat_room(self) -> int:
+        """The room for the conversation: more in project mode, where auto-compact keeps it from running out
+        (2026-12-09, systems/compaction.py)."""
+        room = self.history_char_budget(getattr(self, "active_profile", None))
+        return max(room, int(config.PROJECT_CHAT_CHAR_BUDGET)) if self._project_brains() else room
+
     def _effective_context(self):
         profile_ctx = self.active_profile.get("num_ctx")
         return int(profile_ctx or config.OLLAMA_NUM_CTX)
 
     def _keep_alive(self):
         return self.active_profile.get("keep_alive", config.OLLAMA_KEEP_ALIVE)
+
+    def _answer_budget(self, user_input):
+        """Main's answer room for this request. On ik_llama.cpp, and in project mode, Main's whole room unless the
+        owner asked for it brief: how long is the brain's call, as its instructions say, and the room only stops a
+        runaway (2026-12-10, the owner's call: the old spoken budgets kept even "in-depth" answers under 960 tokens).
+        On Ollama, which writes far slower in a long chat, the old budgets."""
+        cap, kind = self._main_response_token_budget(user_input)
+        if kind == "brief":
+            return cap, kind
+        room = int(config.MODEL_PROFILES[config.MAIN_MODEL_PROFILE]["num_predict"])
+        if self._project_mode():
+            return room, "project"
+        return (room, kind) if config.ENGINE_READY else (cap, kind)
 
     @staticmethod
     def _main_response_token_budget(user_input):
@@ -7231,6 +8031,10 @@ class Chat:
             "walk me through", "comprehensive", "thorough", "everything about",
             "full explanation", "explain fully", "all the details",
             "tell me a story", "write me a story", "write a story", "draft a ",
+            # Live 2026-12-10: "an in-depth explanation" and "a longer explanation" got 640 and 384 tokens.
+            # Whisper's "in dept" and "indepth" too.
+            "in-depth", "in depth", "indepth", "in dept", "more detail", "longer explanation", "longer answer",
+            "elaborate", "extensive", "thoroughly", "go deeper", "at length", "explain everything",
         )
         careful_markers = (
             "why ", "how ", "explain", "compare", "difference", "pros and cons",
@@ -7377,7 +8181,8 @@ class Chat:
                             "enum": [
                                 "CAD_MEASURE", "HARDWARE_DIAGNOSTICS", "TECHNICAL_REFERENCE",
                                 "DOCUMENT_SEARCH", "INSTRUMENT_TELEMETRY", "DATA_LOGGER",
-                                "HEAVY_CODE_EDIT", "TECHNICAL_IMAGE_ANALYSIS", "GENERAL_IMAGE_READ"
+                                "HEAVY_CODE_EDIT", "TECHNICAL_IMAGE_ANALYSIS", "GENERAL_IMAGE_READ",
+                                "BACK_TO_MAIN",
                             ],
                         },
                         "reason": {"type": "string"},
@@ -7584,6 +8389,7 @@ class Chat:
                     "HEAVY_CODE_EDIT": "HEAVY_CODING",
                     "TECHNICAL_IMAGE_ANALYSIS": "DEEP_TECHNICAL_VISION",
                     "GENERAL_IMAGE_READ": "DEEP_TECHNICAL_VISION",
+                    "BACK_TO_MAIN": "MAIN",
                 }
                 target = route_map.get(capability)
                 if not target:
@@ -7600,6 +8406,7 @@ class Chat:
                     images_selected=bool(self._selected_image_paths),
                     hops=getattr(self, "_routing_hops_in_turn", 0),
                     recent_context=getattr(self, "_recent_routing_context_cache", ""),
+                    project_auto=self._project_brains() == "auto",
                 )
                 if not approved:
                     logger.warning("ROUTING denied requested capability={} target={} because {} (model reason: {})",
@@ -7936,7 +8743,7 @@ class Chat:
 
         def target(rel):
             if in_project:
-                return pm._safe_workspace_path(rel, must_exist=False)
+                return pm._safe_workspace_path(rel, must_exist=False, writing=True)
             path = (base / rel).resolve()
             if base.resolve() not in path.parents:
                 raise ValueError("outside the code folder")
@@ -8228,6 +9035,16 @@ class Chat:
             allowed.discard("write_project_file")
         if hasattr(self, "_recent_3d_part") and self._recent_3d_part():
             allowed.update({"make_cad_part", "make_cad_model"})  # "make it taller" names no part
+        if self._project_mode():
+            # In a project the tools a brain has been offered stay offered (2026-12-10): they come first in what it
+            # reads, so a tool coming and going made it read the whole chat again (live: 33 s and 98 s). Only a tool
+            # it hasn't had before still changes the start.
+            if not hasattr(self, "_project_tools_offered"):
+                self._project_tools_offered = {}
+            offered = self._project_tools_offered.setdefault(
+                (self.project_manager.active_slug, self.active_profile_name), set())  # each brain its own, as it read
+            offered.update(allowed & {item.get("function", {}).get("name") for item in tools})
+            allowed = allowed | offered
         selected = [item for item in tools if item.get("function", {}).get("name") in allowed]
         # Advertise only routes actually supported by the ORIGINAL task.
         # Models previously hallucinated GENERAL_IMAGE_READ with zero images,
@@ -8240,7 +9057,9 @@ class Chat:
             "HEAVY_CODE_EDIT": "HEAVY_CODING",
             "GENERAL_IMAGE_READ": "DEEP_TECHNICAL_VISION",
             "TECHNICAL_IMAGE_ANALYSIS": "DEEP_TECHNICAL_VISION",
+            "BACK_TO_MAIN": "MAIN",
         }
+        project_auto = self._project_brains() == "auto"
         for schema in selected:
             if schema.get("function", {}).get("name") != "request_capability_handoff":
                 filtered.append(schema)
@@ -8254,6 +9073,7 @@ class Chat:
                          images_selected=bool(self._selected_image_paths),
                          hops=getattr(self, "_routing_hops_in_turn", 0),
                          recent_context=getattr(self, "_recent_routing_context_cache", ""),
+                         project_auto=project_auto,
                      )[0]]
             if valid:
                 schema["function"]["parameters"]["properties"]["capability"]["enum"] = valid
@@ -8310,6 +9130,15 @@ class Chat:
             except ValueError:
                 return True
         if exists(relative):
+            try:
+                same = pm._safe_workspace_path(relative, must_exist=True).read_text(encoding="utf-8") == str(content)
+            except (OSError, ValueError, UnicodeDecodeError):
+                same = False
+            if same:
+                # Live 2026-12-10: told its file was saved beside an existing one as "_2", Coding wrote it again to
+                # that name, and again, 11 times. The same content is already there: nothing new to write.
+                logger.info("PROJECT file already in the open project with the same content: {}", relative)
+                return f"{relative} is already saved in the project with exactly this content. Nothing was written."
             relative = alternative_name(relative, exists)
         self._project_tool_wrote = True
         result = pm.write_workspace_file(relative, str(content))
@@ -8489,7 +9318,7 @@ class Chat:
         """A long quiet think gets a word now and then, so he doesn't look frozen. Back to thinking after."""
         said = getattr(self, "_thinking_notices_said", 0)
         due = config.THINKING_NOTICE_SECONDS + said * config.THINKING_NOTICE_REPEAT_SECONDS
-        if waited < due or self.stop_event.is_set() or not self.interface_settings.tts_enabled:
+        if waited < due or self.stop_event.is_set() or not self._voice_on():
             return
         self._thinking_notices_said = said + 1
         notices = config.THINKING_NOTICES
@@ -8509,7 +9338,7 @@ class Chat:
         kwargs = {
             "model": self.active_model,
             "stream": True,
-            "messages": messages,
+            "messages": self._for_brain(messages),
             "options": self._ollama_options(),
             "keep_alive": self._keep_alive(),
         }
@@ -8520,7 +9349,7 @@ class Chat:
         if (
             config.STREAM_TTS
             and allow_speech
-            and self.interface_settings.tts_enabled
+            and self._voice_on()
             and not self.stop_event.is_set()
         ):
             speech = _StreamingSpeechPipeline(self)
@@ -8535,10 +9364,13 @@ class Chat:
         streamed_text = False
         # Stop simple Main answers at complete sentence boundaries, not tokens.
         # Tool requests and specialists retain their independent policies.
+        # On ik_llama.cpp only an answer asked to be brief (2026-12-10, the owner's call): otherwise how long is
+        # Main's call, as its instructions say.
+        response_class = getattr(self, "_runtime_response_class", "")
         short_sentence_cap = (
-            (1 if getattr(self, "_runtime_response_class", "") == "brief" else 2)
+            (1 if response_class == "brief" else 2)
             if self.active_profile_name == "normal"
-            and getattr(self, "_runtime_response_class", "") in ("brief", "default")
+            and (response_class == "brief" or (response_class == "default" and not config.ENGINE_READY))
             and not tools else None
         )
         # Conversational specialist answers stop after about this many spoken
@@ -8710,6 +9542,11 @@ class Chat:
                 ms = lambda key: round((completed_metadata.get(key) or 0)/1e9, 3)
                 pe = int(completed_metadata.get("prompt_eval_count") or 0)
                 eg = int(completed_metadata.get("eval_count") or 0)
+                self._last_prompt_tokens = (pe, self._effective_context())  # for auto-compact's trigger
+                self._mark_project_read()
+                self._last_prompt_chars = sum(len(str(m.get("content", ""))) for m in self.chat_history)
+                if pe:  # how many characters a token this chat really is, for its room (2026-12-10)
+                    self._last_prompt_ratio = (prompt_chars + tools_bytes) / pe
                 pd = ms("prompt_eval_duration")
                 ed = ms("eval_duration")
                 self._tracer().note(load_s=ms("load_duration"), prefill_s=pd, prefill_tokens=pe,
@@ -8722,6 +9559,12 @@ class Chat:
                     pd, pe, completed_metadata.get("prompt_eval_cached_count"), pe/pd if pd>0 else 0.0,
                     ed, eg, eg/ed if ed>0 else 0.0,
                 )
+                if pd >= float(config.LONG_READ_SECONDS):
+                    # A long read before the answer (2026-12-10): a brain's first look at a chat, or something early in
+                    # it changed. Sizes and times only, to find any that shouldn't happen.
+                    logger.warning("CONTEXT long read: {} read {} tokens in {:.0f}s before answering ({} project)",
+                                   self.active_profile_name, pe, pd,
+                                   "in a" if self.project_manager.active_slug else "no")
                 if thinking_char_count:
                     logger.info("LATENCY hidden-reasoning chars={} visible_chars={} (contents not logged)",
                                 thinking_char_count, sum(map(len, content_parts)))
@@ -8828,6 +9671,9 @@ class Chat:
                 and not tool_calls
                 and not route_signal
             )
+            # As the brain read and wrote it, for condensing the answer after it (_condense_newest).
+            self._last_round = {"messages": kwargs["messages"], "tools": tools,
+                                "reply": str(assistant_message.get("content") or "")}
             return assistant_message, full_text.strip(), tool_calls
         except Exception:
             if speech is not None:
@@ -8872,7 +9718,7 @@ class Chat:
             ]
             try:
                 response = ollama.chat(
-                    model=self.active_model, messages=completion_messages,
+                    model=self.active_model, messages=self._for_brain(completion_messages),
                     stream=False, options=opts, keep_alive=self._keep_alive(),
                 )
                 extra = str(self._response_content(response) or "").strip()
@@ -8970,10 +9816,14 @@ class Chat:
         # A specialist asked a conversational question (no tools needed) answers
         # like Main: short, streamed sentence by sentence. Real work keeps the
         # full budget, generates silently, then speaks a whole-sentence summary.
+        # Only small talk on the face (2026-12-10: Vision answered a "super in-depth explanation" in the workbench in
+        # 36 words); a real question, or anything in project mode, gets a full answer.
         self._specialist_chat_turn = bool(
             self.active_profile_name != config.MAIN_MODEL_PROFILE
             and not execution_required
             and not self._selected_image_paths
+            and not self._project_mode()
+            and getattr(self, "_runtime_response_class", "") in ("brief", "default")
             and (
                 not tools
                 or (self.active_profile.get("project_tools") and not coding_work_request(user_input))
@@ -8992,7 +9842,7 @@ class Chat:
         if (
             not allow_stream_speech
             and self.active_profile_name != config.MAIN_MODEL_PROFILE
-            and self.interface_settings.tts_enabled
+            and self._voice_on()
             and not self._turn_cancelled()
         ):
             # Long silent work: tell the user once that Bemo is on it.
@@ -9000,6 +9850,7 @@ class Chat:
             self.speak(config.SPECIALIST_WORK_STARTED_CUE)
             self.state = State.THINKING
         final_response = ""
+        calls_made = set()
         try:
             for _ in range(max_rounds):
                 if self._turn_cancelled() or getattr(self, "_turn_abort_reason", None):
@@ -9065,6 +9916,13 @@ class Chat:
                     final_response = content
                     break
 
+                # The very same call again in one turn (2026-12-10: a brain repeating itself) ends the turn here.
+                keys = [json.dumps(self._tool_call_parts(call), sort_keys=True, default=str) for call in tool_calls]
+                if any(key in calls_made for key in keys):
+                    logger.warning("TOOLS the same call again in one turn; the turn ends with what's been done")
+                    final_response = content
+                    break
+                calls_made.update(keys)
                 part_saved = None
                 for call in tool_calls:
                     name, arguments = self._tool_call_parts(call)
@@ -9072,6 +9930,7 @@ class Chat:
                     started = time.monotonic()
                     output = self._execute_tool(name, arguments)
                     output_text = str(output)
+                    self._note_tool_for_work_log(name, arguments, output_text)
                     logger.info("Bemo tool done: {} in {:.2f} s ({} characters back)", name,
                                 time.monotonic() - started, len(output_text))
                     self._tracer().tool(name, time.monotonic() - started)
@@ -9153,6 +10012,1665 @@ class Chat:
         """Compatibility wrapper for older code/tests."""
         return self._run_model_agent(user_input)
 
+    # --- The project's work log (workbench W1, systems/worklog.py) -------------------------------------------------
+
+    # "What did we do on this project?" and the other ways to ask (workbench W1). Without a project named or open,
+    # it's a question for the brain ("what did you do today?" is conversation).
+    _WORK_LOG_QUESTION = re.compile(
+        r"^(?:so |okay |ok )?(?:what|whats|what s|what all)(?: did| have| has| had)? (?:we|you|i|bmo|bemo|the brains)"
+        r"(?: been)? (?:do|done|doing|did|worked on|work on|get done|got done|gotten done|accomplish(?:ed)?)"
+        r"(?: (?:on|for|with|in) (?:(?:this|the|my|our) project|(?:the |my |our )?(?P<name>.+?)(?: project)?))?"
+        r"(?: (?:so far|lately|recently|last time|today|yesterday))?$"
+        r"|^(?:what did we do|where did we (?:leave off|stop|get to)|where were we)(?: (?:on|with|in) "
+        r"(?:(?:this|the|my|our) project|(?:the |my |our )?(?P<name2>.+?)(?: project)?))?(?: last time)?$"
+        r"|^(?:catch me up|fill me in|bring me up to (?:speed|date))(?: on (?:(?:this|the|my|our) project|"
+        r"(?:the |my |our )?(?P<name3>.+?)(?: project)?))?$"
+        r"|^(?:read |show |tell me |give me |play )?(?:me )?(?:the |this |my )?(?:project'?s? )?(?:work|project) "
+        r"(?:log|blog|lock|history)(?: for (?:(?:this|the|my) project|(?:the |my )?(?P<name4>.+?)(?: project)?))?$")
+
+    def _handle_work_log_question(self, command):
+        said = self._normalize_command_text(command).strip(" .?!")
+        said = re.sub(r"\b(project|work) (?:blog|lock|lug)\b", r"\1 log", said)  # Whisper's "log"
+        found = self._WORK_LOG_QUESTION.match(said)
+        if not found:
+            return False
+        pm = self.project_manager
+        name = next((found.group(g) for g in ("name", "name2", "name3", "name4") if found.group(g)), None)
+        if name:
+            slug = pm.resolve_project(name)
+            if not slug:
+                return False  # not a project he knows: the brain can answer that
+        else:
+            slug = pm.active_slug
+            if not slug:
+                return False  # no project in mind: conversation, for the brain
+        from systems import worklog
+        meta = pm._read_metadata(slug) if hasattr(pm, "_read_metadata") else {}
+        title = (meta or {}).get("name") or slug
+        entries = worklog.WorkLog(pm.project_dir(slug)).recent(3)
+        return self._say_local(command, worklog.spoken(entries, title))
+
+    def _work_log_for_brain(self, count=3, cap=900):
+        pm = getattr(self, "project_manager", None)
+        slug = getattr(pm, "active_slug", None) if pm is not None else None
+        if not slug or not hasattr(pm, "project_dir"):
+            return ""
+        from systems import worklog
+        return worklog.for_brain(worklog.WorkLog(pm.project_dir(slug)).recent(count), count)[:cap]
+
+    # --- The projects screen (workbench W5; a sidebar like a chat app, owner's choice 2026-12-08) ---------------------
+    # systems/project_screen.py. "Show my projects" or "show this project": every project in a sidebar, the open one's
+    # own conversation beside it; "show the plan" swaps in its steps. Click a project, or say "switch to" and its name or
+    # number, to open it, and its last few messages come back for the brain.
+    _PROJECT_PAGE = re.compile(
+        r"^(?:(?:can you |could you |please )?(?:show|bring up|pull up|open up|let me see|display|look at|see|go to)"
+        r"(?: me)? (?:(?P<plan>(?:the |this |our |my )?(?:project s )?(?:plan|steps|plan s steps)(?: page)?"
+        r"|(?:this|the|current|open|our) project(?: s)? (?:plan|steps))"
+        r"|(?P<talk>(?:the |our |this )?(?:project s )?(?:conversation|chat|talk))"
+        r"|(?P<this>(?:this|the|current|open|our) project(?: s)?(?: page| screen| details)?"
+        r"|(?:this|current|open) projects"  # Whisper's extra s; "the projects" is the list
+        r"|(?:the |this )?project (?:page|screen|details))"
+        r"|(?:the )?project (?P<name>.+?)(?: page| details)?"
+        r"|(?P<name2>.+?) project(?: s)?(?: page| details| plan)?)(?: please| now)?"
+        r"|(?:what s|whats|what is) (?:in|on) (?:this|the|my|our|the current) project)$")
+    _PAGE_BACK = re.compile(
+        r"^(?:(?:go|take me|bring me|let s go|lets go|okay go|ok go) )?back(?: (?:to|up to) (?:the )?"
+        r"(?:conversation|chat|talk))?$|^(?:go |take me )?back a (?:page|screen)$|^previous (?:page|screen)$"
+        r"|^go (?:bag|black|bake)$")
+    _SWITCH_PROJECT = re.compile(
+        r"^(?:(?:switch|switch over|change|go|jump|move|flip|swap|take me|bring me|get me)(?: back)? to|open|open up|pick"
+        r"|select|choose|let s work on|lets work on|let s do|lets do|on to|onto) (?:the )?(?P<target>.+?)(?: project)?$"
+        r"|^(?:(?:go|switch|move|jump) to )?(?:the )?(?P<step>next|previous|last) project$")
+
+    def _project_page(self, slug):
+        """What the right side shows for `slug`, read from its files and its conversation now."""
+        from systems import plan, project_screen, worklog
+        pm = self.project_manager
+        meta = pm._read_metadata(slug) or {}
+        workspace = pm._workspace(slug)
+        files = []
+        for path in pm._iter_all_project_files(slug):
+            try:
+                files.append((path.stat().st_mtime, path.relative_to(workspace).as_posix()))
+            except (OSError, ValueError):
+                continue
+        worked = pm.last_worked_on(slug, meta)
+        store = getattr(self, "memory_store", None)
+        from systems import compaction
+        folder = pm.project_dir(slug)
+        wall = compaction.load_wall(folder)
+        notes, _through = compaction.load_notes(folder)
+        # The chat scrolls back to the newest compact wall; before it, the running notes (2026-12-09).
+        talk = (store.load_project_recent(slug, project_screen.TALK_KEPT, since=meta.get("created_at"),
+                                          after_id=(wall or {}).get("through", 0))
+                if store is not None else [])
+        return project_screen.page(meta.get("name") or slug, meta.get("status") or "active",
+                                   worked.isoformat() if worked else None, plan.load(workspace),
+                                   worklog.WorkLog(pm.project_dir(slug)).recent(project_screen.WORK_SHOWN),
+                                   [name for _, name in sorted(files, reverse=True)], talk, wall=wall, notes=notes)
+
+    def _show_projects(self, mode="talk", touch=True):
+        """The projects screen, with the open project picked (none picked when none is open). Its items. `touch`: it
+        was asked for, so the face's idle clock starts again."""
+        from systems import library
+        pm = self.project_manager
+        items = library.project_items(pm.list_projects())
+        view = self.library_view
+        if view.active and view.kind == "projects":
+            # While it's up the rows stay put, so a click or "number 2" means what's on the screen; a new project goes on
+            # top. They're put newest first again the next time it opens.
+            was = {item.key: n for n, item in enumerate(view.items)}
+            items.sort(key=lambda item: was.get(item.key, -1))
+        slug = pm.active_slug
+        page = None
+        if slug:
+            try:
+                page = self._project_page(slug)
+            except Exception:
+                logger.exception("Could not put the project's side of the screen together")  # the sidebar still shows
+        # Project mode stays until it's closed (2026-12-09: it closed itself 5 minutes after opening, mid-chat). Left idle,
+        # the screensaver comes on over it, and it's still there after.
+        view.open("projects", items, grid=False, extra={"slug": slug, "mode": mode, "page": page},
+                  idle_close=float("inf"))
+        at = next((i for i, item in enumerate(items) if item.key == slug), 0)
+        if at >= view.per_page:
+            view.scroll(at // view.per_page)  # the open one in sight
+        if touch:
+            try:
+                self._brain_choice_cache = self._brain_choices()  # a brain installed since shows up in the menu
+            except Exception:
+                logger.exception("Could not list the brains for the brain menu")  # the screen still opens
+            self.note_user_activity()
+        return items
+
+    def _project_screen_follows(self):
+        """Another project, or none, opened, or one renamed, put on hold or deleted: the screen, if it's up, shows so."""
+        view = getattr(self, "library_view", None)
+        if view is None or not view.active or view.kind != "projects":
+            return
+        same = view.extra.get("slug") == self.project_manager.active_slug
+        self._show_projects(view.extra.get("mode", "talk") if same else "talk", touch=False)
+
+    def _refresh_project_page(self):
+        """A new message, or a plan or log change, shows on the screen while it's up."""
+        view = getattr(self, "library_view", None)
+        if view is None or not view.active or view.kind != "projects" or not view.extra.get("slug"):
+            return
+        try:
+            view.update_extra(view.generation, page=self._project_page(view.extra["slug"]))
+        except Exception:
+            logger.exception("Could not bring the projects screen up to date")
+
+    def _project_changed(self):
+        """Another project, or none, is open: the brain gets that project's own last few messages back, as when going
+        back to a chat (2026-12-08); none with no project open."""
+        history, ids = [], []
+        slug = self.project_manager.active_slug
+        store = getattr(self, "memory_store", None)
+        self._last_prompt_tokens = (0, 0)  # counted for another chat
+        self._last_prompt_ratio = 0.0
+        self._chat_notes = ""  # chat mode's notes belong to its chat, which starts again here
+        self._stop_condense()
+        self._load_running_notes(slug)
+        if slug and store is not None:
+            try:
+                since = (self.project_manager._read_metadata(slug) or {}).get("created_at")
+                rows = store.load_project_recent(slug, int(config.PROJECT_TALK_RESTORE_MESSAGES), since=since,
+                                                 after_id=self._notes.get("through", 0))
+            except Exception:
+                logger.exception("Could not read the project's earlier conversation")
+                rows = []
+            room = int(config.PROJECT_TALK_RESTORE_CHARS)
+            from systems import compaction
+            condensed = compaction.load_condensed(self.project_manager.project_dir(slug))
+            for row in reversed(rows):  # the newest first, while there's room
+                content = condensed.get(int(row["id"])) or str(row["content"])[:int(config.PROJECT_MESSAGE_CHAR_LIMIT)]
+                if len(content) > room:
+                    break
+                room -= len(content)
+                history.insert(0, {"role": str(row["role"]), "content": content})
+                ids.insert(0, int(row["id"]))
+            while history and history[0]["role"] != "user":  # it starts with something said, not an answer
+                history.pop(0)
+                ids.pop(0)
+        self.chat_history, self.chat_history_ids = history, ids
+        self._history_slug = slug
+        self._last_turn_project = False
+        self._open_tidy_slug = None
+        if history:
+            logger.info("PROJECT {}: {} earlier messages back for the brain", slug, len(history))
+            closed = int(self._handoff_data().get("closed_through") or 0)
+            if ids[-1] > closed and self._estimated_project_tokens() >= self._close_compact_tokens():
+                self._open_tidy_slug = slug  # left big without its tidy-up (2026-12-10): done before anything else
+                logger.info("PROJECT {}: left big without its tidy-up; tidying up before anything else", slug)
+
+    # --- Hand-offs between brains in a project (2026-12-10, systems/handoff.py) -----------------------------------
+    def _handoff_data(self):
+        from systems import handoff
+        slug = self.project_manager.active_slug
+        cached = getattr(self, "_handoff_cache", None)
+        if not cached or cached[0] != slug:
+            folder = self.project_manager.project_dir(slug) if slug else None
+            cached = self._handoff_cache = (slug, handoff.load(folder))
+        return cached[1]
+
+    def _save_handoff_data(self):
+        from systems import handoff
+        slug = self.project_manager.active_slug
+        if slug:
+            handoff.save(self.project_manager.project_dir(slug), self._handoff_data())
+
+    def _notes_through(self):
+        self._running_notes()  # the open project's, loaded if they aren't yet
+        return int((getattr(self, "_notes", None) or {}).get("through") or 0)
+
+    def _handoff_view(self):
+        """The loaded brain's hand-off in project mode, or None. With one it reads the notes, the hand-off and the chat
+        from the hand-off's point on."""
+        if not self._project_mode():
+            return None
+        from systems import handoff
+        return handoff.current(self._handoff_data(), self.active_profile_name, self._notes_through())
+
+    def _mark_project_read(self):
+        """The loaded brain has read this project's chat, as its view is: the engine keeps that reading for it."""
+        if not self._project_mode():
+            return
+        data, through = self._handoff_data(), self._notes_through()
+        if (data.get("read") or {}).get(self.active_profile_name) != through:
+            data.setdefault("read", {})[self.active_profile_name] = through
+            self._save_handoff_data()
+
+    def _handoff_due(self, target):
+        """`target` is taking over a project chat it hasn't read, big enough that reading it all costs more than a
+        hand-off (HANDOFF_MIN_TOKENS). Not from a brain that thinks first: minutes."""
+        if not self._project_mode() or target == self.active_profile_name:
+            return False
+        if self.active_profile_name in getattr(config, "SLOW_BRAIN_HEADS_UP", {}):
+            return False
+        if len(self.chat_history) <= int(config.HANDOFF_KEEP_MESSAGES) + 1:
+            return False
+        from systems import handoff
+        if handoff.has_read(self._handoff_data(), target, self._notes_through()):
+            return False
+        return self._held_tokens() >= int(config.HANDOFF_MIN_TOKENS)
+
+    def _write_handoff(self, target):
+        """The leaving brain, which still holds the chat (so it only writes), writes `target` its hand-off; saved with
+        the project. Whether it did."""
+        from systems import compaction, handoff
+        name = self._brain_menu_name(target)
+        self.state = State.RESPONDING
+        self.speak(handoff.HANDOFF_NOTICE.format(brain=name))
+        self.state = State.THINKING
+        self._stop_condense()
+        with self._history_guard():
+            history, ids = list(self.chat_history), list(self.chat_history_ids)
+            asked = bool(history) and history[-1].get("role") == "user"
+            # As the brain last read it: with the owner's request when it's the one being handed over.
+            messages = (self._ollama_messages(str(history[-1].get("content", ""))) if asked
+                        else self._ollama_messages("", prefix_only=True))
+        messages.append({"role": "user", "content": handoff.HANDOFF_INSTRUCTION.format(
+            brain=name, asked=handoff.HANDOFF_ASKED if asked else "")})
+        started = time.monotonic()
+        text = handoff.clean(compaction.clean_notes(self._fold(
+            messages, threading.Event(), num_predict=int(config.HANDOFF_NUM_PREDICT),
+            tools=(getattr(self, "_last_round", None) or {}).get("tools"), holder="_handoff_request")))
+        if not text or len(ids) != len(history):
+            logger.warning("HANDOFF to {} not written; it reads the whole chat", target)
+            return False
+        start = max(0, len(history) - int(config.HANDOFF_KEEP_MESSAGES))
+        while start > 0 and history[start].get("role") != "user":  # word for word from something said
+            start -= 1
+        handoff.record(self._handoff_data(), target, text=text, from_id=int(ids[start]),
+                       source=self.active_profile_name, notes_through=self._notes_through())
+        self._save_handoff_data()
+        logger.info("HANDOFF {} -> {}: {} characters in {:.1f}s; word for word from {} messages back",
+                    self.active_profile_name, target, len(text), time.monotonic() - started, len(history) - start)
+        return True
+
+    # --- Auto-compact for project chats (2026-12-09, systems/compaction.py) ---------------------------------------
+    def _load_running_notes(self, slug):
+        from systems import compaction
+        folder = self.project_manager.project_dir(slug) if slug else None
+        text, through = compaction.load_notes(folder) if folder else ("", 0)
+        self._notes = {"slug": slug, "text": text, "through": through}
+
+    def _running_notes(self):
+        """The open project's running notes, or "". In chat mode, that chat's own (kept until BMO sleeps)."""
+        if not self.project_manager.active_slug:
+            return str(getattr(self, "_chat_notes", "") or "")
+        notes = getattr(self, "_notes", None)
+        if not notes or notes.get("slug") != self.project_manager.active_slug:
+            self._load_running_notes(self.project_manager.active_slug)
+        return self._notes["text"]
+
+    def _cut_room(self):
+        """The room the oldest messages are cut against: the chat's own, or the smaller room the brain's token count
+        implies when that made the chat full first (a chat of numbers and code is more tokens per character), so a
+        tidy-up always takes it down to COMPACT_TO of whichever said it was full."""
+        from systems import compaction
+        room = self._chat_room()
+        by_chars = compaction.fullness(self.chat_history, room, self._chat_max_messages())
+        full = self._chat_fullness()
+        return max(1, int(room * by_chars / full)) if full > by_chars > 0 else room
+
+    def _chat_max_messages(self) -> int:
+        """In project mode the number of messages doesn't decide anything: how much the brain holds does."""
+        return int(config.PROJECT_MAX_MESSAGES if self._project_brains() else config.MAX_RECENT_MESSAGES)
+
+    def _chat_fullness(self):
+        """How full the chat is, 0 to 1 and over (BMO tidies up at COMPACT_MUST_AT): in project mode, and chat mode on
+        ik_llama.cpp, the tokens the brain held at the last request against _compact_tokens(), where it writes a third
+        slower than in a fresh chat (the owner's call, 2026-12-10); its characters and messages against their room
+        until the brain has counted it."""
+        from systems import compaction
+        full = compaction.fullness(self.chat_history, self._chat_room(), self._chat_max_messages())
+        if self._counted_by_tokens():
+            tokens = self._held_tokens()
+            if tokens:
+                # Once the brain has counted the chat, its count decides (2026-12-10: the characters alone filled up a
+                # chat of plain talk, about 4.4 characters a token, before it reached the 33% point).
+                full = max(len(self.chat_history) / max(1, self._chat_max_messages()),
+                           tokens / max(1, self._compact_tokens()) * float(config.COMPACT_MUST_AT))
+        return full
+
+    def _held_tokens(self):
+        """The tokens the brain holds for this chat: its count at the last request, plus what was added since at the
+        room's cautious characters-a-token. 0 before it has counted."""
+        from systems import compaction
+        tokens = int((getattr(self, "_last_prompt_tokens", None) or (0, 0))[0] or 0)
+        if not tokens:
+            return 0
+        size = compaction.size(self.chat_history)
+        added = size - int(getattr(self, "_last_prompt_chars", 0) or size)
+        return max(0.0, tokens + added / float(config.CHARS_PER_TOKEN_ROOM))
+
+    def _counted_by_tokens(self):
+        """Whether the brain's token count decides how full this chat is: project mode, and chat mode on
+        ik_llama.cpp."""
+        return self._project_mode() or (config.ENGINE_READY and not self.project_manager.active_slug)
+
+    def _compact_tokens(self):
+        """The tokens the loaded brain may hold before its answers are a third slower than in a fresh chat (the owner's
+        33% rule, measured for each brain on 2026-12-10)."""
+        return int(config.compact_tokens_for(self.active_profile_name))
+
+    def _close_compact_tokens(self):
+        """A project chat bigger than this is tidied up before it closes: about a minute of reading from scratch for
+        any brain (measured 2026-12-10)."""
+        return int(config.CLOSE_COMPACT_TOKENS)
+
+    def _chat_fullness_percent(self):
+        try:
+            return int(round(100 * self._chat_fullness()))
+        except Exception:
+            return 0
+
+    # The owner's call (2026-12-09): at COMPACT_AT BMO gives a heads-up once; at COMPACT_MUST_AT, or when the owner
+    # asks, he says so and tidies up with everything else waiting. Said word for word.
+    COMPACT_HEADS_UP = ("Heads up: our chat's getting full. I'll tidy it up soon, or say compact the chat to do it "
+                        "now.")
+    COMPACT_NOTICE = "Our chat is getting full, so I need to tidy it up before we keep going. It takes a minute or two."
+    COMPACT_BUSY = "Hang on, I'm still tidying up the chat. I'll say when I'm done."
+    COMPACT_BUSY_BRAIN = "Hang on, I'm still tidying up the chat. Pick the brain again when I'm done."
+    COMPACT_DONE = "All tidied up. Go ahead."
+    COMPACT_FAILED = "I couldn't tidy up the chat this time, so its oldest messages will just drop off. Go ahead."
+
+    def _compaction_heads_up_due(self):
+        """The open project's chat just got to COMPACT_AT: worth one heads-up (again only after it's been under)."""
+        if not self._project_mode():
+            return False
+        slug = self.project_manager.active_slug
+        if self._chat_fullness() < float(config.COMPACT_AT):
+            if getattr(self, "_compact_warned", None) == slug:
+                self._compact_warned = None
+            return False
+        return getattr(self, "_compact_warned", None) != slug
+
+    def _compaction_heads_up(self):
+        self._compact_warned = self.project_manager.active_slug
+        self.state = State.RESPONDING
+        self.speak(self.COMPACT_HEADS_UP)
+        self.state = State.DONE
+
+    def _compaction_required(self):
+        """The open project's chat is nearly full (COMPACT_MUST_AT) and the heads-up came at least a turn ago (a long
+        answer can jump past both at once), or the last request came near the brain's limit. Not with a brain that
+        thinks first (minutes), nor again soon after one that didn't help."""
+        if not self._project_mode():
+            return False
+        tokens, ctx = getattr(self, "_last_prompt_tokens", (0, 0))
+        if ctx and tokens >= float(config.COMPACT_PROMPT_TOKENS) * ctx:
+            return True  # near the brain's whole context: tried again at once, nothing is ever dropped (2026-12-10)
+        if time.monotonic() < float(getattr(self, "_compact_required_after", 0.0)):
+            return False
+        warned = getattr(self, "_compact_warned", None) == self.project_manager.active_slug
+        return ((warned and self._chat_fullness() >= float(config.COMPACT_MUST_AT))
+                or bool(ctx and tokens >= float(config.COMPACT_PROMPT_TOKENS) * ctx))
+
+    def typing_locked(self):
+        """True while BMO tidies up the chat: the typing box takes nothing until he's done. The window's thread."""
+        return bool(getattr(self, "_compacting_required", False))
+
+    # Leaving a big project chat (2026-12-10, the owner's idea): it's tidied up first, while the brain still holds it (the
+    # fold reads only the request), so the project opens again with a short read from scratch. Locked like any tidy-up.
+    # Said word for word; wording for the owner's OK.
+    COMPACT_ON_CLOSE = ("Before I close this project, I'm tidying up its chat so it opens quickly next time. It takes "
+                        "a minute or two.")
+    COMPACT_ON_CLOSE_DONE = "All tidied up."
+    COMPACT_ON_CLOSE_FAILED = "I couldn't tidy it up this time, so I'll do it first when you open it next."
+    # The owner's call (2026-12-10): a big project can't be left untidied. Whatever closed it without its tidy-up (a crash,
+    # the power, the PC shutting down), it's tidied up when it opens, before anything else.
+    COMPACT_ON_OPEN = ("This project wasn't tidied up when it last closed, so I'm doing that first. It takes a minute or "
+                       "two.")
+
+    def _close_compaction_due(self):
+        """The open project's chat is big enough that opening it again would mean a long read from scratch."""
+        if not self._project_mode() or len(self.chat_history) <= int(config.COMPACT_KEEP_MESSAGES):
+            return False
+        # A brain working from a hand-off counted only its own small view; the project's chat is all of it (2026-12-10).
+        held = 0 if self._handoff_view() else self._held_tokens()
+        return (held or self._estimated_project_tokens()) >= self._close_compact_tokens()
+
+    def _estimated_project_tokens(self):
+        """The open project's prompt, guessed from its characters (cautiously), for before the brain has counted it."""
+        from systems import compaction
+        notes = self._running_notes() if self.project_manager.active_slug else ""
+        return int(config.COMPACT_FRESH_TOKENS
+                   + (len(notes) + compaction.size(self.chat_history)) / float(config.CHARS_PER_TOKEN_ROOM))
+
+    def _close_screen(self, view):
+        """Closes the screen that's up. Leaving project mode tidies up a big project chat first and closes the project
+        (2026-12-10, the owner's call: the workbench can't close without its tidy-up; the face is chat mode)."""
+        projects = view.active and view.kind == "projects"
+        if projects:
+            if self.active_profile_name != config.MAIN_MODEL_PROFILE and self.project_manager.active_slug:
+                # The face is Main's (live 2026-12-10: a brain picked in the project stayed on, slow, in chat mode).
+                # Main first, quietly: its saved reading of the chat comes back, so it tidies up quickly too.
+                self._switch_profile(config.MAIN_MODEL_PROFILE, ask=False, quiet=True, chosen=True)
+            self._compact_before_closing()
+        view.close()
+        if projects and self.project_manager.active_slug:
+            self.project_manager.close_project()
+            self._follow_project()
+
+    def _record_closed(self):
+        """This project's chat was checked as it closed (small enough, or tidied up): no tidy-up when it opens."""
+        if self.project_manager.active_slug and self.chat_history_ids:
+            self._handoff_data()["closed_through"] = int(self.chat_history_ids[-1])
+            self._save_handoff_data()
+
+    def _open_tidy_due(self):
+        slug = getattr(self, "_open_tidy_slug", None)
+        return bool(slug) and slug == self.project_manager.active_slug and self._project_mode()
+
+    def _tidy_up_on_open(self):
+        """A project left big without its tidy-up: tidied up now, before anything else, locked like any tidy-up."""
+        slug, self._open_tidy_slug = self._open_tidy_slug, None
+        done = self._compact_locked(self.COMPACT_ON_OPEN, work=lambda cancel: self._compact(
+            slug, cancel, asked=True, keep=int(config.CLOSE_KEEP_MESSAGES)))
+        self.state = State.RESPONDING
+        self.speak(self.COMPACT_DONE if done else self.COMPACT_FAILED)
+        self.state = State.DONE
+
+    def _compact_before_closing(self):
+        """Tidies up a big project chat before its screen closes, on BMO's own thread: "chat mode", Esc (which hands
+        it here), another project, "close project", or going to sleep."""
+        if not self._project_mode():
+            return
+        if not self._close_compaction_due():
+            self._record_closed()
+            return
+        slug = self.project_manager.active_slug
+
+        def work(cancel):
+            # The new, smaller chat is read before he unlocks, not in the background where the face's next request
+            # would wait behind it: the engine keeps that reading, so the project opens at once next time.
+            done = self._compact(slug, cancel, asked=True, warm=False, keep=int(config.CLOSE_KEEP_MESSAGES))
+            if done and not cancel.is_set():
+                self._warm_runtime_prompt(background=False)
+            return done
+        done = self._compact_locked(self.COMPACT_ON_CLOSE, work=work)
+        if done:
+            self._record_closed()
+        self.state = State.RESPONDING
+        self.speak(self.COMPACT_ON_CLOSE_DONE if done else self.COMPACT_ON_CLOSE_FAILED)
+        self.state = State.DONE
+
+    def _compact_before_talking(self):
+        """Says so, and tidies up a nearly full chat now, before BMO listens to anything else. Called from the
+        listening loop between turns, after his answer has been spoken."""
+        done = self._compact_locked(self.COMPACT_NOTICE)
+        self.state = State.RESPONDING
+        self.speak(self.COMPACT_DONE if done else self.COMPACT_FAILED)
+        self.state = State.DONE
+
+    def _compact_locked(self, notice, *, asked=False, work=None):
+        """Says `notice` and tidies up the open project's chat with everything else waiting (the owner's call,
+        2026-12-09): the typing box takes nothing, a brain picked in the menu isn't switched to, and anything said to
+        BMO meanwhile gets COMPACT_BUSY. At most COMPACT_MUST_MAX_SECONDS; past that it's stopped like a word from the
+        owner would stop it, connection and all. What happened, as _compact says."""
+        slug = self.project_manager.active_slug
+        self._stop_condense()
+        self._stop_compaction()
+        cancel = self._compaction_cancel = threading.Event()
+        timer = threading.Timer(float(config.COMPACT_MUST_MAX_SECONDS), self._stop_compaction)
+        timer.daemon = True
+        result = {"done": ""}
+
+        def run():
+            try:
+                result["done"] = work(cancel) if work else self._compact(slug, cancel, asked=asked)
+            except Exception:
+                logger.exception("Compacting the chat failed; the chat is as it was")
+        self._compacting_required = True
+        self._compact_warned = slug  # said so: a tidy-up that didn't help is tried again without another heads-up
+        self._brain_refused = False
+        lent = None
+        try:
+            if notice:
+                self.state = State.RESPONDING
+                self.speak(notice)
+            lent = self._lend_main_for_tidy()
+            self.state = State.THINKING
+            worker = self._compaction_thread = threading.Thread(target=run, name="bemo-compact", daemon=True)
+            timer.start()
+            worker.start()
+            self._wait_out_compaction(worker)
+        finally:
+            timer.cancel()
+            if self.stop_event.is_set():
+                self._stop_compaction()
+            if lent:
+                self._back_after_tidy(lent)
+            self._compacting_required = False
+            self._compacting_since = None
+        done = result["done"]
+        if done:
+            self._last_prompt_tokens = (0, 0)  # measured before the tidy-up
+        if self._chat_fullness() < float(config.COMPACT_AT):
+            self._compact_warned = None  # the next time it gets full, a heads-up again
+        if not done or self._chat_fullness() >= float(config.COMPACT_MUST_AT):
+            logger.warning("COMPACT {}: a full chat couldn't be tidied up; trying again later", slug)
+            self._compact_required_after = time.monotonic() + float(config.COMPACT_MUST_RETRY_SECONDS)
+        return done
+
+    # Engineering thinks before everything it writes (it ignores being asked not to: 2026-12-10), which made its own
+    # tidy-up kept 21 of 28 details against Main's 24-26. So Main tidies up for it, reading only what Engineering added
+    # since Main last read the chat, and Engineering comes back after (the owner's call); for a brain working from a
+    # hand-off too. Said word for word.
+    TIDY_WITH_MAIN = "Main does the tidying up, so I'm switching to Main first."
+    TIDY_BACK = "Back to the {brain} brain."
+
+    def _lend_main_for_tidy(self):
+        """Switches to Main for a tidy-up when the loaded brain thinks first. What to go back to, or None."""
+        brain = self.active_profile_name
+        # And a brain working from a hand-off (live 2026-12-10: Coding tidied up from the saved messages in 203 s):
+        # Main holds the whole chat.
+        if brain == config.MAIN_MODEL_PROFILE or (brain not in getattr(config, "SLOW_BRAIN_HEADS_UP", {})
+                                                  and not self._handoff_view()):
+            return None
+        pinned = bool(getattr(self, "_manual_profile_pin", False))
+        self.state = State.RESPONDING
+        self.speak(self.TIDY_WITH_MAIN)
+        ok, _ = self._switch_profile(config.MAIN_MODEL_PROFILE, ask=False, quiet=True)
+        if not ok:
+            logger.warning("TIDY couldn't switch to Main; {} tidies up itself", brain)
+            return None
+        return brain, pinned
+
+    def _back_after_tidy(self, lent):
+        brain, pinned = lent
+        ok, _ = self._switch_profile(brain, pin=pinned, ask=False, quiet=True, chosen=True)
+        if ok:
+            self.state = State.RESPONDING
+            self.speak(self.TIDY_BACK.format(brain=self._brain_menu_name(brain)))
+
+    def _wait_out_compaction(self, worker):
+        """Until the tidy-up is done BMO listens, and says COMPACT_BUSY to anything said to him; a brain picked in the
+        menu meanwhile (refused in submit_brain) gets COMPACT_BUSY_BRAIN. Room talk gets nothing, as always."""
+        source = getattr(self, "_active_microphone", None)
+        while worker.is_alive() and not self.stop_event.is_set():
+            if getattr(self, "_brain_refused", False):
+                self._brain_refused = False
+                self._say_compact_busy(self.COMPACT_BUSY_BRAIN)
+                continue
+            if source is None:
+                worker.join(0.2)
+                continue
+            heard = self.listen(source, show=False)
+            if heard and worker.is_alive() and self.voice_gate.has_wake_prefix(str(heard)):
+                logger.info("COMPACT: something said to BMO while he tidied up; told to wait")
+                self._say_compact_busy(self.COMPACT_BUSY)
+        worker.join(timeout=5.0)
+
+    def _say_compact_busy(self, line):
+        self.state = State.RESPONDING
+        self.speak(line)
+        self.state = State.THINKING
+
+    # Chat mode as full as a project chat gets (2026-12-10, the owner's call): BMO suggests moving it into a project, or
+    # compacts it where it is, kept only until he sleeps or shuts down. Said word for word.
+    CHAT_FULL_QUESTION = ("This chat's getting long. If you want me to keep giving detailed answers, I think we should "
+                          "move it into a project. Do you want to move it to a project, or should I compact it and stay "
+                          "here?")
+    CHAT_NAME_QUESTION = "What should I call the project?"
+    CHAT_MOVED = "Done. Our chat is in the project {name}, and we're in project mode now."
+    CHAT_COMPACTED = ("Okay, I compacted our chat so we can keep going. Just so you know, I won't keep it long term: "
+                      "chat mode forgets it when I go to sleep or shut down.")
+    CHAT_COMPACTED_UNANSWERED = ("I didn't catch an answer, so I compacted our chat to keep going. I won't keep it long "
+                                 "term: chat mode forgets it when I go to sleep or shut down.")
+    CHAT_NOT_MOVED = "I couldn't make that project, so I compacted our chat here instead."
+    CHAT_NO_NAME = ("I didn't catch a name, so I compacted our chat here instead. I won't keep it long term: chat mode "
+                    "forgets it when I go to sleep or shut down.")
+    # Whisper's versions too ("protect", "pro jekt"; "contact", "impact", "come pact").
+    _MOVE_ANSWER = re.compile(r"\b(?:move|moving|project|projects|protect|pro jekt|workbench|work bench|save it|"
+                              r"keep it|make (?:it )?a project|the first(?: one)?|first one|option one|yes|yeah|yep|sure)\b")
+    _COMPACT_ANSWER = re.compile(r"\b(?:compact|compacted|compress|contact it|impact it|come pact|tidy|clean (?:it )?up|"
+                                 r"shrink|stay|here|chat mode|keep chatting|the second(?: one)?|second one|option two|no|"
+                                 r"nah|nope)\b")
+
+    def _chat_mode_full(self):
+        """Chat mode on ik_llama.cpp, as full as a project chat gets before its tidy-up; asked once in a while."""
+        if (not config.ENGINE_READY or self._project_mode() or self.project_manager.active_slug
+                or time.monotonic() < float(getattr(self, "_chat_full_after", 0.0))):
+            return False
+        return len(self.chat_history) > int(config.COMPACT_KEEP_MESSAGES) and \
+            self._chat_fullness() >= float(config.COMPACT_MUST_AT)
+
+    def _hear_answer(self, source, seconds=20.0):
+        """What the owner said or typed next, within `seconds` (no "Hey BMO" needed: he just asked). "" if nothing."""
+        deadline = time.monotonic() + float(seconds)
+        self._awaiting_answer_until = deadline  # the ear on BMO's face while he waits
+        try:
+            while not self.stop_event.is_set() and time.monotonic() < deadline:
+                heard = self.listen(source, take_typed=True) if source is not None else self._take_typed()
+                if isinstance(heard, (Clicked, BrainPicked, DropHint)):
+                    continue
+                if heard:
+                    spoken = self.voice_gate.parse(heard)[1] if isinstance(heard, Typed) else \
+                        self.voice_gate.clipped_wake(heard)[1]
+                    text = self._normalize_command_text(spoken or "").strip(" .!?")
+                    if text:
+                        return text
+                if source is None:
+                    time.sleep(0.2)
+            return ""
+        finally:
+            self._awaiting_answer_until = 0.0
+
+    def _move_or_compact_choice(self, answer):
+        """"move" or "compact" from the answer to CHAT_FULL_QUESTION; the later one if both ("no, compact"); None if
+        neither."""
+        moves = [m.end() for m in self._MOVE_ANSWER.finditer(answer or "")]
+        compacts = [m.end() for m in self._COMPACT_ANSWER.finditer(answer or "")]
+        if not moves and not compacts:
+            return None
+        return "move" if (moves and (not compacts or max(moves) > max(compacts))) else "compact"
+
+    @staticmethod
+    def _project_name_from(answer):
+        """The name in "call it Garage Shelf", "Garage Shelf", "let's name the project bird house"."""
+        name = re.sub(r"^(?:(?:um|uh|okay|ok|well|so)\s+)*(?:let'?s\s+|how about\s+|maybe\s+|just\s+)?"
+                      r"(?:(?:call|name)\s+(?:it|the project|this|that)\s+|(?:the\s+)?project(?:'s)?\s+(?:name\s+)?"
+                      r"(?:is\s+)?(?:called\s+|named\s+)?|it'?s\s+(?:called\s+|named\s+)?|it is\s+(?:called\s+)?"
+                      r"|call it\s+|called\s+|named\s+)?", "", str(answer or "").strip(), flags=re.I)
+        name = name.strip(" .!?\"'")
+        if not name or re.fullmatch(r"(?:never ?mind|cancel|stop|no|nothing|forget it)", name, flags=re.I):
+            return ""
+        return name[:60]
+
+    def _offer_move_or_compact(self, source):
+        """Says CHAT_FULL_QUESTION and does what the owner picks: a new project with this chat in it, opened in project
+        mode, or the chat compacted where it is. No answer: compacted (a chat is never just cut off)."""
+        self._chat_full_after = time.monotonic() + float(config.COMPACT_MUST_RETRY_SECONDS)
+        self.state = State.RESPONDING
+        self.speak(self.CHAT_FULL_QUESTION)
+        self.state = State.DONE
+        choice = self._move_or_compact_choice(self._hear_answer(source))
+        logger.info("CHAT full: the owner picked {}", choice or "nothing")
+        if choice == "move":
+            self.state = State.RESPONDING
+            self.speak(self.CHAT_NAME_QUESTION)
+            self.state = State.DONE
+            name = self._project_name_from(self._hear_answer(source))
+            if name:
+                if self._move_chat_to_project(name, fold_first=True):
+                    return
+                line = self.CHAT_NOT_MOVED  # compacted on the way
+            else:
+                done = self._compact_locked("", work=self._compact_chat)
+                line = self.CHAT_NO_NAME if done else self.COMPACT_FAILED
+        else:
+            done = self._compact_locked("", work=self._compact_chat)
+            line = (self.CHAT_COMPACTED if choice else self.CHAT_COMPACTED_UNANSWERED) if done else self.COMPACT_FAILED
+        self.state = State.RESPONDING
+        self.speak(line)
+        self.state = State.DONE
+
+    def _move_chat_to_project(self, name, *, fold_first=False):
+        """A new project named `name` with this chat in it (and its notes), opened in project mode, the conversation
+        carrying on. fold_first (a full chat): compacted here first, which is cheap (the brain reads only the request),
+        so project mode starts with a short chat instead of reading all of it again; every message still goes into the
+        project. False if the project couldn't be made."""
+        from systems import compaction
+        pm = self.project_manager
+        with self._history_guard():
+            everything = [dict(message) for message in self.chat_history]
+        if fold_first:
+            self._compact_locked("", work=self._compact_chat)  # while it's still chat mode's: the reading is reused
+        try:
+            metadata = pm.create_project(name)
+        except Exception:
+            logger.exception("Could not make a project for the chat")
+            return False
+        slug = metadata["slug"]
+        with self._history_guard():
+            ids = [int(self.memory_store.add_message(
+                session_id=self.session_id, role=message.get("role", "user"), content=message.get("content", ""),
+                project_slug=slug, model_profile=self.active_profile_name, model_name=self.active_model) or 0)
+                for message in everything]
+            kept = len(self.chat_history)
+            folded = len(everything) - kept
+            self.chat_history_ids = ids[folded:]
+            notes = str(getattr(self, "_chat_notes", "") or "")
+            if notes:
+                compaction.save_notes(pm.project_dir(slug), notes, ids[folded - 1] if folded else 0)
+            self._chat_notes = ""
+            self._history_slug = slug  # this conversation is the project's now: it isn't read back from the store
+            self._load_running_notes(slug)
+        self._compact_warned = slug  # he's said it's long: if it's still full, the project's tidy-up comes next
+        self._show_projects("talk")
+        logger.info("CHAT moved {} messages into a new project ({} in its notes)", len(ids), folded)
+        self.state = State.RESPONDING
+        self.speak(self.CHAT_MOVED.format(name=metadata.get("name") or name))
+        self.state = State.DONE
+        return True
+
+    def _compact_chat(self, cancel, *, asked=False):
+        """Chat mode's tidy-up: old code as a note, then the oldest messages folded into the chat's notes by the
+        loaded brain, all in memory (never saved; gone when BMO sleeps or shuts down). `asked` ("compact the chat"):
+        everything but the newest messages. As _compact says."""
+        from systems import compaction
+        started = self._compacting_since = time.monotonic()
+        room, keep = self._cut_room(), int(config.COMPACT_KEEP_MESSAGES)
+        with self._history_guard():
+            saved = compaction.tidy(self.chat_history, keep)
+            n = compaction.cut(self.chat_history, room, keep, 0.0 if asked else float(config.COMPACT_TO))
+            messages = self._ollama_messages("", prefix_only=True) if n else []
+        if not n:
+            return "tidied" if saved else ""
+        messages.append({"role": "user", "content": compaction.CHAT_FOLD_AFTER_CHAT})
+        notes = compaction.clean_notes(self._fold(messages, cancel))
+        if not notes or cancel.is_set():
+            return ""
+        with self._history_guard():
+            if cancel.is_set():
+                return ""
+            self._chat_notes = notes
+            del self.chat_history[:n]
+            del self.chat_history_ids[:n]
+        logger.info("COMPACT chat mode: folded {} messages into its notes (not saved) in {:.1f}s", n,
+                    time.monotonic() - started)
+        self._warm_runtime_prompt(background=True)
+        return "folded"
+
+    def _history_guard(self):
+        lock = getattr(self, "_history_lock", None)
+        if lock is None:
+            lock = self._history_lock = threading.RLock()
+        return lock
+
+    def _stop_compaction(self):
+        """A tidy-up under way stops at once: past its time limit, or when BMO shuts down."""
+        cancel = getattr(self, "_compaction_cancel", None)
+        if cancel is None or cancel.is_set():
+            return
+        cancel.set()
+        request = getattr(self, "_compaction_request", None)
+        sock = getattr((request or {}).get("conn"), "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)  # Ollama drops the request
+            except OSError:
+                pass
+        thread = getattr(self, "_compaction_thread", None)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5.0)
+        with self._history_guard():
+            pass  # a tidy-up being put in place has finished
+        self._compacting_since = None
+
+    def _fold(self, messages, cancel, *, num_predict=None, tools=None, holder="_compaction_request"):
+        """The brain that's loaded folds the chat into the notes (or condenses an answer), streamed over a connection
+        _stop_compaction (or _stop_condense) can close. Its answer, or "" when stopped or failed."""
+        from ollama._client import _parse_host  # the host the ollama library itself would use
+        options = dict(self._ollama_options(summary=True))
+        options["num_predict"] = int(num_predict or config.COMPACT_NUM_PREDICT)
+        body = {"model": self.active_model, "messages": self._for_brain(messages), "stream": True, "options": options,
+                "keep_alive": self._keep_alive()}
+        if tools:
+            body["tools"] = tools  # as the chat was read, so the reading is reused
+        host = urlparse(_parse_host(os.getenv("OLLAMA_HOST")))
+        conn = http.client.HTTPConnection(host.hostname or "127.0.0.1", host.port or 11434, timeout=900)
+        setattr(self, holder, {"conn": conn})
+        parts = []
+        try:
+            if cancel.is_set():
+                return ""
+            conn.request("POST", "/api/chat", body=json.dumps(body), headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            for line in response:
+                if cancel.is_set():
+                    return ""
+                chunk = json.loads(line or b"{}")
+                parts.append((chunk.get("message") or {}).get("content") or "")
+                if chunk.get("done"):
+                    if chunk.get("done_reason") == "length":
+                        logger.warning("Auto-compact: the notes ran past {} tokens; kept as they were",
+                                       config.COMPACT_NUM_PREDICT)
+                        return ""
+                    break
+        except (OSError, ValueError, http.client.HTTPException):
+            if not cancel.is_set():
+                logger.warning("Auto-compact: the brain couldn't fold the chat")
+            return ""
+        finally:
+            conn.close()
+            setattr(self, holder, None)
+        return "" if cancel.is_set() else "".join(parts)
+
+    def _condense_newest(self):
+        """After an answer in a project chat (2026-12-10, the owner's idea): the brains read it shorter from now on,
+        while the screen keeps every word. Code saved in the project becomes a one-line note at once; an answer still
+        longer than CONDENSE_AT_CHARS is condensed by the loaded brain in the background, sent after the chat it just
+        read so it reads only the request. Anything said or typed stops it (_stop_condense)."""
+        from systems import compaction
+        if not self._project_mode() or not self.chat_history or self.chat_history[-1].get("role") != "assistant":
+            return
+        slug = self.project_manager.active_slug
+        folder = self.project_manager.project_dir(slug) if slug else None
+        with self._history_guard():
+            message_id = int(self.chat_history_ids[-1])
+            full = str(self.chat_history[-1].get("content", ""))
+            short = compaction.tidy_text(full, named_only=True)
+            if len(short) < len(full):
+                self.chat_history[-1]["content"] = short
+                if folder:
+                    compaction.save_condensed(folder, message_id, short)
+                logger.info("CONDENSE {}: saved code noted, {} -> {} characters", slug, len(full), len(short))
+        last = getattr(self, "_last_round", None)
+        if last and last["reply"].strip()[:80] not in full:
+            last = None  # the answer kept isn't what the brain last wrote (a local answer, or one made honest)
+        if (len(short) < int(config.CONDENSE_AT_CHARS) or not last or not folder
+                or self.active_profile_name in getattr(config, "SLOW_BRAIN_HEADS_UP", {})):
+            return
+        self._stop_condense()
+        cancel = self._condense_cancel = threading.Event()
+        messages = list(last["messages"]) + [{"role": "assistant", "content": last["reply"]},
+                                             {"role": "user", "content": compaction.CONDENSE_INSTRUCTION}]
+
+        def run():
+            started = time.monotonic()
+            text = self._fold(messages, cancel, num_predict=int(config.CONDENSE_NUM_PREDICT), tools=last.get("tools"),
+                              holder="_condense_request").strip()
+            if not text or cancel.is_set() or len(text) >= len(short):
+                return
+            with self._history_guard():
+                if cancel.is_set() or self.project_manager.active_slug != slug:
+                    return
+                for item, item_id in zip(self.chat_history, self.chat_history_ids):
+                    if int(item_id) == message_id:
+                        item["content"] = text
+                        compaction.save_condensed(folder, message_id, text)
+                        logger.info("CONDENSE {}: an answer of {} characters is {} for the brains, in {:.1f}s", slug,
+                                    len(short), len(text), time.monotonic() - started)
+                        break
+        self._condense_thread = threading.Thread(target=run, name="bemo-condense", daemon=True)
+        self._condense_thread.start()
+
+    def _stop_condense(self):
+        """The owner said or typed something: a condensing under way stops at once (its connection too)."""
+        cancel = getattr(self, "_condense_cancel", None)
+        if cancel is None or cancel.is_set():
+            return
+        cancel.set()
+        sock = getattr((getattr(self, "_condense_request", None) or {}).get("conn"), "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        thread = getattr(self, "_condense_thread", None)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5.0)
+
+    def _compact(self, slug, cancel, *, asked=False, warm=True, keep=None):
+        """Tidy up the open project's chat (systems/compaction.py). `asked`: "compact the chat": everything but the
+        newest messages is folded, now, by whichever brain is loaded. `warm`: the new prompt is read in the background
+        afterwards (a close reads it itself, while locked). What happened: "tidied", "folded", or ""."""
+        from systems import compaction
+        pm = self.project_manager
+        if not slug or pm.active_slug != slug or cancel.is_set():
+            return ""
+        started = self._compacting_since = time.monotonic()
+        room, keep = self._cut_room(), int(config.COMPACT_KEEP_MESSAGES if keep is None else keep)
+        before = self._chat_fullness()
+        with self._history_guard():
+            if cancel.is_set():
+                return ""
+            saved = compaction.tidy(self.chat_history, keep)
+        done = "tidied" if saved else ""
+        if saved:
+            logger.info("COMPACT {}: tidied up {} characters of old code", slug, saved)
+        enough = not asked and self._chat_fullness() < (float(config.COMPACT_AT) + float(config.COMPACT_TO)) / 2
+        slow = self.active_profile_name in getattr(config, "SLOW_BRAIN_HEADS_UP", {}) and not asked
+        if not enough and not slow:  # a brain that thinks first would take minutes: later, or when asked
+            if self._fold_oldest(slug, cancel, room, keep, 0.0 if asked else float(config.COMPACT_TO)):
+                done = "folded"
+        if done and not cancel.is_set():
+            logger.info("COMPACT {}: {:.0%} -> {:.0%} full in {:.1f}s", slug, before, self._chat_fullness(),
+                        time.monotonic() - started)
+            self._refresh_project_page()
+            if warm:
+                with self._history_guard():
+                    self._warm_runtime_prompt(background=True)  # read the new prompt now, not at the next answer
+        return done
+
+    def _fold_after_chat(self, slug, cancel, cut_id, since):
+        """Folds the chat up to `cut_id` into the notes with the request sent after the chat as the brain last read it
+        (2026-12-09, wording OK'd by the owner): the brain reads only the request, and a fold stopped part way leaves
+        its reading of the chat in place for the next answer (Ollama keeps one read prompt here). How many messages it
+        folded (0 when stopped or failed), or None when it can't: the chat no longer holds them all (dropped earlier,
+        or BMO started again since), notes longer than the brain is shown, or no room for the answer."""
+        from systems import compaction
+        pm = self.project_manager
+        if self._handoff_view():
+            return None  # this brain read a hand-off, written for one job: the notes are folded from the full messages
+        notes = self._running_notes()
+        through = int(self._notes.get("through") or 0)
+        rows = self.memory_store.messages_after(through, limit=200, before_id=cut_id, project_slug=slug, since=since)
+        with self._history_guard():
+            held = {int(i) for i in self.chat_history_ids}
+            if (not rows or len(notes) > int(config.COMPACT_NOTES_CHARS)
+                    or any(int(row["id"]) not in held for row in rows)):
+                return None
+            messages = self._ollama_messages("", prefix_only=True)
+            shown = [m for m in messages if m.get("role") != "system"]
+            if len(shown) < len(self.chat_history) or any("[prompt-truncated" in str(m.get("content", "")) for m in shown):
+                return None  # the prompt doesn't hold every message: folded from the full ones (2026-12-10)
+        messages.append({"role": "user", "content": compaction.FOLD_AFTER_CHAT})
+        reading = sum(len(str(m.get("content", ""))) for m in messages) / float(config.PROMPT_CHAR_PER_TOKEN_BUDGET)
+        if reading + int(config.COMPACT_NUM_PREDICT) > int(self._effective_context()):
+            return None
+        started = time.monotonic()
+        # With the tools the last answer was read with: they come first in what the brain reads, so without them it
+        # would read the whole chat again (2026-12-10: a full chat cold is minutes).
+        tools = (getattr(self, "_last_round", None) or {}).get("tools")
+        new_notes = compaction.clean_notes(self._fold(messages, cancel, tools=tools))
+        if not new_notes or cancel.is_set():
+            return 0
+        with self._history_guard():
+            if cancel.is_set() or pm.active_slug != slug:
+                return 0
+            compaction.save_notes(pm.project_dir(slug), new_notes, cut_id)
+            self._notes = {"slug": slug, "text": new_notes, "through": cut_id}
+            while self.chat_history_ids and int(self.chat_history_ids[0]) <= cut_id:
+                del self.chat_history[0]
+                del self.chat_history_ids[0]
+        logger.info("COMPACT {}: folded {} messages into the notes, after the chat, in {:.1f}s", slug, len(rows),
+                    time.monotonic() - started)
+        return len(rows)
+
+    def _fold_oldest(self, slug, cancel, room, keep, target):
+        """Folds the oldest messages into the running notes until the chat fits in `target` of `room`: after the chat
+        as the brain last read it when it can, else a slice at a time. Whether any were folded."""
+        from systems import compaction
+        pm = self.project_manager
+        with self._history_guard():
+            n = compaction.cut(self.chat_history, room, keep, target)
+            cut_id = int(self.chat_history_ids[n - 1]) if n else 0
+        if not cut_id:
+            return False
+        name = (pm._read_metadata(slug) or {}).get("name") or slug
+        since = (pm._read_metadata(slug) or {}).get("created_at")
+        folded = self._fold_after_chat(slug, cancel, cut_id, since)
+        if folded is None:  # the chat doesn't hold it all: the notes and the oldest part sent on their own
+            folded = self._fold_slices(slug, cancel, cut_id, name, since)
+        if folded:
+            # The compact wall the chat scrolls back to, with what the notes say so far (2026-12-09).
+            notes, through = self._notes["text"], int(self._notes["through"])
+            compaction.save_notes(pm.project_dir(slug), notes, through, wall=compaction.wall_for(notes, through, folded))
+        return bool(folded)
+
+    def _fold_slices(self, slug, cancel, cut_id, name, since):
+        """Folds the messages up to `cut_id` into the notes a slice at a time, each sent with the notes so far,
+        including messages the chat dropped before they were folded. How many it folded."""
+        from systems import compaction
+        pm = self.project_manager
+        folded = 0
+        while not cancel.is_set():
+            notes = self._running_notes()
+            through = int(self._notes.get("through") or 0)
+            rows = self.memory_store.messages_after(through, limit=200, before_id=cut_id, project_slug=slug,
+                                                    since=since)
+            if not rows:
+                break
+            chat, last = compaction.transcript(rows, int(config.COMPACT_SLICE_CHARS))
+            if last <= through:
+                break
+            fold_started = time.monotonic()
+            new_notes = compaction.clean_notes(self._fold(compaction.fold_messages(name, notes, chat), cancel))
+            if not new_notes or cancel.is_set():
+                break
+            with self._history_guard():
+                if cancel.is_set() or pm.active_slug != slug:
+                    break
+                compaction.save_notes(pm.project_dir(slug), new_notes, last)
+                self._notes = {"slug": slug, "text": new_notes, "through": last}
+                while self.chat_history_ids and int(self.chat_history_ids[0]) <= last:
+                    del self.chat_history[0]
+                    del self.chat_history_ids[0]
+            count = sum(1 for row in rows if int(row["id"]) <= last)
+            folded += count
+            logger.info("COMPACT {}: folded {} messages into the notes in {:.1f}s", slug, count,
+                        time.monotonic() - fold_started)
+        return folded
+
+    _COMPACT_ASK = re.compile(
+        r"^(?:please )?(?:compact|tidy up|tidy|clean up|clean|condense|compress|shrink)(?: up)? (?:the |this |that |our |my )?"
+        r"(?:chat|conversation|project chat|chat history|memory|context)(?: now| please)?$|^/compact$")
+
+    def _handle_compact_command(self, command):
+        """"Compact the chat" (like /compact): in project mode, fold everything but the newest messages now."""
+        from systems.media_phrases import clean
+        said = clean(command).strip(" .?!")  # without "Hey BMO", "can you" or "please"
+        if not (self._COMPACT_ASK.match(said) or str(command).strip() == "/compact"):
+            return False
+        if not self._project_mode():
+            if config.ENGINE_READY and not self.project_manager.active_slug:
+                return self._compact_chat_mode_now(command)
+            return self._say_local(command, "Compacting is for project chats. Say project mode, and open a project.")
+        before = self._chat_fullness_percent()
+        if len(self.chat_history) <= int(config.COMPACT_KEEP_MESSAGES):
+            return self._say_local(command, f"The chat's only {before}% full, so there's nothing to tidy up yet.")
+        done = self._compact_locked("Tidying up the chat.", asked=True)
+        after = self._chat_fullness_percent()
+        if not done:
+            return self._say_local(command, f"I couldn't tidy it up just now. The chat's {after}% full.")
+        return self._say_local(command, f"Done. The chat's down to {after}% full, and the rest is in the project's notes."
+                               if done == "folded" else f"Done. The chat's down to {after}% full.")
+
+    def _compact_chat_mode_now(self, command):
+        """"Compact the chat" in chat mode (2026-12-10): compacted in memory, and BMO says he won't keep it."""
+        if len(self.chat_history) <= int(config.COMPACT_KEEP_MESSAGES):
+            return self._say_local(command, "This chat's still short, so there's nothing to tidy up yet.")
+        done = self._compact_locked("Tidying up the chat.", work=lambda cancel: self._compact_chat(cancel, asked=True))
+        return self._say_local(command, self.CHAT_COMPACTED if done else "I couldn't tidy it up just now.")
+
+    # "Move this chat into a project" (2026-12-10, the owner's idea): any time in chat mode, with or without a name.
+    # Whisper's "protect" and "pro ject" count.
+    _PROJECT_WORD = r"(?:project|protect|pro ?jekt|pro ject|projects)"
+    _MOVE_CHAT = re.compile(
+        r"^(?:(?:move|put|save|turn|make|keep|store|copy)\s+(?:(?:this|our|that|it)(?:\s+(?:chat|conversation|talk|"
+        r"discussion))?|the\s+(?:chat|conversation|talk|discussion))\s*(?:in|into|to|as|for)?\s*(?:a|an|the|my)?\s*"
+        r"(?:new\s+)?"
+        + _PROJECT_WORD +
+        r"|(?:make|start|create|open)\s+(?:a|an)?\s*(?:new\s+)?" + _PROJECT_WORD +
+        r"\s+(?:out of|from|with|for)\s+(?:this|the|our|that)\s*(?:chat|conversation|talk)?)"
+        r"(?:\s+(?:called|named|name it|call it|titled)\s+(?P<name>.+))?$")
+
+    def _handle_move_chat_command(self, command):
+        from systems.media_phrases import clean
+        said = clean(command).strip(" .?!")
+        found = self._MOVE_CHAT.match(said)
+        if not found:
+            return False
+        if self._project_mode() or self.project_manager.active_slug:
+            return self._say_local(command, "This chat is already in a project.")
+        if not [m for m in self.chat_history if m.get("role") == "user"]:
+            return self._say_local(command, "There's nothing in this chat to move yet. Say project mode to start one.")
+        name = self._project_name_from(found.group("name") or "")
+        if not name:
+            self.state = State.RESPONDING
+            self.speak(self.CHAT_NAME_QUESTION)
+            self.state = State.DONE
+            name = self._project_name_from(self._hear_answer(getattr(self, "_active_microphone", None)))
+        if not name:
+            return self._say_local(command, "I didn't catch a name, so this chat stays here for now.")
+        full = self._chat_fullness() >= float(config.COMPACT_AT)
+        if not self._move_chat_to_project(name, fold_first=full):
+            return self._say_local(command, "I couldn't make that project.")
+        return True
+
+    def _follow_project(self):
+        """After anything that may open, close or rename a project: the brain's talk for it, and the screen."""
+        if self.project_manager.active_slug != getattr(self, "_history_slug", None):
+            self._project_changed()
+        self._project_screen_follows()
+
+    def _switch_project(self, command, slug, mode="talk"):
+        """Open `slug` with the projects screen up and it picked. `command` None: a click, said but not kept."""
+        pm = self.project_manager
+        before = pm.active_slug
+        if slug != before:
+            self._compact_before_closing()  # the project being left, if its chat is big (2026-12-10)
+        try:
+            metadata = pm.open_project(slug)
+        except Exception:
+            logger.exception("Could not open project")
+            line = "I couldn't open that project."
+        else:
+            if pm.active_slug != before:
+                self._project_changed()
+            self._show_projects(mode)
+            name = metadata.get("name") or slug
+            line = f"Opened {name}." if pm.active_slug != before else f"Here's {name}."
+        if command is None:
+            self.state = State.RESPONDING
+            self.speak(line)
+            return True
+        return self._say_local(command, line)
+
+    def _open_clicked(self, clicked):
+        """A click on a project in the sidebar (systems/typing_box.Clicked), taken when he's listening again."""
+        logger.info("PROJECT clicked: {}", clicked.slug)
+        self.note_user_activity()
+        self._switch_project(None, clicked.slug)
+
+    def submit_click(self, slug):
+        """From the window's thread: a project clicked in the sidebar."""
+        from systems.typing_box import Clicked
+        self._typed_inbox().append(Clicked(slug))
+        self.note_user_activity()
+
+    def leave_project_mode(self):
+        """Esc on the projects screen, from the window's thread: the plan goes back to the conversation, and the
+        conversation back to BMO's face. False when the screen isn't up, so Esc keeps its old job of closing BMO."""
+        view = getattr(self, "library_view", None)
+        if view is None or not view.active or view.kind != "projects":
+            return False
+        if view.extra.get("mode") in ("plan", "notes"):
+            view.update_extra(view.generation, mode="talk")
+        elif getattr(self, "_compacting_required", False):
+            pass  # tidying up: everything waits, Esc too
+        elif not any(str(waiting) == "chat mode" for waiting in list(self._typed_inbox())):  # Esc twice: once
+            # On BMO's own thread, as if "chat mode" (2026-12-10): the project closes too, and a big project chat is
+            # tidied up first; this thread mustn't wait or change the chat.
+            self.submit_typed("chat mode")
+            logger.info("PROJECT mode closing with Esc")
+        self.note_user_activity()
+        return True
+
+    def show_notes(self):
+        """A click on the compact wall, from the window's thread: the project's running notes in place of the chat."""
+        view = getattr(self, "library_view", None)
+        if view is None or not view.active or view.kind != "projects":
+            return False
+        view.update_extra(view.generation, mode="notes")
+        self.note_user_activity()
+        return True
+
+    _SHOW_NOTES = re.compile(r"^(?:show|open|read|see|let me see|pull up)(?: me)? (?:the |this |our |my )?(?:project s |"
+                             r"projects |chat )?(?:running )?(?:notes|summary|compact notes|chat summary)$")
+
+    def _handle_show_notes(self, command):
+        """"Show the notes" in project mode: the running notes auto-compact keeps (2026-12-09)."""
+        said = self._normalize_command_text(command).strip(" .?!")
+        if not self._SHOW_NOTES.match(said) or not self._project_mode():
+            return False
+        if not self._running_notes():
+            return self._say_local(command, "There are no notes yet. They start when the chat first gets compacted.")
+        self.show_notes()
+        return self._say_local(command, "Here are the project's running notes. Say go back for the chat.")
+
+    def _screen_back(self, view, said):
+        """"Go back" with the plan up on the projects screen: the conversation again."""
+        if view is None or not view.active or view.kind != "projects" or view.extra.get("mode") not in ("plan", "notes"):
+            return False
+        if not self._PAGE_BACK.match(self._normalize_command_text(said).strip(" .?!")):
+            return False
+        view.update_extra(view.generation, mode="talk")
+        self.note_user_activity()
+        return True
+
+    def _handle_project_switch(self, command):
+        """With the projects screen up: "switch to Bike Rack", "number 2", "next project"."""
+        view = getattr(self, "library_view", None)
+        if view is None or not view.active or view.kind != "projects":
+            return False
+        found = self._SWITCH_PROJECT.match(self._normalize_command_text(command).strip(" .?!"))
+        if not found:
+            return False
+        if found.group("step"):
+            keys = [item.key for item in view.items]
+            if not keys:
+                return False
+            active = self.project_manager.active_slug
+            at = keys.index(active) if active in keys else -1
+            to = at + (-1 if found.group("step") == "previous" else 1)
+            if active in keys and not 0 <= to < len(keys):
+                return self._say_local(command, "That's the last one." if to >= len(keys) else "That's the first one.")
+            return self._switch_project(command, keys[max(0, to)])
+        target = self._project_target(found.group("target"))
+        if not target:
+            return False  # "switch to coding" is a brain; "open the door" isn't a project
+        return self._switch_project(command, target[0])
+
+    def _handle_project_page(self, command):
+        """'Show this project', 'show the plan', 'show the conversation', 'show project Garage Shelf': the projects
+        screen with that one open."""
+        said = self._normalize_command_text(command).strip(" .?!")
+        found = self._PROJECT_PAGE.match(said)
+        if not found:
+            return False
+        mode = "plan" if found.group("plan") else "talk"
+        if found.group("name") or found.group("name2"):
+            target = self._project_target(found.group("name") or f"{found.group('name2')} project")
+            if not target:
+                return False  # not a project's name: "show the project files" is the brain's
+            if target[0] != self.project_manager.active_slug:
+                return self._switch_project(command, target[0], mode)
+        else:
+            target = self._project_target("this project")
+            if not target:
+                return self._say_local(command, "No project is open. Say open project, and its name, or show my projects.")
+        slug, name = target
+        self._show_projects(mode)
+        from systems import plan
+        current = plan.load(self.project_manager._workspace(slug))
+        line = f"Here's {name}. " + (plan.spoken_next(current, name) if current else "It has no plan yet.")
+        logger.info("PROJECT screen: {} ({})", slug, mode)
+        return self._say_local(command, line)
+
+    # --- The project's plan (workbench W2, systems/plan.py) ----------------------------------------------------------
+    _PLAN_ASK = re.compile(
+        r"^(?P<next>(?:so |okay |ok )?(?:what s|whats|what is) (?:next|the next step|our next step|left to do next)"
+        r"|what (?:do|should|shall) (?:we|i) do next|next step|whats? the next step on the plan)$"
+        r"|^(?P<status>where are we (?:on|with) (?:the|our) plan|how s the plan|hows the plan|how is the plan going|plan status"
+        r"|how far (?:along )?are we|what s left|whats left|what is left|what s left to do|whats left to do)$"
+        r"|^(?P<read>(?:read|show|tell)(?: me)? (?:the|my|our) plan|what s the plan|whats the plan|what is the plan"
+        r"|(?:go over|run through|walk me through) the plan|(?:the )?plan)$")
+    @staticmethod
+    def _step_n(group):
+        """A step's number as said: a digit, a number word, or Whisper's "to", "too", "for" and "won" ("start stop
+        watch" is no step)."""
+        words = ("one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|"
+                 "seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|first|second|third|fourth|fifth|sixth|seventh|"
+                 "eighth|ninth|tenth|to|too|for|won")
+        return rf"step (?P<{group}>\d+(?:st|nd|rd|th)?|(?:(?:twenty|thirty|forty|fifty) )?(?:{words}))"
+
+    @staticmethod
+    def _plan_step_number(words):
+        from systems import library
+        words = {"to": "two", "too": "two", "for": "four", "won": "one"}.get(words, words)
+        digits = re.match(r"\d+", words)
+        return int(digits.group()) if digits else library.spoken_number(words)
+
+    _PLAN_CHANGE = re.compile("|".join((
+        r"^(?:(?:mark|check off|tick off|cross off|check) " + _step_n.__func__("n1")
+        + r"(?: as)?(?: (?:done|complete|completed|finished))?)$",
+        r"^" + _step_n.__func__("n2") + r" is (?:done|finished|complete|completed)$",
+        r"^(?:i m|im|we re|were|i am|we are) (?:done|finished) with " + _step_n.__func__("n3") + r"$",
+        r"^(?:finished|completed|done with) " + _step_n.__func__("n4") + r"$",
+        r"^(?P<skip>skip " + _step_n.__func__("n5") + r"|mark " + _step_n.__func__("n6") + r"(?: as)? skipped|we don t need "
+        + _step_n.__func__("n7") + r")$",
+        r"^(?P<reopen>(?:undo|reopen|uncheck) " + _step_n.__func__("n8") + r"|" + _step_n.__func__("n9")
+        + r" (?:isn t|is not|isnt) done|mark " + _step_n.__func__("n10") + r"(?: as)? not done)$",
+    )))
+    _PLAN_ADD = re.compile(
+        r"^add (?:a |another |one more )?(?:(?P<brain>coding|engineering|main|vision) )?step(?: for (?P<brain2>coding|"
+        r"engineering|main|vision))?(?: to the plan)?(?: (?:that says|saying|called))? (?P<text>.+)$"
+        r"|^add (?P<text2>.+?) to the plan$")
+
+    def _open_plan(self):
+        """(project name, slug, the plan or None), or None with no project open."""
+        pm = self.project_manager
+        slug = pm.active_slug
+        if not slug:
+            return None
+        from systems import plan
+        meta = pm._read_metadata(slug) if hasattr(pm, "_read_metadata") else {}
+        return (meta or {}).get("name") or slug, slug, plan.load(pm._workspace(slug))
+
+    def _plan_changed(self, message):
+        pm = self.project_manager
+        try:
+            if pm.git_available():
+                pm.snapshot(f"Bemo: {message}")
+        except Exception:
+            logger.exception("Could not snapshot the plan change")
+        self._refresh_project_page()
+
+    def _plan_for_brain(self):
+        pm = getattr(self, "project_manager", None)
+        slug = getattr(pm, "active_slug", None) if pm is not None else None
+        if not slug or not hasattr(pm, "_workspace"):
+            return ""
+        from systems import plan
+        current = plan.load(pm._workspace(slug))
+        return plan.for_brain(current, cap=int(getattr(config, "PLAN_CONTEXT_CHARS", 600))) if current else ""
+
+    def _handle_plan_command(self, command):
+        """'What's next?', 'where are we?', 'read the plan', 'mark step 2 done', 'skip step 3', 'undo step 2',
+        'add a step ...' (workbench W2). BMO reads and changes PLAN.md himself; no brain."""
+        from systems import plan
+        said = self._normalize_command_text(command).strip(" .?!")
+        said = re.sub(r"\bplanned\b", "plan", said)
+        ask, change, add = self._PLAN_ASK.match(said), self._PLAN_CHANGE.match(said), self._PLAN_ADD.match(said)
+        if not (ask or change or add):
+            return False
+        opened = self._open_plan()
+        if opened is None:
+            if ask:
+                return False  # "what's next?" with no project in mind is conversation
+            return self._say_local(command, "No project is open. Say open project, and its name.")
+        name, slug, current = opened
+        if current is None:
+            return self._say_local(command, f"There's no plan for {name} yet. Say make a plan for, and what you want "
+                                            "to get done.")
+        if ask:
+            if ask.group("next"):
+                return self._say_local(command, plan.spoken_next(current, name))
+            if ask.group("status"):
+                return self._say_local(command, plan.spoken_status(current, name))
+            return self._say_local(command, f"The plan for {name}: {plan.spoken_steps(current)}")
+        if add:
+            text = add.group("text") or add.group("text2")
+            brain = (add.group("brain") or add.group("brain2") or "main").title()
+            number = plan.add_step(current, text, brain)
+            self._plan_changed(f"plan step {number} added")
+            who = "" if brain == "Main" else f", for {brain}"
+            return self._say_local(command, f"Added step {number}: {text.rstrip('.')}{who}.")
+        words = next(change.group(g) for g in change.groupdict() if g.startswith("n") and change.group(g))
+        number = self._plan_step_number(words)
+        step = current.step(number) if number else None
+        if step is None:
+            return self._say_local(command, f"There's no step {words}. The plan has {len(current.steps)} steps.")
+        status = "skipped" if change.group("skip") else "todo" if change.group("reopen") else "done"
+        plan.set_status(current, step.number, status)
+        self._plan_changed(f"plan step {step.number} {status}")
+        after = plan.load(self.project_manager._workspace(slug))
+        if status == "todo":
+            return self._say_local(command, f"Step {step.number} is open again.")
+        what = "skipped" if status == "skipped" else "done"
+        return self._say_local(command, f"Step {step.number} {what}. {plan.spoken_next(after, name)}")
+
+    # What BMO asks a brain when drafting a plan. Shown to the owner word for word before it ships (2026-12-06).
+    PLAN_DRAFT_SYSTEM = (
+        "You plan projects for BMO's brains. Reply with numbered steps only, one per line, written as: "
+        "<short step> | <brain>. Brains: Main (questions, writing, deciding, checking), Coding (programs and scripts), "
+        "Engineering (measurements, calculations, 3D parts), Deep Vision (reading drawings and photos). Give 3 to 8 "
+        "steps, each small enough to finish in one go, in the order to do them. No other text.")
+
+    _MAKE_PLAN = re.compile(
+        r"^(?:(?:make|write|draft|come up with|create|put together|build) (?:a |the |me a |us a |our )?plan (?:for|to|on) "
+        r"(?:how to )?(?P<goal>.+)"
+        r"|(?:plan out|let s plan|lets plan|help me plan|help us plan) (?P<goal2>.+))$")
+
+    def _handle_make_plan(self, command):
+        """'Make a plan for building a garage shelf' (workbench W2): the brain drafts steps, BMO reads them out, and
+        "Hey BMO, yes" keeps them as PLAN.md. An earlier plan is kept beside it."""
+        said = self._normalize_command_text(command).strip(" .?!")
+        found = self._MAKE_PLAN.match(said)
+        if not found:
+            return False
+        goal = (found.group("goal") or found.group("goal2")).strip()
+        opened = self._open_plan()
+        if opened is None:
+            return False  # "let's plan my weekend" with no project open is conversation, for the brain
+        name, slug, current = opened
+        from datetime import datetime
+        from systems import plan, worklog
+        self._say_local(command, "Let me think about the steps.")
+        pm = self.project_manager
+        known = (pm.current_facts_text(slug) + "\n" + pm.project_memory(slug)).strip()[:800]
+        recent = self._work_log_for_brain(count=3, cap=500)
+        ask = f"Project: {name}\nGoal: {goal}"
+        if known:
+            ask += f"\nWhat's known about the project:\n{known}"
+        if recent:
+            ask += f"\nRecent work:\n{recent}"
+        try:
+            response = ollama.chat(model=self.active_model, stream=False,
+                                   messages=[{"role": "system", "content": self.PLAN_DRAFT_SYSTEM},
+                                             {"role": "user", "content": ask}],
+                                   options=self._ollama_options(summary=True), keep_alive=self._keep_alive())
+            steps = plan.parse_draft(self._response_content(response))
+        except Exception:
+            logger.exception("Could not draft a plan")
+            steps = []
+        if len(steps) < 2:
+            return self._say_local(command, "I couldn't come up with clear steps for that. Try saying the goal a "
+                                            "little differently.")
+        draft = plan.Plan(Path("draft"), goal=goal,
+                          steps=[plan.Step(n, text, brain, "todo", 0) for n, (text, brain) in enumerate(steps, 1)])
+        replacing = " It replaces the current plan, which I'll keep beside it." if current is not None else ""
+        # Keeping it is the plan's one yes for its brain switches (workbench W3), so the question says so.
+        keep = ("Should I keep it, and switch brains for its steps without asking each time?"
+                if plan.specialists(draft) else "Should I keep it?")
+        if not self._confirm_by_voice(f"Here's a plan with {len(steps)} steps. {plan.spoken_steps(draft)}{replacing} "
+                                      f"{keep} Say Hey BMO, yes, or just say no.",
+                                      tag="PLAN", target=slug, timeout=float(config.GUI_APPROVAL_TIMEOUT_SECONDS)):
+            return self._say_local(command, "Okay, I didn't save it.")
+        plan.write_new(pm._workspace(slug), goal[:1].upper() + goal[1:], steps)
+        if plan.specialists(draft):
+            plan.approve(pm.project_dir(slug), plan.load(pm._workspace(slug)))
+        self._plan_changed("new plan")
+        try:
+            worklog.WorkLog(pm.project_dir(slug)).add(worklog.entry(
+                at=datetime.now(), brains=[self.active_profile_name], asked=f"Make a plan for {goal}.",
+                answer=f"A plan with {len(steps)} steps, kept.", tools=[], files=[plan.FILE_NAME], checks=[],
+                outcome="done"))
+        except Exception:
+            logger.exception("Could not log the new plan")
+        return self._say_local(command, f"Saved. It's in the {name} project as PLAN.md. Say what's next to start.")
+
+    # --- Working through the plan (workbench W3) ----------------------------------------------------------------------
+    # "Work on the next step", "do step 3", "let's keep going with the plan". Whisper's "stop" for "step", and "walk
+    # on" for "work on", count.
+    _WORK_ON_STEP = re.compile(
+        r"^(?:(?:okay|ok|so|now|alright|all right|right) )?(?:let s |lets |let us |can you |could you |please |go ahead and )?"
+        r"(?:(?:work on|walk on|working on|do|start|start on|get started on|begin|tackle|move on to|go on to|on to|onto)"
+        r" (?:the )?(?:(?P<next>next) (?:step|stop)|" + _step_n.__func__("n").replace("step ", "(?:step|stop) ", 1) + r")"
+        r"|(?:work on|do|tackle) the (?P<next2>next) one)"  # "start the next one" is the next episode, not a step
+        r"(?: (?:of|on|in|from) (?:the|our|this|my) plan)?(?: (?:now|please|next))?$"
+        r"|^(?:(?:okay|ok|so|alright|all right) )?(?:let s |lets )?(?:continue|carry on|keep going|keep working|go on|"
+        r"get back to work) (?:with|on) (?:the|our|this|my) plan$")
+
+    def _plan_switches_ok(self, slug, current):
+        """Whether the plan's one "Hey BMO, yes" covers its brain switches: given when the plan was kept, or asked for
+        once here. True: switch without asking. False: the owner said no, so each switch asks, as before. None: no
+        answer, so no switch this time."""
+        from systems import plan
+        folder = self.project_manager.project_dir(slug)
+        if plan.approved(folder, current):
+            return True
+        declined = getattr(self, "_plan_switches_declined", None)
+        if declined is None:
+            declined = self._plan_switches_declined = set()
+        brains = plan.specialists(current)
+        if (slug, current.goal) in declined or not brains:
+            return False
+        names = brains[0] if len(brains) == 1 else ", ".join(brains[:-1]) + " and " + brains[-1]
+        if self._confirm_by_voice(f"This plan's steps use {names}. Can I switch brains for them without asking each "
+                                  "time? Say Hey BMO, yes, or just say no.", tag="PLAN_SWITCHES", target=slug,
+                                  timeout=float(config.GUI_APPROVAL_TIMEOUT_SECONDS)):
+            plan.approve(folder, current)
+            return True
+        if getattr(self, "_last_confirm_outcome", "") != "declined":
+            return None
+        declined.add((slug, current.goal))
+        return False
+
+    def _handle_work_on_step(self, command):
+        """'Work on the next step', 'do step 3' (workbench W3): BMO loads the brain the step needs (the plan's one yes
+        covers the switch), gives it the step with the plan and the project's recent work, logs what it did, and goes
+        back to Main unless the next step needs the same brain. BMO doesn't tick the step off: the owner does, until
+        steps are checked (W4)."""
+        from systems import plan, worklog
+        said = self._normalize_command_text(command).strip(" .?!")
+        found = self._WORK_ON_STEP.match(said)
+        if not found:
+            return False
+        opened = self._open_plan()
+        if opened is None:
+            return False  # "let's do the next one" with no project open is conversation
+        name, slug, current = opened
+        if current is None:
+            return self._say_local(command, f"There's no plan for {name} yet. Say make a plan for, and what you want "
+                                            "to get done.")
+        words = found.group("n")
+        if words:
+            number = self._plan_step_number(words)
+            step = current.step(number) if number else None
+            if step is None:
+                return self._say_local(command, f"There's no step {words}. The plan has {len(current.steps)} steps.")
+        else:
+            step = current.next_step
+            if step is None:
+                return self._say_local(command, plan.spoken_next(current, name))
+        main = config.MAIN_MODEL_PROFILE
+        profile = plan.BRAIN_PROFILES.get(step.brain, main)
+        if profile not in config.MODEL_PROFILES:
+            profile = main
+        what = step.text.rstrip(".")
+        covered = None
+        brains = self._project_brains()
+        if profile != self.active_profile_name and brains == "manual":
+            # Project mode, brains on Manual (2026-12-09): the owner's brain does the step.
+            self._say_local(command, f"Step {step.number}, {what}, is for {step.brain}. Brains are on Manual, so the "
+                                     f"{self._brain_menu_name(self.active_profile_name)} brain will do it.")
+        elif profile != self.active_profile_name:
+            # On Auto in project mode a step's brain needs no yes (2026-12-09); elsewhere the plan's one yes covers it.
+            covered = True if brains == "auto" else self._plan_switches_ok(slug, current)
+            if covered is None:
+                return self._say_local(command, f"Okay, I didn't switch. Step {step.number} is still next.")
+            self._say_local(command, f"Step {step.number}, {what}, is for {step.brain}. Loading it now.")
+            ok, message = self._switch_profile(profile, plan_approved=covered)
+            if not ok:
+                return self._say_local(command, "Okay, I'll stay on this brain." if message == "USER_DECLINED_MODEL_SWITCH"
+                                       else message)
+        else:
+            self._say_local(command, f"Working on step {step.number}, {what}.")
+        plan.set_status(current, step.number, "working")
+        pm = self.project_manager
+        self._plan_step = {"number": step.number, "text": what, "goal": current.goal,
+                           "files": worklog.step_files(worklog.WorkLog(pm.project_dir(slug)).recent(50), step.number,
+                                                       current.goal)}
+        self._last_work_outcome = None
+        try:
+            self.respond(f"Work on step {step.number} of the plan: {what}.", preserve_project=True)
+        finally:
+            self._plan_step = None
+        if getattr(self, "_last_work_outcome", None) != "done" or self.stop_event.is_set():
+            return True  # stopped or failed: the step stays marked as being worked on, and the brain stays loaded
+        self._plan_changed(f"plan step {step.number} worked on")
+        said = self._check_step(slug, name, step)
+        self.state = State.RESPONDING
+        self.speak(said)
+        after = plan.load(pm._workspace(slug)) or current
+        upcoming = next((s for s in after.steps if s.number != step.number and s.status in ("todo", "working")), None)
+        stay = upcoming is not None and plan.BRAIN_PROFILES.get(upcoming.brain, main) == self.active_profile_name
+        stay = stay or self._project_mode()  # project mode: the next step, or the next message, loads what it needs
+        if self.active_profile_name != main and not stay and not getattr(self, "_manual_profile_pin", False):
+            if covered is None:  # this step's brain was already loaded: the plan's yes still covers going back
+                covered = plan.approved(pm.project_dir(slug), current)
+            if covered:
+                self._switch_profile(main, preload=True, plan_approved=True)
+            else:
+                self._return_to_main_after_specialist(self.active_profile_name)
+        return True
+
+    def _check_kind_for(self, files):
+        """The project check for the files a step wrote (workbench W4): its tests when there are tests and a way to
+        run them, else compiling Python, which runs nothing; None when no check fits."""
+        import importlib.util
+        import shutil
+        workspace = self.project_manager.active_workspace
+        names = [str(f).lower() for f in files]
+        if workspace is None:
+            return None
+        if any(n.endswith((".js", ".jsx", ".ts", ".tsx")) for n in names) and (workspace / "package.json").exists():
+            return "npm-test" if shutil.which("npm") else None
+        if any(n.endswith(".rs") for n in names) and (workspace / "Cargo.toml").exists():
+            return "cargo-test" if shutil.which("cargo") else None
+        if any(n.endswith(".go") for n in names) and (workspace / "go.mod").exists():
+            return "go-test" if shutil.which("go") else None
+        if not any(n.endswith(".py") for n in names):
+            return None
+        if importlib.util.find_spec("pytest") is not None:
+            for folder, dirs, found in os.walk(workspace):
+                dirs[:] = [d for d in dirs if d not in {".git", ".venv", "venv", "node_modules", "__pycache__"}]
+                if any(f.startswith("test_") and f.endswith(".py") or f.endswith("_test.py") for f in found):
+                    return "pytest"
+        return "python-compile"
+
+    def _check_step(self, slug, name, step):
+        """A step is ticked off only once it's checked (workbench W4), and the plan says how: the tests the brain ran,
+        or ones BMO runs (asking first, as always, when they run code), or the checks a saved 3D part has already
+        passed. A step with nothing to check, like an answer, waits for the owner's tick. What BMO says after."""
+        from datetime import datetime
+        from systems import plan, worklog
+        pm = self.project_manager
+        turn = getattr(self, "_last_work_turn", None) or {}
+        files = list(turn.get("files") or [])
+        n = step.number
+        if turn.get("checks"):
+            kind, passed = turn["checks"][-1]["kind"], turn["checks"][-1]["passed"]
+        elif (any(f.lower().endswith(".stl") for f in files)
+              and any(t.get("name") in ("make_cad_part", "make_cad_model") and t.get("ok") for t in turn.get("tools") or [])):
+            kind, passed = "part", True  # make_cad_* saves a part only once its size, hole and one-piece checks pass
+        else:
+            kind = self._check_kind_for(files)
+            if kind is None:
+                return f"Say mark step {n} done when it's finished."
+            if not self._project_check_approved(kind):
+                return f"Okay, I didn't run them. Say mark step {n} done if it's finished."
+            output = pm.run_project_check(kind, config.PROJECT_TOOL_CHECK_TIMEOUT_SECONDS)
+            passed = worklog.check_result(output)
+            if passed is None:
+                return f"I couldn't run the {kind} check. Say mark step {n} done if it's finished."
+            current = plan.load(pm._workspace(slug))
+            try:
+                worklog.WorkLog(pm.project_dir(slug)).add(worklog.entry(
+                    at=datetime.now(), brains=[self.active_profile_name], asked=f"Check step {n}.",
+                    answer=f"The {kind} check {'passed' if passed else 'failed'}.", tools=[], files=[],
+                    checks=[{"kind": kind, "passed": passed}], outcome="done", step=n,
+                    goal=current.goal if current else ""))
+            except Exception:
+                logger.exception("Could not log the step's check")
+        words = "the part checks" if kind == "part" else f"the {kind} check"
+        logger.info("PLAN step {} checked: {} {}", n, kind, "passed" if passed else "failed")
+        if not passed:
+            return f"{words[0].upper()}{words[1:]} failed, so step {n} stays open. Say work on the next step to try again."
+        current = plan.load(pm._workspace(slug))
+        if current is None or current.step(n) is None:
+            return f"Step {n} checked: {words} passed."
+        plan.set_status(current, n, "done", f"checked: {'part checks' if kind == 'part' else kind} passed")
+        self._plan_changed(f"plan step {n} checked and done")
+        return f"Step {n} is done, and {words} passed. {plan.spoken_next(plan.load(pm._workspace(slug)), name)}"
+
+    def _start_work_log(self):
+        """A brain turn begins: start noting what happens in it, if a project is open."""
+        pm = getattr(self, "project_manager", None)
+        slug = getattr(pm, "active_slug", None) if pm is not None else None
+        if pm is not None and hasattr(pm, "take_written"):
+            pm.take_written()  # only what this turn writes
+        self._turn_log = ({"project": slug, "brains": [self.active_profile_name], "tools": [], "checks": [], "files": []}
+                          if slug else None)
+
+    def _note_tool_for_work_log(self, name, arguments, output_text):
+        record = getattr(self, "_turn_log", None)
+        if not record:
+            return
+        from systems import worklog
+        record["tools"].append({"name": str(name), "ok": worklog.tool_worked(output_text)})
+        if name == "run_project_check":
+            passed = worklog.check_result(output_text)
+            if passed is not None:
+                kind = str((arguments or {}).get("kind", "check")) if isinstance(arguments, dict) else "check"
+                record["checks"].append({"kind": kind, "passed": passed})
+        if name in ("make_cad_part", "make_cad_model"):
+            try:
+                stl = Path(json.loads(output_text).get("stl_path", ""))
+                workspace = self.project_manager.active_workspace
+                if workspace and stl.is_relative_to(workspace):
+                    record["files"].append(stl.relative_to(workspace).as_posix())
+            except (ValueError, TypeError, AttributeError):
+                pass
+
+    def _finish_work_log(self, user_input, full_response, *, failed=False):
+        """The turn is over and BMO has finished talking: write its entry, off the answer's path."""
+        record, self._turn_log = getattr(self, "_turn_log", None), None
+        if not record:
+            return
+        pm = self.project_manager
+        files = record["files"] + (pm.take_written() if hasattr(pm, "take_written") else [])
+        outcome = "error" if failed else "stopped" if self._turn_cancelled() else "done"
+        self._last_work_outcome = outcome
+        self._last_work_turn = {"files": list(files), "checks": list(record["checks"]), "tools": list(record["tools"])}
+        if not (full_response or files or record["tools"]) and outcome == "done":
+            return
+        from datetime import datetime
+        from systems import worklog
+        step = getattr(self, "_plan_step", None) or {}
+        item = worklog.entry(at=datetime.now(), brains=record["brains"], asked=user_input, answer=full_response,
+                             tools=record["tools"], files=files, checks=record["checks"], outcome=outcome,
+                             step=step.get("number"), goal=step.get("goal", ""))
+        folder = pm.project_dir(record["project"])
+
+        def write():
+            try:
+                worklog.WorkLog(folder).add(item)
+                logger.info("WORKLOG {}: {} tools, {} files, {} checks, {}", record["project"], len(item["tools"]),
+                            len(item["files"]), len(item["checks"]), outcome)
+                self._refresh_project_page()
+            except Exception:
+                logger.exception("Could not write the project's work log")
+        threading.Thread(target=write, name="bemo-worklog", daemon=True).start()
+
     def respond(self, user_input, *, resume_task_id=None, preserve_project=False):
         # Only original user text can authorize model routing; never a fabricated
         # model-generated tool-call reason or document-analysis claim.
@@ -9174,7 +11692,7 @@ class Chat:
         if isinstance(escalation, dict) and escalation.get("app"):
             self._gui_task["target"] = escalation["app"]
         self._gui_escalation = False
-        main_cap, main_cap_class = self._main_response_token_budget(user_input)
+        main_cap, main_cap_class = self._answer_budget(user_input)
         self._runtime_num_predict_cap = int(main_cap)
         self._runtime_response_class = main_cap_class
         if requires_verified_computer_action(user_input):
@@ -9222,13 +11740,16 @@ class Chat:
         self._attach_screenshot_for_vision(user_input)
 
         completed_profile_name = self.active_profile_name
-        self._record_message("user", user_input)
+        self._record_message("user", self._take_attachments(user_input) if hasattr(self, "_take_attachments")
+                             else user_input)
         recent_routing_context = self._recent_routing_context()
         self._recent_routing_context_cache = recent_routing_context
         self.state = State.THINKING
         full_response = ""
         task_should_complete = True
         announce = None
+        turn_failed = False
+        self._start_work_log()
 
         try:
             route_hops = 0
@@ -9249,13 +11770,25 @@ class Chat:
 
                 # High-confidence specialist tasks go directly through the
                 # Supervisor before Main generates an otherwise wasted answer.
+                brains = self._project_brains()
                 deterministic_route = (
                     direct_specialist_route(
-                        user_input, self.active_profile_name,
+                        # Project mode on Auto: a specialist stays loaded, so a request plainly for another one goes
+                        # to it the same way (2026-12-09).
+                        user_input, config.MAIN_MODEL_PROFILE if brains == "auto" else self.active_profile_name,
                         images_selected=bool(self._selected_image_paths),
                         recent_context=recent_routing_context,
-                    ) if route_hops == 0 else None
+                    ) if route_hops == 0 and not getattr(self, "_plan_step", None) else None  # a plan's step: its brain
                 )
+                if deterministic_route and deterministic_route == role_before:
+                    deterministic_route = None  # already the brain for it
+                if (not deterministic_route and brains == "auto" and route_hops == 0
+                        and not getattr(self, "_plan_step", None) and not self._selected_image_paths
+                        and self.active_profile_name in getattr(config, "SLOW_BRAIN_HEADS_UP", {})
+                        and not needs_engineering(user_input)):
+                    # Project mode on Auto (2026-12-09): a brain that thinks for minutes before every answer (Engineering,
+                    # 145 s median) doesn't keep the chat; anything that isn't its work goes back to Main first.
+                    deterministic_route = "MAIN"
                 if deterministic_route:
                     logger.info("ROUTING deterministic {} -> {}", self.active_profile_name, deterministic_route)
                     candidate = "ROUTE:" + deterministic_route
@@ -9285,6 +11818,7 @@ class Chat:
                         images_selected=bool(self._selected_image_paths),
                         hops=route_hops,
                         recent_context=recent_routing_context,
+                        project_auto=brains == "auto",
                     )
                     if not approved:
                         logger.warning("ROUTING rejected unsolicited route={} profile={} hops={} because {}",
@@ -9296,6 +11830,21 @@ class Chat:
                             candidate = ("I couldn't finish that response without an available "
                                          "resource. Please provide the missing file or clarify the task.")
                         route_label = None
+                manual_tip = ""
+                if route_label and brains == "manual":
+                    # Project mode, brains on Manual (2026-12-09): the owner's brain answers anyway, then says which
+                    # brain would do it better.
+                    better = config.MODEL_ROUTE_TO_PROFILE.get(route_label)
+                    logger.info("PROJECT brains on Manual: {} answers; {} would fit better",
+                                self.active_profile_name, better)
+                    candidate = self._run_model_agent(user_input, suppress_handoffs=True).strip()
+                    if parse_route_signal(candidate):
+                        candidate = ""
+                    if better in config.MODEL_PROFILES and better != self.active_profile_name:
+                        name = self._brain_menu_name(better)
+                        manual_tip = (f"The {name} brain would do this better. Pick it in the brain menu, or say use "
+                                      f"the {name.lower()} brain.")
+                    route_label = None
                 if not route_label:
                     candidate = self._ground_execution_response(user_input, candidate)
                     full_response = candidate
@@ -9339,6 +11888,11 @@ class Chat:
                         full_response = self._empty_answer_line()
                         self.state = State.RESPONDING
                         self.speak(full_response)
+                    if manual_tip:
+                        self.state = State.RESPONDING
+                        self.speak(manual_tip)
+                        self.state = State.THINKING
+                        full_response = f"{full_response}\n\n{manual_tip}"
                     break
 
                 logger.info(
@@ -9408,6 +11962,9 @@ class Chat:
                 target_role = str(
                     config.MODEL_PROFILES[target_profile].get("route_label") or target_profile
                 )
+                if brains == "auto":
+                    self.state = State.RESPONDING
+                    self.speak(f"Switching to the {self._brain_menu_name(target_profile)} brain.")
                 ok, switch_message = self._switch_profile(target_profile)
                 if not ok and switch_message == "USER_DECLINED_MODEL_SWITCH":
                     logger.info("MODEL_APPROVAL cancelled task handoff {} -> {}; preserving current model",
@@ -9441,6 +11998,8 @@ class Chat:
 
                 if config.ENABLE_TASK_LEDGER:
                     self.task_ledger.handoff(from_role=role_before, to_role=target_role)
+                if getattr(self, "_turn_log", None):
+                    self._turn_log["brains"].append(target_profile)
                 route_hops += 1
                 # Continue the exact same original request. The receiving role gets
                 # persistent task checkpoints, project state, and selected assets
@@ -9459,6 +12018,7 @@ class Chat:
                 full_response = f"{full_response}\n\n{offer}"
             if full_response:
                 self._record_message("assistant", full_response)
+                self._condense_newest()
                 summary_started = time.monotonic()
                 if config.AUTO_LLM_MEMORY_MAINTENANCE:
                     self._summarize_old_history_if_needed()
@@ -9473,6 +12033,7 @@ class Chat:
                     self.task_ledger.complete(role=final_role, final_result=full_response)
 
         except Exception:
+            turn_failed = True
             # The request and active task are already durable. Leaving the task
             # in-progress is intentional so "resume task" can continue after a
             # process crash, inference failure, or reboot.
@@ -9490,6 +12051,7 @@ class Chat:
                 except Exception:
                     logger.exception("Could not checkpoint failed task")
         finally:
+            self._finish_work_log(user_input, full_response, failed=turn_failed)
             self._active_user_text = ""
             self._routing_hops_in_turn = 0
             self._recent_routing_context_cache = ""
@@ -9510,7 +12072,7 @@ class Chat:
             if self.cancel_turn_event is not None:
                 self.cancel_turn_event.clear()
             self._turn_abort_reason = None
-            if announce and self.interface_settings.tts_enabled and not self.stop_event.is_set():
+            if announce and self._voice_on() and not self.stop_event.is_set():
                 self.state = State.RESPONDING
                 self.speak(announce)
 
@@ -9699,7 +12261,7 @@ class Chat:
         elif text:
             self._set_live_assistant_text(text)
 
-        if not text or self.stop_event.is_set() or not self.interface_settings.tts_enabled:
+        if not text or self.stop_event.is_set() or not self._voice_on():
             return
         # Never record Bemo's own voice: idle listening keeps the stream open
         # between checks, so pause it here; the next listen() drains it.

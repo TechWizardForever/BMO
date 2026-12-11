@@ -1,0 +1,131 @@
+"""Hand-offs between brains in a project (2026-12-10, the owner's idea; systems/handoff.py). A brain taking over a big
+project chat it hasn't read gets a hand-off from the one leaving, written for it, instead of reading the whole chat from
+scratch; a brain that has read it gets its saved reading back and needs none."""
+import os
+from pathlib import Path
+import sys
+import threading
+import unittest
+from unittest import mock
+
+ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+os.chdir(ROOT)
+
+import config
+from systems import compaction, handoff
+from systems.chat import Chat
+from test_compaction import chat
+
+SOURCE = (ROOT / "systems" / "chat.py").read_text()
+
+
+class Stored(unittest.TestCase):
+    def test_a_handoff_is_kept_until_the_notes_change(self):
+        folder = Path(__import__("tempfile").mkdtemp())
+        data = handoff.record(handoff.load(folder), "coding", text="Battery: 600 Ah.", from_id=40, source="normal",
+                              notes_through=12)
+        data["read"]["normal"] = 12
+        handoff.save(folder, data)
+        again = handoff.load(folder)
+        self.assertEqual(handoff.current(again, "coding", 12)["text"], "Battery: 600 Ah.")
+        self.assertIsNone(handoff.current(again, "coding", 30))  # a tidy-up since: the notes have it all
+        self.assertTrue(handoff.has_read(again, "normal", 12))
+        self.assertFalse(handoff.has_read(again, "normal", 30))  # the reading the engine kept is of the old chat
+        self.assertFalse(handoff.has_read(again, "coding", 12))
+        self.assertEqual(oct((folder / handoff.HANDOFF_FILE).stat().st_mode & 0o777), "0o600")
+
+    def test_a_routing_line_is_left_out(self):
+        self.assertEqual(handoff.clean("ROUTE: HEAVY_CODING\nBattery: 600 Ah.\n route : x\nTilt 45."),
+                         "Battery: 600 Ah.\nTilt 45.")
+
+    def test_the_wording(self):
+        self.assertEqual(handoff.HANDOFF_NOTICE.format(brain="Coding"), "Getting the Coding brain up to speed.")
+        asked = handoff.HANDOFF_INSTRUCTION.format(brain="Coding", asked=handoff.HANDOFF_ASKED)
+        for words in ("The Coding brain is taking over this project now, to answer the owner's last message",
+                      "every number", "the assumptions, rules and methods behind them", "exactly what it's being asked to do",
+                      "up to about 350 words",
+                      "not from your own instructions"):
+            self.assertIn(words, asked)
+
+
+class InAProject(unittest.TestCase):
+    def setUp(self):
+        self.c = chat()
+        self.c.project_manager.create_project("Shed Solar")
+        self.c._open_project_list("project mode")
+        for n in range(8):
+            self.c._record_message("user", f"question {n}: how do I size part {n}?")
+            self.c._record_message("assistant", f"answer {n}: part {n} is {n * 100} watts.")
+        self.c._last_prompt_tokens = (int(config.HANDOFF_MIN_TOKENS) + 500, 16384)
+        self.c._last_prompt_chars = compaction.size(self.c.chat_history)
+        self.c._fold = lambda messages, cancel, **kw: self.c.fold_requests.append((messages, kw)) or "Battery: 600 Ah."
+
+    def test_only_a_big_chat_the_new_brain_hasnt_read(self):
+        c = self.c
+        self.assertTrue(c._handoff_due("coding"))
+        self.assertFalse(c._handoff_due("normal"))  # the brain that's loaded
+        c._last_prompt_tokens = (int(config.HANDOFF_MIN_TOKENS) - 500, 16384)
+        self.assertFalse(c._handoff_due("coding"))  # small: reading it is quicker than a hand-off
+        c._last_prompt_tokens = (int(config.HANDOFF_MIN_TOKENS) + 500, 16384)
+        c.active_profile_name = "coding"
+        c._mark_project_read()  # Coding read it (the engine keeps that reading)
+        c.active_profile_name = "normal"
+        self.assertFalse(c._handoff_due("coding"))
+        c.library_view.close()
+        self.assertFalse(c._handoff_due("engineering"))  # only in project mode
+
+    def test_the_leaving_brain_writes_it_and_the_new_one_reads_it(self):
+        c = self.c
+        self.assertTrue(c._write_handoff("coding"))
+        self.assertIn("Getting the Coding brain up to speed.", c.said)
+        messages, kw = c.fold_requests[-1]
+        self.assertIn("The Coding brain is taking over this project now.", messages[-1]["content"])
+        self.assertEqual(kw["num_predict"], int(config.HANDOFF_NUM_PREDICT))
+        stored = handoff.load(c.project_manager.project_dir("shed-solar"))["brains"]["coding"]
+        self.assertEqual(stored["text"], "Battery: 600 Ah.")
+        self.assertEqual(stored["from"], "normal")
+        kept = [m for m, i in zip(c.chat_history, c.chat_history_ids) if i >= stored["from_id"]]
+        self.assertEqual(kept[0]["role"], "user")
+        self.assertEqual(len(kept), int(config.HANDOFF_KEEP_MESSAGES))
+        # Coding's view: the hand-off, then the chat from its point on, the same every turn.
+        c.active_profile_name = "coding"
+        self.assertEqual(c._handoff_view()["text"], "Battery: 600 Ah.")
+        for fake in ("_ollama_messages",):
+            delattr(c, fake)
+        c.conversation_summary, c._manual_profile_pin, c._selected_image_paths = "", None, []
+        c.task_ledger = mock.Mock(prompt_context=lambda **kw: "")
+        c._record_message("user", "Write the sizing script.")
+        sent = c._ollama_messages("Write the sizing script.")
+        text = [m["content"] for m in sent]
+        self.assertTrue(any(t.startswith("Hand-off from the Main brain") and t.endswith("Battery: 600 Ah.")
+                            for t in text))
+        chat_part = [m["content"] for m in sent if m["role"] != "system"]
+        self.assertFalse(any(t.startswith("question 0") for t in chat_part))  # the start it never read
+        self.assertTrue(chat_part[0].startswith("question 6"))
+        self.assertEqual(chat_part[-1], "Write the sizing script.")
+
+    def test_the_notes_are_never_folded_from_a_handoff(self):
+        c = self.c
+        c._write_handoff("coding")
+        c.active_profile_name = "coding"
+        self.assertIsNone(c._fold_after_chat("shed-solar", threading.Event(), int(c.chat_history_ids[-1]), None))
+
+    def test_a_big_project_still_tidies_up_when_closed_from_a_handoff(self):
+        # The brain on a hand-off counted only its small view; closing measures the whole chat (2026-12-10).
+        c = self.c
+        c._write_handoff("coding")
+        c.active_profile_name = "coding"
+        c._last_prompt_tokens = (1200, 24576)  # Coding's view: small
+        with mock.patch.object(config, "CLOSE_COMPACT_TOKENS", 300):
+            self.assertTrue(c._close_compaction_due())  # the project's chat is bigger than that
+
+    def test_it_comes_before_the_switch(self):
+        block = SOURCE[SOURCE.index("    def _switch_profile("):]
+        self.assertLess(block.index("if not chosen and self._handoff_due(profile_name):"), block.index("old_model = self.active_model"))
+        self.assertLess(block.index("old_model = self.active_model"), block.index("self._supervisor_switch_model("))
+
+
+if __name__ == "__main__":
+    unittest.main()

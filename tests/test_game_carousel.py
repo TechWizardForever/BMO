@@ -228,7 +228,7 @@ class TheController(unittest.TestCase):
     def test_the_window_passes_it_on(self):
         src = (ROOT / "app.py").read_text()
         self.assertIn("self.chat.library_pad(moved)", src)
-        self.assertIn("view.active and not (setup is not None and setup.active)", src)
+        self.assertIn("view.active and not setting_up", src)
 
 
 if __name__ == "__main__":

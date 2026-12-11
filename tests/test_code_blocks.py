@@ -135,7 +135,7 @@ class SaveTests(unittest.TestCase):
         written, snaps = [], []
         root = Path(tempfile.mkdtemp())
         pm = types.SimpleNamespace(
-            active_slug="snake", _safe_workspace_path=lambda rel, must_exist=False: root / rel,
+            active_slug="snake", _safe_workspace_path=lambda rel, must_exist=False, writing=False: root / rel,
             write_workspace_file=lambda rel, content: written.append((rel, content)),
             index_project=lambda force=False, now=False: None, snapshot=lambda msg: snaps.append(msg))
         note = self.chat(project=pm)._save_code_blocks("write a snake game", SNAKE)

@@ -6,7 +6,6 @@ import argparse
 import time
 
 import config
-from systems.projects import ProjectManager
 from systems.windows_screensaver import WindowsScreensaverManager
 
 

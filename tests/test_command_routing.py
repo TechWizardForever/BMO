@@ -71,7 +71,20 @@ ROWS = (
     ("idle", "text mode", "interface_command"), ("idle", "show your face", "show_face"),
     # Nothing on: a bare control word is for the brain, not a command
     ("idle", "pause", "BRAIN"), ("idle", "next", "BRAIN"), ("idle", "skip", "BRAIN"), ("idle", "go back", "BRAIN"),
-    ("idle", "what is the capital of France", "BRAIN"), ("idle", "the captain is on the ship", "BRAIN"),
+    ("idle", "what is the capital of France", "BRAIN"),
+    # The work log only answers with a project open or named (workbench W1); otherwise it's conversation
+    ("idle", "what did you do today", "BRAIN"), ("idle", "what did we do last time", "BRAIN"),
+    # Plans too (workbench W2): with no project open, these stay conversation; changing a step says what's missing
+    ("idle", "what's next", "BRAIN"), ("idle", "let's plan my weekend", "BRAIN"), ("idle", "where are we", "said:I don't have GPS"),
+    ("idle", "mark step 2 done", "said:No project is open"), ("music", "next step", "BRAIN"), ("idle", "the captain is on the ship", "BRAIN"),
+    # Working through a plan (workbench W3): with no project open, conversation; "start the next one" is the next episode
+    ("idle", "work on the next step", "BRAIN"), ("idle", "do step 3", "BRAIN"), ("movie", "start the next one", "media_command"),
+    ("idle", "start stop watch", "BRAIN"),
+    # A project's status and name (workbench W5): only about projects; with none open, it says so
+    ("idle", "put the project on hold", "said:No project is open"), ("idle", "put the movie on hold", "BRAIN"),
+    ("idle", "rename the file report to final", "BRAIN"), ("idle", "mark it done", "BRAIN"),
+    ("idle", "show this project", "said:No project is open"), ("idle", "show the project files", "BRAIN"),
+    ("idle", "show me how to start a project", "BRAIN"),
 )
 
 
@@ -82,9 +95,9 @@ class Routing(unittest.TestCase):
         videos, songs = folder / "Videos", folder / "Music"
         (videos / "Movies").mkdir(parents=True)
         (videos / "Movies" / "Spirited.Away.2001.mkv").write_bytes(b"x")
-        (videos / "TV" / "Jimmy" / "Season 1").mkdir(parents=True)
+        (videos / "TV Shows" / "Jimmy" / "Season 1").mkdir(parents=True)
         for n in (1, 2):
-            (videos / "TV" / "Jimmy" / "Season 1" / f"The Adventures of Jimmy Neutron Boy Genius - S01E0{n} - Ep.mkv").write_bytes(b"x")
+            (videos / "TV Shows" / "Jimmy" / "Season 1" / f"The Adventures of Jimmy Neutron Boy Genius - S01E0{n} - Ep.mkv").write_bytes(b"x")
         songs.mkdir()
         (songs / "Song.mp3").write_bytes(b"x")
         cls._patches = [mock.patch.object(config, "MEDIA_DIRS", [videos]), mock.patch.object(config, "MUSIC_DIRS", [songs]),

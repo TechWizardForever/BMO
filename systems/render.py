@@ -212,6 +212,20 @@ class FaceRenderer:
     _JUMP_KEYS = (pygame.K_SPACE, pygame.K_UP, pygame.K_w)
     _DUCK_KEYS = (pygame.K_DOWN, pygame.K_s)
 
+    def click_target(self, pos):
+        """What a click at `pos` (screen coordinates) lands on, from the last frame: ("open", slug), ("new",),
+        ("type",), or None."""
+        for rect, action in reversed(getattr(self, "_click_targets", [])):
+            if rect.collidepoint(pos):
+                return action
+        return None
+
+    def game_keys(self):
+        """The keys the brain-swap game is using now; the typing box leaves them to it while it's hidden."""
+        if config.ENABLE_MODEL_SWITCH_MINIGAME and self._runner is not None and self._switch_was_visible:
+            return self._JUMP_KEYS + self._DUCK_KEYS
+        return ()
+
     def handle_event(self, event):
         game = self._runner
         if not config.ENABLE_MODEL_SWITCH_MINIGAME or game is None or not self._switch_was_visible:
@@ -575,6 +589,8 @@ class FaceRenderer:
     def _switch_visible(self, status, now):
         if not config.ENABLE_MODEL_SWITCH_LOADING_SCREEN:
             return False
+        if (status.get("library") or {}).get("kind") == "projects":
+            return False  # project mode keeps its chat up; its status line says which brain is loading (2026-12-09)
         if status.get("model_switch_active"):
             return True
         finished = float(status.get("model_switch_finished") or 0.0)
@@ -872,8 +888,13 @@ class FaceRenderer:
         """BMO: pixel body, arms that swing as he runs (up for a jump, tucked when he ducks) and legs that run."""
         screen = self._app._screen
         legs = max(2, int(rect.height * 0.18))
-        body = pygame.Rect(rect.left, rect.top, rect.width, rect.height - legs)
-        cell = max(1.0, body.width / len(self._BMO_PIXELS[0]))
+        # Whole screen pixels for each of his (2026-12-09: one eye came out 1 px wide and the other 2), wide and tall
+        # on their own so he still squashes when he ducks; standing where the game says he is.
+        cols, rows = len(self._BMO_PIXELS[0]), len(self._BMO_PIXELS)
+        cell_x, cell_y = max(1, round(rect.width / cols)), max(1, round((rect.height - legs) / rows))
+        body = pygame.Rect(0, 0, cell_x * cols, cell_y * rows)
+        body.midbottom = (rect.centerx, rect.bottom - legs)
+        cell = float(cell_x)
         limb_w = max(2, int(round(cell * 1.2)))
         length = body.height * (0.30 if ducking else 0.42)
         shoulder_y = body.top + body.height * self._BMO_SHOULDER_ROW / len(self._BMO_PIXELS)
@@ -1435,12 +1456,17 @@ class FaceRenderer:
                 number = row_font.render(str(tile["number"]), True, number_color)
                 screen.blit(number, number.get_rect(topright=(x + number_w, y)))
                 name = str(tile.get("title", ""))
-                room = right - x - number_w - 24
+                # A project's status and when it was last worked on, dim at the right (workbench W5).
+                note = str((tile.get("data") or {}).get("note") or "")
+                note_surface = row_font.render(note, True, dim) if note else None
+                room = right - x - number_w - 24 - (note_surface.get_width() + 24 if note_surface else 0)
                 if row_font.size(name)[0] > room:  # the pixel font has no "…"
                     while name and row_font.size(name + "...")[0] > room:
                         name = name[:-1]
                     name = name.rstrip() + "..."
                 screen.blit(row_font.render(name, True, text), (x + number_w + 16, y))
+                if note_surface is not None:
+                    screen.blit(note_surface, note_surface.get_rect(topright=(right, y)))
         hint = "Say: scroll down, scroll up, play number 3, or close" if total else "Say: close"
         if total and lib.get("kind") == "projects":
             hint = "Say: open number 2, delete number 2, scroll down, or close"
@@ -1522,6 +1548,9 @@ class FaceRenderer:
         footer_h = line_h + pad
         available_top = sep_y + 12
         available_bottom = h - footer_h
+        typing = getattr(self, "_typing_frame", None)
+        if typing is not None:
+            available_bottom = min(available_bottom, typing["rect"].top - pad // 2)
         max_width = max(80, w - pad * 2)
 
         rendered = []
@@ -1549,8 +1578,9 @@ class FaceRenderer:
                 screen.blit(surface, (pad, y))
             y += line_h
 
-        footer = self.SMALL_FONT.render("VOICE CONTROLS ONLY", True, (58, 126, 110))
-        screen.blit(footer, (pad, h - pad - footer.get_height()))
+        if typing is None:
+            footer = self.SMALL_FONT.render("TALK, OR TYPE TO BMO", True, (58, 126, 110))
+            screen.blit(footer, (pad, h - pad - footer.get_height()))
 
     # ----------------------------------------------------------------------
     # Captions: what BMO is saying, at the bottom of whatever is on screen (2026-11-24).
@@ -1590,9 +1620,11 @@ class FaceRenderer:
             cached = self._mouth_bottom_cache = (key, bottom)
         return cached[1]
 
-    def _draw_caption(self, text, started=None, now=None):
+    def _draw_caption(self, text, started=None, now=None, top=None):
         """Black letters with no background, below BMO's open mouth (2026-11-24). A long sentence shows two lines at
-        a time, turning the page at about his talking speed (config.CAPTION_WORDS_PER_SECOND), so nothing is cut."""
+        a time, turning the page at about his talking speed (config.CAPTION_WORDS_PER_SECOND), so nothing is cut.
+        `top`: where they start instead: near the top of the screen while the typing box is open (2026-12-07), so
+        neither covers his mouth."""
         screen = self._app._screen
         w, h = screen.get_width(), screen.get_height()
         inset_x, inset_bottom = int(w * INDICATOR_INSET), int(h * 0.06)  # inside a tube's rounded corners
@@ -1619,10 +1651,104 @@ class FaceRenderer:
                     break
         lines = pages[page]
         line_h = font.get_linesize()
-        top = h - inset_bottom - line_h * (self.CAPTION_MAX_LINES if len(pages) > 1 else len(lines))
+        if top is None:
+            top = h - inset_bottom - line_h * (self.CAPTION_MAX_LINES if len(pages) > 1 else len(lines))
         for i, line in enumerate(lines):
             surface = font.render(line, False, tuple(config.CAPTION_COLOR))
             screen.blit(surface, surface.get_rect(midtop=(w // 2, top + i * line_h)))
+
+    # ----------------------------------------------------------------------
+    # The typing box (2026-12-07, systems/typing_box.py): at the bottom of whatever is on screen, in text mode's colors.
+    # ----------------------------------------------------------------------
+    TYPING_LINES = 3  # a longer message scrolls to keep the cursor in sight
+    TYPING_FILL = (3, 14, 12)
+    TYPING_EDGE = (112, 246, 205)
+    TYPING_TEXT = (230, 239, 192)
+    TYPING_HINT = (78, 170, 148)
+
+    @staticmethod
+    def _typing_rows(font, text, width):
+        """(start, end) of each line of `text` wrapped to `width`, broken after a space where there is one."""
+        rows, start, n = [], 0, len(text)
+        while font.size(text[start:])[0] > width:
+            lo, hi = start + 1, n  # the longest piece from `start` that fits
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if font.size(text[start:mid])[0] <= width:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            space = text.rfind(" ", start, lo)
+            end = space + 1 if space > start else lo
+            rows.append((start, end))
+            start = end
+        rows.append((start, n))
+        return rows
+
+    def _typing_font_and_pad(self):
+        h = self._app._screen.get_height()
+        size = max(12, h // 32)
+        cached = getattr(self, "_typing_font", None)
+        if not cached or cached[0] != size:
+            cached = self._typing_font = (size, ui_font(size, bold=True))
+        return cached[1], max(6, h // 80)
+
+    def _typing_bottom(self):
+        h = self._app._screen.get_height()
+        return h - int(h * 0.06)
+
+    def _typing_layout(self, span=None):
+        """Where the open typing box goes and which of its lines show; None when it's hidden. `span`: its left and
+        right edges, when a screen has a place for it (the projects screen: under the conversation)."""
+        box = getattr(self._app, "typing_box", None)
+        if box is None or not box.visible:
+            return None
+        screen = self._app._screen
+        w, h = screen.get_width(), screen.get_height()
+        font, pad = self._typing_font_and_pad()
+        size = self._typing_font[0]
+        left, right = span or (int(w * 0.08), w - int(w * 0.08))
+        prompt_w = font.size("> ")[0]
+        width = right - left - 2 * pad - prompt_w
+        key = (box.text, width, size)
+        wrapped = getattr(self, "_typing_wrapped", None)
+        if not wrapped or wrapped[0] != key:
+            wrapped = self._typing_wrapped = (key, self._typing_rows(font, box.text, width))
+        rows = wrapped[1]
+        at = max(i for i, (start, _end) in enumerate(rows) if start <= box.cursor)
+        first = max(min(at, len(rows) - self.TYPING_LINES), at - self.TYPING_LINES + 1, 0)
+        shown = rows[first:first + self.TYPING_LINES]
+        height = 2 * pad + font.get_linesize() * len(shown)
+        rect = pygame.Rect(left, self._typing_bottom() - height, right - left, height)
+        return {"box": box, "font": font, "rect": rect, "pad": pad, "prompt_w": prompt_w, "rows": shown,
+                "cursor_row": at - first}
+
+    def _draw_typing_box(self, layout, now):
+        screen, box, font, rect = self._app._screen, layout["box"], layout["font"], layout["rect"]
+        h = screen.get_height()
+        panel = pygame.Surface(rect.size, pygame.SRCALPHA)
+        radius = max(4, h // 100)
+        pygame.draw.rect(panel, (*self.TYPING_FILL, 235), panel.get_rect(), border_radius=radius)
+        screen.blit(panel, rect)
+        pygame.draw.rect(screen, self.TYPING_EDGE, rect, max(2, h // 300), border_radius=radius)
+        pad, line_h = layout["pad"], font.get_linesize()
+        x, top = rect.left + pad, rect.top + pad
+        screen.blit(font.render(">", True, self.TYPING_EDGE), (x, top))
+        x += layout["prompt_w"]
+        if not box.text:
+            waiting = getattr(self._app.chat, "typed_waiting", lambda: 0)()
+            hint = "Sent. BMO will read it when he's done." if waiting else "Type to BMO. Enter sends, Esc hides."
+            screen.blit(font.render(hint, True, self.TYPING_HINT), (x + max(2, h // 250) + 2, top))
+        for i, (start, end) in enumerate(layout["rows"]):
+            if end > start:
+                screen.blit(font.render(box.text[start:end], True, self.TYPING_TEXT), (x, top + i * line_h))
+        if now - box.last_key < 0.5 or int(now * 2) % 2 == 0:  # steady while typing, then blinking
+            start = layout["rows"][layout["cursor_row"]][0]
+            edge = int(getattr(font, "outline_width", 0))
+            before = box.text[start:box.cursor]
+            cx = x + (font.size(before)[0] - edge if before else edge)
+            cy = top + layout["cursor_row"] * line_h
+            pygame.draw.rect(screen, self.TYPING_EDGE, (cx, cy + edge, max(2, h // 250), line_h - 2 * edge))
 
     # ----------------------------------------------------------------------
     # Falling asleep (2026-11-24): "go to sleep" closes his eyes slowly and Zzz's float up before standby.
@@ -1789,14 +1915,16 @@ class FaceRenderer:
     INDICATOR_COLORS = {"ready": (32, 150, 72), "listening": (38, 92, 78), "thinking": (38, 92, 78),
                         "testing": (38, 92, 78)}
 
-    def _draw_indicator(self, kind, now):
+    def _draw_indicator(self, kind, now, at=None):
+        """`at`: (right edge, top) somewhere else than his face's top right corner (the projects screen's status
+        line, 2026-12-09)."""
         color = self.INDICATOR_COLORS.get(kind)
         if color is None:
             return
         screen = self._app._screen
         w, h = self._app.SCREEN_WIDTH, self._app.SCREEN_HEIGHT
         px = max(1, round(h * 0.004))
-        right, y = w - int(w * INDICATOR_INSET), int(h * INDICATOR_INSET)  # top right (2026-11-02)
+        right, y = at or (w - int(w * INDICATOR_INSET), int(h * INDICATOR_INSET))  # top right (2026-11-02)
         level = 0.625 + 0.375 * math.sin(now * 2 * math.pi / INDICATOR_PULSE_SECONDS)  # a quarter to full strength
         color = tuple(int(back + (part - back) * level) for part, back in zip(color, self.BACKGROUND_COLOR))
         if kind == "ready":
@@ -1854,7 +1982,8 @@ class FaceRenderer:
             and float(status.get("idle_seconds") or 0.0)
             >= float(config.CRT_SCREENSAVER_IDLE_SECONDS)
             and not status.get("parts_menu")
-            and not status.get("library")
+            # Project mode stays up until it's closed, so the saver comes on over it (2026-12-09).
+            and (not status.get("library") or status["library"].get("kind") == "projects")
         )
         if idle_due and self._saver_started is None:
             # Not over a movie or a game (2026-10-20; systems/saver_guard.py). Asked only before the
@@ -1894,6 +2023,14 @@ class FaceRenderer:
             self.fpsclock.tick(self.FPS)
             return
 
+        self._click_targets = []  # filled by the screen drawn below (the projects sidebar)
+        library = status.get("library") or {}
+        screen_w, screen_h = self._app._screen.get_size()
+        if library.get("kind") == "projects":
+            from systems import project_screen
+            self._typing_frame = typing = self._typing_layout(project_screen.typing_span(screen_w, screen_h))
+        else:
+            self._typing_frame = typing = self._typing_layout()
         display_mode = str(status.get("display_mode") or "face")
         switch_visible = self._switch_visible(status, now)
         if self._switch_was_visible and not switch_visible and self._runner is not None:
@@ -1929,7 +2066,7 @@ class FaceRenderer:
             self._stop_external_saver()
             self._saver_started = None
             self._render_falling_asleep(now - float(status["falling_asleep"]))
-        elif status.get("library"):
+        elif status.get("library") and not idle_due:
             self._reset_crt_static_refresh(now)
             self._stop_external_saver()
             self._saver_started = None
@@ -1939,6 +2076,9 @@ class FaceRenderer:
             elif status["library"].get("kind") == "sky":
                 from systems import sky_screen
                 sky_screen.render(self, status["library"], now)
+            elif status["library"].get("kind") == "projects":
+                from systems import project_screen
+                project_screen.render(self, status["library"], now, status.get("project_mode"))
             elif status["library"].get("kind") == "help":
                 from systems import help_screen
                 help_screen.render(self, status["library"], now)
@@ -1977,7 +2117,10 @@ class FaceRenderer:
             self._draw_indicator(status.get("indicator"), now)
 
         if status.get("caption") and display_mode != "text" and not switch_visible and not idle_due:
-            self._draw_caption(status["caption"], status.get("caption_started"), now)
+            self._draw_caption(status["caption"], status.get("caption_started"), now,
+                               top=int(self._app._screen.get_height() * 0.13) if typing else None)
+        if typing is not None:
+            self._draw_typing_box(typing, now)
 
         if hasattr(self._app, "present"):
             self._app.present()

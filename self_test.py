@@ -191,7 +191,7 @@ def main():
     assert config.RUNTIME_WARM_ACTIVE_PROMPT_ON_STANDBY_WAKE is False  # updated 2026-10-19: this value was already so in the v1.28.7 baseline (legacy; WARM_PROMPT_AFTER_SWITCH)
     assert abs(config.PAUSE_THRESHOLD - 1.10) < 1e-9  # updated 2026-10-19: this value was already so in the v1.28.7 baseline
     assert config.DYNAMIC_ENERGY_THRESHOLD is False
-    assert config.VOICE_STARTUP_LOADING_ANNOUNCEMENT == "Hi friend! Give me a couple minutes to full boot up and I'll let you know when Im ready!"
+    assert config.VOICE_STARTUP_LOADING_ANNOUNCEMENT == "Hi friend! I'll be ready soon."
     assert config.VOICE_STARTUP_READY_ANNOUNCEMENT == "Hi friend I am all ready to talk to! All done loading"
     assert config.TTS_PCM_QUEUE_CHUNKS >= 2
     assert config.TTS_PCM_FRAMES_PER_BUFFER >= 256
@@ -234,8 +234,9 @@ def main():
     assert config.MODEL_PROFILES["deep-vision"].get("qualification") == "locked"
     assert config.MODEL_PROFILES["deep-vision"].get("benchmark_model") == "InternVL3.5-30B-A3B"
     assert config.MODEL_PROFILES["engineering"].get("engineering_tools") is True
-    assert config.MODEL_PROFILES["normal"]["num_predict"] == 1024
-    assert config.MODEL_PROFILES["coding"]["num_predict"] == 4096
+    # On ik_llama.cpp the answers have more room: they had been cut off at 1024 and 4096 (2026-12-10).
+    assert config.MODEL_PROFILES["normal"]["num_predict"] == (3072 if config.ENGINE_READY else 1024)
+    assert config.MODEL_PROFILES["coding"]["num_predict"] == (8192 if config.ENGINE_READY else 4096)
     assert config.MODEL_PROFILES["engineering"]["num_predict"] == 12288  # no limits on Engineering (2026-11-15)
     assert config.MODEL_PROFILES["deep-vision"]["num_predict"] == 4096
     assert "Route by the action required, not just the topic" in config.MODEL_PROFILES["normal"]["system_prompt"]
@@ -285,7 +286,10 @@ def main():
     assert install_aliases[config.MODEL_PROFILES["engineering"]["model"]] == "qwen3:30b-a3b-thinking-2507-q4_K_M"
     assert install_aliases[config.MODEL_PROFILES["coding"]["model"]] == "qwen3-coder:30b-a3b-q4_K_M"
     assert "qwen3-vl-fast:30b" not in install_aliases
-    assert install_aliases[config.MODEL_PROFILES["deep-vision"]["model"]] == "hf.co/bartowski/OpenGVLab_InternVL3_5-30B-A3B-GGUF:Q4_K_M"
+    # Ollama's Vision brain (the fallback, and other PCs without ik_llama.cpp); on ik_llama.cpp it's Gemma 4 (2026-12-10).
+    assert install_aliases["internvl3.5-deep:30b"] == "hf.co/bartowski/OpenGVLab_InternVL3_5-30B-A3B-GGUF:Q4_K_M"
+    assert config.MODEL_PROFILES["deep-vision"]["model"] in (["gemma4-vision:26b", "internvl3.5-deep:30b"]
+                                                              if config.ENGINE_READY else ["internvl3.5-deep:30b"])
     assert install_aliases[config.MODEL_PROFILES["emergency"]["model"]] == "qwen3:4b-instruct-2507-q4_K_M"
     assert parse_route_signal("ROUTE: ENGINEERING") == "ENGINEERING"
     assert parse_route_signal(" route: deep technical vision ") == "DEEP_TECHNICAL_VISION"

@@ -309,6 +309,24 @@ class MemoryStore:
             ).fetchall()
         return [dict(row) for row in reversed(rows)]
 
+    def load_project_recent(self, project_slug: str, limit: int, since: str | None = None,
+                            after_id: int = 0) -> list[dict]:
+        """The latest of one project's own conversation, oldest first: what was said while it was open and about it
+        (the project's sidebar screen and its memory when it's opened again, 2026-12-08). `since`: the project's
+        created_at, so a new project doesn't get the talk of a deleted one with the same name (live 2026-12-09: a new
+        "test" got November's). `after_id`: only what came after the project's running notes (systems/compaction.py)."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, role, content, project_slug, created_at
+                FROM messages
+                WHERE role IN ('user','assistant') AND project_slug = ? AND created_at >= ? AND id > ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (str(project_slug), str(since or ""), int(after_id or 0), max(1, int(limit))),
+            ).fetchall()
+        return [dict(row) for row in reversed(rows)]
+
     def last_message_like(self, role: str, pattern: str) -> dict | None:
         """The newest message of `role` whose content matches the SQL LIKE `pattern`."""
         with self._lock:
@@ -342,9 +360,13 @@ class MemoryStore:
         limit: int,
         before_id: int | None = None,
         project_slug: str | None = None,
+        since: str | None = None,
     ) -> list[dict]:
         clauses = ["id > ?", "role IN ('user','assistant')"]
         params: list[object] = [int(after_id)]
+        if since:
+            clauses.append("created_at >= ?")  # not a deleted project's talk under the same name
+            params.append(str(since))
         if before_id is not None:
             clauses.append("id <= ?")
             params.append(int(before_id))

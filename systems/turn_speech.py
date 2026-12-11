@@ -8,8 +8,10 @@ _ABBREVIATIONS = frozenset({
     "vs.", "etc.", "e.g.", "i.e.", "approx.", "fig.", "no.",
     "st.", "mt.", "u.s.", "u.k.",
 })
-_END = re.compile(r"[.!?]+(?:[\"'”’)]*)?(?=\s|$)")
-_COMPLETE = re.compile(r"[.!?]+(?:[\"'”’)]*)?\s*$")
+# Markdown emphasis may close after the stop: Main answered "*How does a refrigerator keep food cold?*" and BMO said
+# only what came before it, the rest held as unfinished (live 2026-12-10). The voice leaves the asterisks out.
+_END = re.compile(r"[.!?]+(?:[\"'”’)*_]*)?(?=\s|$)")
+_COMPLETE = re.compile(r"[.!?]+(?:[\"'”’)*_]*)?\s*$")
 
 
 def complete_sentences(text: str) -> tuple[list[str], str]:

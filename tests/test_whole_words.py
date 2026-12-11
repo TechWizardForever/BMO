@@ -34,6 +34,7 @@ ALLOWED = {
     "and a half": "only runs after re.fullmatch has checked the whole sentence",
     "h[a-z']{0,4}": "any short first word before his name is Whisper's Hey: a whole word, on purpose",
     "[a-z]{0,2}[ei]+e*mo": "a clipped Hey BMO when answering his question: a whole word, on purpose",
+    "repositoryformatversion": "a git repo's setting names (systems/projects.py), not speech; fullmatch only",
 }
 
 

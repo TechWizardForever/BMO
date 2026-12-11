@@ -236,11 +236,16 @@ class _Clock:
 
 _clock = _Clock()
 _State = types.SimpleNamespace(READY="ready", THINKING="thinking", RESPONDING="responding")
-_ns = {"config": config, "State": _State, "logger": _Quiet(), "time": _clock, "re": re, "available_ram_gb": lambda: 16}
+from systems.typing_box import Typed
+_ns = {"config": config, "State": _State, "logger": _Quiet(), "time": _clock, "re": re, "available_ram_gb": lambda: 16,
+       "Typed": Typed}
 exec(compile(ast.fix_missing_locations(ast.Module(body=[_MINI], type_ignores=[])), "chat-mini-1288", "exec"), _ns)
 
 
 class Harness(_ns["ChatMini"]):
+    def _handoff_due(self, target):  # no project here (2026-12-10)
+        return False
+
     def __init__(self, replies=(), active="normal"):
         self.active_profile_name = active
         self._active_microphone = object()
@@ -251,6 +256,12 @@ class Harness(_ns["ChatMini"]):
         self.switch_calls = []
         self.state = _State.READY
 
+    def _project_mode(self):
+        return False  # outside project mode (2026-12-09), where every switch asks
+
+    def _project_brains(self):
+        return None
+
     @property
     def active_profile(self):
         return config.MODEL_PROFILES[self.active_profile_name]
@@ -259,7 +270,7 @@ class Harness(_ns["ChatMini"]):
     def active_model(self):
         return self.active_profile["model"]
 
-    def listen(self, source):
+    def listen(self, source, take_typed=False):
         try:
             return next(self.replies)
         except StopIteration:

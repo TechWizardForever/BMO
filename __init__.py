@@ -5,6 +5,11 @@ import traceback
 import config
 from app import App
 
+if config.ENGINE_READY:
+    # The Supervisor runs BMO's engine layer; started here only when BMO runs without it (BEMO_NO_SUPERVISOR=1).
+    from systems import engine
+    engine.ensure_running()
+
 app = App(config.SCREEN_WIDTH, config.SCREEN_HEIGHT)
 
 exit_code = 0

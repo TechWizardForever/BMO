@@ -18,7 +18,6 @@ import platform
 import re
 import shlex
 import shutil
-import subprocess
 import time
 
 _FIELD_CODE = re.compile(r"%[fFuUdDnNickvm%]")
