@@ -47,6 +47,17 @@ class TheLog(unittest.TestCase):
         self.assertEqual(got[0]["brains"], ["normal", "coding"])
         self.assertEqual(got[0]["files"], ["parser.py", "tests/test_parser.py"])
 
+    def test_tail_read_crosses_blocks_and_skips_corruption(self):
+        log = worklog.WorkLog(Path(tempfile.mkdtemp()))
+        log.add(item(asked="First."))
+        with log.path.open("ab") as handle:
+            handle.write(b"\xff broken\n" * 50)
+        long_entry = {"asked": "BMO " * 4000 + "done"}
+        log.add(long_entry)
+        log.add(item(asked="Last."))
+        self.assertEqual([row["asked"] for row in log.recent(3)], ["First.", long_entry["asked"], "Last."])
+        self.assertEqual(log.recent(0), [])
+
     def test_it_never_grows_without_end(self):
         log = worklog.WorkLog(Path(tempfile.mkdtemp()))
         old = (worklog.MAX_BYTES, worklog.KEEP)

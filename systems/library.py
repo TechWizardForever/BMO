@@ -254,8 +254,11 @@ class LibraryView:
             return self.kind is not None
 
     def open(self, kind: str, items: list[Item], grid: bool | None = None, *, per_page: int | None = None,
-             extra: dict | None = None, idle_close: float = IDLE_CLOSE_SECONDS, carousel: bool = False) -> None:
+             extra: dict | None = None, idle_close: float = IDLE_CLOSE_SECONDS, carousel: bool = False,
+             keep_workbench: bool = False) -> bool:
         with self._lock:
+            if keep_workbench and self.kind == "projects":
+                return False
             self.kind, self.items, self.top = kind, list(items), 0
             self.carousel = bool(carousel)
             if carousel:
@@ -265,6 +268,7 @@ class LibraryView:
             self.extra, self._idle_close = dict(extra or {}), float(idle_close)
             self._touched = self._clock()
             self.generation += 1
+            return True
 
     def close(self) -> bool:
         with self._lock:

@@ -60,6 +60,27 @@ class TheFile(unittest.TestCase):
                                                                     ("skipped", "Main")])
         self.assertEqual(got.next_step.number, 2)
 
+    def test_adding_to_a_handwritten_plan_creates_its_steps_section(self):
+        path = plan.path_for(self.ws)
+        path.write_text("# Plan: Garden\n## Decisions\n- Wood\n")
+        stale = plan.load(self.ws)
+        self.assertEqual(plan.add_step(stale, "Draw the layout"), 1)
+        self.assertEqual(plan.add_step(stale, "Check the layout", "Vision"), 2)
+        current = plan.load(self.ws)
+        self.assertEqual([s.number for s in current.steps], [1, 2])
+        self.assertEqual(plan.BRAIN_PROFILES[current.step(2).brain], "deep-vision")
+        self.assertEqual(current.decisions, ["Wood"])
+
+    def test_status_follows_shifted_lines_and_preserves_manual_edits(self):
+        stale = plan.load(self.ws)
+        path = stale.path
+        path.write_text("Owner note.\n" + path.read_text().replace("1. [ ]", "1) [ ]"))
+        self.assertTrue(plan.set_status(stale, 1, "working"))
+        self.assertIn("1) [~] Measure the wall space", path.read_text())
+        path.write_text(path.read_text().replace("Measure the wall space", "Check the width"))
+        self.assertIsNone(plan.set_status(stale, 1, "done"))
+        self.assertEqual(plan.load(self.ws).step(1).status, "working")
+
     def test_a_new_plan_keeps_the_old_one(self):
         plan.write_new(self.ws, "Another goal", STEPS[:2])
         self.assertEqual(len(list(self.ws.glob("PLAN-*.md"))), 1)

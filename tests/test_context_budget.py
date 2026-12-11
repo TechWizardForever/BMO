@@ -146,9 +146,11 @@ class LongChatTests(unittest.TestCase):
             c = chat(history + [{"role": "user", "content": "And next?"}])
             cautious = [m["content"] for m in c._ollama_messages("And next?") if m["role"] != "system"]
             self.assertFalse(cautious[0].startswith("Question 0: "))  # not counted yet: the cautious budget
-            c._last_prompt_ratio = 4.4
+            c._prompt_ratios = {"coding": 4.4}
+            self.assertEqual([m["content"] for m in c._ollama_messages("And next?") if m["role"] != "system"], cautious)
+            c._prompt_ratios[c.active_profile_name] = 4.4
             counted = [m["content"] for m in c._ollama_messages("And next?") if m["role"] != "system"]
             self.assertTrue(counted[0].startswith("Question 0: "), counted[0][:40])
-            c._last_prompt_ratio = 9.0  # never more than 4.5 a token, whatever was measured
+            c._prompt_ratios[c.active_profile_name] = 9.0  # never more than 4.5 a token, whatever was measured
             self.assertLessEqual(sum(len(t) for t in [m["content"] for m in c._ollama_messages("And next?")]),
                                  int(8192 * 4.5))

@@ -135,9 +135,35 @@ def extract_files(text: str, request: str = "") -> list[CodeFile]:
 
 def alternative_name(path: str, exists) -> str:
     """'snake_game.py' -> 'snake_game_2.py' (the first free one)."""
-    stem, dot, ext = path.rpartition(".")
-    for n in range(2, 100):
-        candidate = f"{stem}_{n}.{ext}" if dot else f"{path}_{n}"
+    requested = PurePosixPath(path)
+    n = 2
+    while True:
+        candidate = requested.with_name(f"{requested.stem}_{n}{requested.suffix}").as_posix()
         if not exists(candidate):
             return candidate
-    return f"{stem}_new.{ext}"
+        n += 1
+
+
+def versioned_destination(relative, content, target):
+    """Return (name, already_saved) for a new file or a retry of any numbered revision."""
+    original = target(relative)
+    if not original.exists():
+        return relative, False
+    requested = PurePosixPath(relative)
+    payload = content.encode("utf-8")
+
+    def same(path):
+        return path.is_file() and path.stat().st_size == len(payload) and path.read_bytes() == payload
+
+    if same(original):
+        return relative, True
+    numbered = re.compile(re.escape(requested.stem) + r"_[0-9]+" + re.escape(requested.suffix))
+    siblings = {entry.name for entry in target(requested.parent.as_posix()).iterdir() if numbered.fullmatch(entry.name)}
+    for name in sorted(siblings):
+        candidate = requested.with_name(name).as_posix()
+        try:
+            if same(target(candidate)):
+                return candidate, True
+        except (OSError, ValueError):
+            continue  # an unreadable revision still occupies its name
+    return alternative_name(relative, lambda rel: PurePosixPath(rel).name in siblings), False

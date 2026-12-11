@@ -12,10 +12,12 @@ from datetime import datetime
 import json
 from pathlib import Path
 import re
+import threading
 
 FILE_NAME = "worklog.jsonl"
 KEEP = 1000           # entries kept once the file grows past MAX_BYTES
 MAX_BYTES = 1_000_000
+_WRITE_LOCK = threading.Lock()  # a turn and its follow-up plan check can finish on different threads
 
 BRAIN_NAMES = {"normal": "Main", "coding": "Coding", "engineering": "Engineering", "deep-vision": "Deep Vision",
                "fast-vision": "Vision", "emergency": "Emergency"}
@@ -52,30 +54,46 @@ class WorkLog:
         self.path = Path(project_dir) / FILE_NAME
 
     def add(self, entry: dict) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, sort_keys=True) + "\n")
-        if self.path.stat().st_size > MAX_BYTES:
-            kept = self.recent(KEEP)
-            tmp = self.path.with_name(FILE_NAME + ".tmp")
-            tmp.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in kept), encoding="utf-8")
-            tmp.replace(self.path)
+        with _WRITE_LOCK:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, sort_keys=True) + "\n")
+            if self.path.stat().st_size > MAX_BYTES:
+                kept = self.recent(KEEP)
+                tmp = self.path.with_name(FILE_NAME + ".tmp")
+                tmp.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in kept), encoding="utf-8")
+                tmp.replace(self.path)
 
     def recent(self, count: int = 5) -> list[dict]:
-        """The last `count` entries, oldest first; a damaged line is skipped."""
-        try:
-            lines = self.path.read_text(encoding="utf-8").splitlines()
-        except OSError:
+        """The last valid entries, oldest first. Read only the tail needed by the workbench."""
+        if count <= 0:
             return []
         entries = []
-        for line in lines[-max(count * 2, count):]:
-            try:
-                entry = json.loads(line.lstrip("\x00"))
-            except ValueError:
-                continue
-            if isinstance(entry, dict):
-                entries.append(entry)
-        return entries[-count:]
+        try:
+            with self.path.open("rb") as handle:
+                end = handle.seek(0, 2)
+                tail = b""
+                while end and len(entries) < count:
+                    length = min(end, 8192)
+                    end -= length
+                    handle.seek(end)
+                    lines = (handle.read(length) + tail).split(b"\n")
+                    tail = lines.pop(0) if end else b""
+                    for line in reversed(lines):
+                        if not line:
+                            continue
+                        try:
+                            entry = json.loads(line.lstrip(b"\x00"))
+                        except ValueError:
+                            continue
+                        if isinstance(entry, dict):
+                            entries.append(entry)
+                            if len(entries) == count:
+                                break
+        except OSError:
+            return []
+        entries.reverse()
+        return entries
 
 
 def entry(*, at: datetime, brains: list[str], asked: str, answer: str, tools: list[dict], files: list[str],

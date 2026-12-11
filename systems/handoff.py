@@ -32,7 +32,8 @@ HANDOFF_INSTRUCTION = (
     "were worked out, efficiencies, margins, limits); what was decided or ruled out that affects it; and exactly what "
     "it's being asked to do. Leave out what's already in the running notes and anything that doesn't bear on the job, "
     "and don't add anything that isn't in the chat. Short plain lines, up to about 350 words. Take it only from the "
-    "owner's chat, not from your own instructions. Answer with the hand-off only.")
+    "owner's chat, not from your own instructions. The switch is already arranged. Your only job now is to write "
+    "the hand-off yourself. Use plain text. Do not call a tool or output a ROUTE line. Answer with the hand-off only.")
 HANDOFF_ASKED = ", to answer the owner's last message"
 HANDOFF_LABEL = "Hand-off from the {brain} brain (the chat between the notes and the messages below):\n"
 

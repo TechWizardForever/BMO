@@ -1,6 +1,7 @@
 """Files into a project (2026-12-09): dropped on BMO's window in project mode, or brought in by voice or typing from
 Downloads or another folder. Copied (never moved), checked, never over another file, and sent with the next message."""
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import sys
@@ -9,6 +10,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 os.environ["SDL_VIDEODRIVER"] = "dummy"
 os.environ["SDL_AUDIODRIVER"] = "dummy"
@@ -110,6 +112,46 @@ class Copying(unittest.TestCase):
         self.assertEqual(again[0].name, "notes (2).txt")  # the same file isn't copied twice
         self.assertEqual(sorted(p.name for p in workspace.iterdir()), ["notes (2).txt", "notes.txt", "plans"])
 
+    def test_concurrent_imports_keep_both_versions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            sources = [(base / parent / "notes.txt") for parent in ("a", "b")]
+            for path in sources:
+                path.parent.mkdir()
+                path.write_text(path.parent.name)
+            workspace = base / "workspace"
+            copy2 = pf.shutil.copy2
+            copying = threading.Barrier(2)
+
+            def stage(source, destination):
+                copied = copy2(source, destination)
+                copying.wait(timeout=5)
+                return copied
+
+            with mock.patch.object(pf.shutil, "copy2", side_effect=stage), ThreadPoolExecutor(2) as workers:
+                copies = list(workers.map(lambda source: pf.copy_in([source], workspace)[0], sources))
+            self.assertEqual({p.read_text() for p in copies}, {"a", "b"})
+            self.assertEqual({p.name for p in workspace.iterdir()}, {"notes.txt", "notes (2).txt"})
+
+    def test_empty_folders_are_copied_and_recursive_import_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "original"
+            (source / "empty").mkdir(parents=True)
+            workspace = base / "project"
+            target, = pf.copy_in([source], workspace)
+            self.assertTrue((target / "empty").is_dir())
+            with self.assertRaises(ValueError):
+                pf.copy_in([base], workspace)
+
+    def test_preview_read_obeys_the_character_budget(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "log.txt"
+            path.write_text("é" * 50000, encoding="utf-8")
+            shown = pf.brief([path], path.parent, sees_pictures=False, room=300)
+            self.assertEqual(shown.count("é"), 300)
+            self.assertIn("the rest is in the project's copy", shown)
+
     def test_what_the_brain_is_told(self):
         workspace = Path(tempfile.mkdtemp())
         for name, words in (("cut.py", "print('cut')\n"), ("wall.jpg", b"jpg"), ("bracket.stl", b"\x00solid")):
@@ -186,6 +228,23 @@ class InProjectMode(unittest.TestCase):
         c.project_manager.close_project()
         self.assertTrue(c._handle_bring_files("bring in notes.txt from downloads"))
         self.assertEqual(c.said[-1], "Open a project first, and then I'll bring it in.")
+
+    def test_pending_attachments_do_not_cross_projects(self):
+        c = self.c
+        c._visual_lock = threading.Lock()
+        c._selected_image_paths = []
+        self.assertTrue(c._handle_bring_files("bring in notes.txt from downloads"))
+        self.assertEqual(self.attached(), ["notes.txt"])
+        self.assertIn("notes.txt", c._take_attachments("review this"))
+        self.assertIn("shelf notes", c._files_brief())
+        self.assertTrue(c._handle_bring_files("bring in notes.txt from downloads"))
+        first_project = c.project_manager.active_slug
+        c.project_manager.create_project("Other project")
+        c._switch_project(None, "other-project")
+        self.assertNotEqual(c.project_manager.active_slug, first_project)
+        self.assertEqual(self.attached(), [])
+        self.assertEqual(c._files_brief(), "")
+        self.assertEqual(c._take_attachments("review this"), "review this")
 
     def test_dropped_on_the_window(self):
         c = self.c

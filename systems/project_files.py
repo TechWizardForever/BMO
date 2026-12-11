@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import threading
 import uuid
 
 from systems.sort_downloads import PARTIAL_TYPES
@@ -24,6 +25,7 @@ FOLDERS = {"downloads": "Downloads", "download": "Downloads", "download folder":
 IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff"}
 TEXT_TYPES = {".txt", ".md", ".py", ".js", ".ts", ".json", ".csv", ".html", ".css", ".c", ".h", ".cpp", ".rs", ".go",
               ".java", ".sh", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".xml", ".scad", ".log", ".sql", ".tsv"}
+_COPY_LOCK = threading.Lock()
 MANY_FILES, MANY_BYTES = 20, 1 << 30  # more than this asks first
 SHOWN_CHARS = 6000  # the most of the attached files' words given to the brain with one message
 
@@ -158,7 +160,7 @@ def _sha256(path: Path) -> str:
 
 def _free_name(path: Path) -> Path:
     stem, suffix, n = path.stem, path.suffix, 2
-    while path.exists():
+    while path.exists() or path.is_symlink():
         path = path.with_name(f"{stem} ({n}){suffix}")
         n += 1
     return path
@@ -167,9 +169,9 @@ def _free_name(path: Path) -> Path:
 def _same_already_there(source: Path, destination: Path) -> Path | None:
     """`destination`, or one of its numbered names ("notes (2).txt"), when it holds the same file as `source`."""
     size, digest = source.stat().st_size, None
-    candidates = [destination] + sorted(destination.parent.glob(f"{glob_escape(destination.stem)} (*){destination.suffix}"))
+    candidates = [destination] + sorted(destination.parent.glob(f"{glob_escape(destination.stem)} (*){glob_escape(destination.suffix)}"))
     for there in candidates:
-        if there.is_file() and there.stat().st_size == size:
+        if not there.is_symlink() and there.is_file() and there.stat().st_size == size:
             digest = digest or _sha256(source)
             if _sha256(there) == digest:
                 return there
@@ -182,20 +184,27 @@ def glob_escape(text: str) -> str:
 
 def _copy_file(source: Path, destination: Path) -> Path:
     """`source` into `destination`, checked; the one already there when it's the same file. Where it is now."""
+    first_free = _free_name(destination)
     there = _same_already_there(source, destination) if destination.parent.is_dir() else None
     if there is not None:
         return there
-    destination = _free_name(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     partial = destination.with_name(destination.name + f".bemo-partial-{uuid.uuid4().hex}")
     try:
         shutil.copy2(source, partial)
         if _sha256(source) != _sha256(partial):
             raise OSError(f"the copy of {source.name} didn't match the original")
-        os.replace(partial, destination)
+        # Another drop worker may publish the same name while this copy is being verified.
+        with _COPY_LOCK:
+            if first_free.exists() or first_free.is_symlink():
+                there = _same_already_there(source, destination)
+                if there is not None:
+                    return there
+                first_free = _free_name(destination)
+            os.replace(partial, first_free)
+            return first_free
     finally:
         partial.unlink(missing_ok=True)
-    return destination
 
 
 def copy_in(sources: list[Path], workspace: Path) -> list[Path]:
@@ -204,13 +213,21 @@ def copy_in(sources: list[Path], workspace: Path) -> list[Path]:
     for source in sources:
         source = Path(source)
         if source.is_dir():
+            if workspace.resolve().is_relative_to(source.resolve()):
+                raise ValueError("The destination project is inside the folder being imported")
             target = workspace / source.name
-            if target.exists() and not target.is_dir():
+            if target.is_symlink() or (target.exists() and not target.is_dir()):
                 target = _free_name(target)
-            for item in sorted(source.rglob("*")):
-                if item.is_file() and not item.is_symlink() and not any(part.startswith(".")
-                                                                        for part in item.relative_to(source).parts):
-                    _copy_file(item, target / item.relative_to(source))
+            for directory, dirs, files in os.walk(source):
+                dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(directory) / d).is_symlink()]
+                into = target / Path(directory).relative_to(source)
+                if into.is_symlink():
+                    raise ValueError("A destination folder is a symbolic link")
+                into.mkdir(parents=True, exist_ok=True)
+                for name in sorted(files):
+                    item = Path(directory) / name
+                    if not name.startswith(".") and not item.is_symlink() and item.is_file():
+                        _copy_file(item, into / name)
             placed.append(target)
         elif source.is_file():
             placed.append(_copy_file(source, workspace / source.name))
@@ -247,7 +264,8 @@ def brief(paths: list[Path], workspace: Path, *, sees_pictures: bool, room: int 
         words = ""
         if kind in TEXT_TYPES and room > 200:
             try:
-                words = path.read_text(encoding="utf-8")
+                with path.open(encoding="utf-8") as handle:
+                    words = handle.read(room + 1)  # one extra character tells us whether to mark a cut
             except (OSError, UnicodeDecodeError):
                 words = ""
         if not words:

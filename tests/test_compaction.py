@@ -190,11 +190,31 @@ class InProjectMode(unittest.TestCase):
             self.c._record_message("user", f"question {n} " + "q" * size)
             self.c._record_message("assistant", f"answer {n} " + "a" * size)
 
+    def test_partial_fold_stream_cannot_replace_notes(self):
+        c = self.c
+        del c._fold
+        response = mock.MagicMock(status=200)
+        partial = b'{"message":{"content":"partial notes"}}'
+        with mock.patch("systems.chat.http.client.HTTPConnection") as connection:
+            connection.return_value.getresponse.return_value = response
+            response.__iter__.side_effect = lambda: iter([partial])
+            self.assertEqual(c._fold([], threading.Event()), "")
+            response.__iter__.side_effect = lambda: iter([partial, b'{"done":true,"done_reason":"stop"}'])
+            self.assertEqual(c._fold([], threading.Event()), "partial notes")
+
+    def test_cached_fold_checks_for_a_gap_after_row_200(self):
+        c = self.c
+        c.chat_history_ids = list(range(1, 201)) + [202]
+        c.chat_history = [{"role": "assistant", "content": "a"} for _ in c.chat_history_ids]
+        c.memory_store.messages_after = lambda through, limit, **kw: [{"id": i} for i in range(1, min(202, limit)+1)]
+        self.assertIsNone(c._fold_after_chat("garage-shelf", threading.Event(), 202, None))
+        self.assertFalse(c.folds)
+
     def test_the_fold_is_read_with_the_last_answers_tools(self):
         # They come first in what the brain reads; without them the fold would read the whole chat again (2026-12-10).
         tools = [{"type": "function", "function": {"name": "request_local_tools", "parameters": {}}}]
         self.talk(10)
-        self.c._last_round = {"messages": [], "tools": tools, "reply": "answer 9"}
+        self.c._project_read_tools = {"normal": tools}
         self.assertEqual(self.c._compact("garage-shelf", threading.Event()), "folded")
         self.assertEqual(self.c.fold_tools, tools)
 
@@ -422,6 +442,39 @@ class InProjectMode(unittest.TestCase):
         self.assertIn(Chat.COMPACT_ON_CLOSE_DONE, c.said)
         self.assertEqual(len(c.chat_history), config.CLOSE_KEEP_MESSAGES)  # all but the last exchange folded
         self.assertFalse(c.library_view.active)
+
+    def test_two_long_exchanges_compact_on_close(self):
+        c = self.c
+        self.talk(2, size=3500)
+        c._compact_before_closing()
+        self.assertIn(Chat.COMPACT_ON_CLOSE_DONE, c.said)
+        self.assertEqual(len(c.chat_history), config.CLOSE_KEEP_MESSAGES)
+
+    def test_failed_fold_after_code_tidy_is_retried_on_reopen(self):
+        c = self.c
+        self.talk(2, size=3500)
+        c.chat_history[1]["content"] = "```python\n" + "code\n" * 800 + "```"
+        c._fold = lambda *args, **kw: ""
+        c._compact_before_closing()
+        self.assertIn(Chat.COMPACT_ON_CLOSE_FAILED, c.said)
+        c._project_changed()
+        self.assertTrue(c._open_tidy_due())
+
+    def test_failed_measured_close_is_retried_even_if_estimate_is_small(self):
+        c = self.c
+        self.counted_big()
+        self.assertLess(c._estimated_project_tokens(), c._close_compact_tokens())
+        with mock.patch.object(c, "_fold", return_value=""):
+            c._compact_before_closing()
+        self.assertIn(Chat.COMPACT_ON_CLOSE_FAILED, c.said)
+        del c._handoff_cache  # reopen with only the state on disk
+        c._project_changed()
+        self.assertTrue(c._open_tidy_due())
+        c._tidy_up_on_open()
+        self.assertIn(Chat.COMPACT_DONE, c.said)
+        self.assertNotIn("close_tidy_pending", c._handoff_data())
+        c._project_changed()
+        self.assertFalse(c._open_tidy_due())
 
     def test_a_small_chat_closes_at_once(self):
         c = self.c
@@ -798,6 +851,29 @@ class Condensing(unittest.TestCase):
         # Opened again later: the brains get the condensed answer back.
         c._project_changed()
         self.assertIn("Measure the wall (80 times).", [m["content"] for m in c.chat_history])
+
+    def test_corrected_answer_is_never_condensed_from_an_earlier_draft(self):
+        c = self.c
+        shared = "The original plan used the following measurements. " * 35
+        self.last_round(shared + "Use 21 mm.")
+        final = shared + "Use 42 mm."
+        c._record_message("user", "What spacer do we use?")
+        c._record_message("assistant", final)
+        c._condense_newest(final)
+        self.assertFalse(c.fold_requests)
+        self.assertEqual(c.chat_history[-1]["content"], final)
+
+    def test_very_long_verified_answer_can_still_be_condensed(self):
+        c = self.c
+        answer = "Check the spacer. " * 1100 + "The final dimension is 42 mm."
+        self.last_round(answer)
+        c._record_message("user", "What spacer do we use?")
+        c._record_message("assistant", answer)
+        self.assertNotEqual(c.chat_history[-1]["content"], answer)
+        c._fold = lambda *args, **kwargs: "<think>scratch text</think>42 mm spacer."
+        c._condense_newest(answer)
+        c._condense_thread.join(5)
+        self.assertEqual(c.chat_history[-1]["content"], "42 mm spacer.")
 
     def test_the_owner_stops_it(self):
         c = self.c

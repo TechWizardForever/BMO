@@ -14,6 +14,7 @@ import textwrap
 import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
@@ -79,6 +80,12 @@ FAKE_SERVER = textwrap.dedent('''
                     send({"choices": [{"delta": {"content": word}, "finish_reason": None}]})
                     if "slow" in text:
                         time.sleep(0.5)
+            if text == "interrupted response":
+                return
+            if text == "error event":
+                send({"error": {"message": "backend error"}})
+                self.wfile.write(b"data: [DONE]\\n\\n")
+                return
             send({"choices": [{"delta": {}, "finish_reason": "stop"}], "timings": timings})
             send({"choices": [], "usage": usage})
             self.wfile.write(b"data: [DONE]\\n\\n")
@@ -220,8 +227,20 @@ class AsOllama(Harness):
         self.assertTrue(final.done)
         self.assertEqual((final.prompt_eval_count, final.eval_count, final.done_reason), (1234, 3, "stop"))
         self.assertEqual(final.prompt_eval_duration, 500_000_000)
-        sent = self.requests()[-1]["chat"]
+        self.assertGreater(final.load_duration, 0)
+        warm = self.client.chat(model="qwen3-main:30b", stream=False,
+                                messages=[{"role": "user", "content": "hi again"}])
+        self.assertEqual(warm.load_duration, 0)
+        sent = self.requests()[0]["chat"]
         self.assertEqual((sent["max_tokens"], sent["top_k"], sent["top_p"]), (20, 20, 0.8))  # Ollama's defaults
+
+    def test_incomplete_upstream_response_does_not_finish_or_save_a_reading(self):
+        for prompt in ("interrupted response", "error event"):
+            with self.subTest(prompt=prompt), self.assertRaises(ollama.ResponseError):
+                list(self.client.chat(model="qwen3-main:30b", stream=True,
+                                      messages=[{"role": "user", "content": prompt}]))
+        self.client.chat(model="qwen3-main:30b", messages=[], keep_alive=0)
+        self.assertFalse([r for r in self.requests() if r.get("slot") == "save"])
 
     def test_tool_calls_both_ways(self):
         tools = [{"type": "function", "function": {"name": "read_project_file", "parameters": {"type": "object"}}}]
@@ -276,6 +295,48 @@ class AsOllama(Harness):
         self.assertEqual(len(saves), 1)
         meta = __import__("json").loads((self.saved / (saves[0]["filename"] + ".json")).read_text())
         self.assertEqual(len(meta["chain"]), 4)  # the chat as it last was, not the warm-up
+
+    def test_returning_to_a_project_on_the_loaded_brain_restores_its_longer_prefix(self):
+        self.engine.saved_per_brain = 1  # saving the second mustn't evict the first before restoring it
+        model = "qwen3-main:30b"
+        first = [{"role": "system", "content": "BMO"}, {"role": "user", "content": "first project"}]
+        other = [first[0], {"role": "user", "content": "other project"}]
+        for messages in [first, other, first + [{"role": "assistant", "content": "hello"},
+                                               {"role": "user", "content": "continue"}]]:
+            self.client.chat(model=model, messages=messages, stream=False)
+        slots = [r for r in self.requests() if r.get("slot")]
+        self.assertEqual([r["slot"] for r in slots], ["save", "save", "restore"])
+        self.assertEqual(slots[-1]["filename"], slots[0]["filename"])
+        self.assertEqual(len(list(self.saved.glob("*.bin"))), 1)
+
+    def test_ollama_must_finish_unloading_before_either_backend_answers(self):
+        FakeOllama.loaded = ["previous:30b"]
+        with mock.patch.object(self.engine, "ollama_loaded", return_value=FakeOllama.loaded), \
+                mock.patch.object(engine.time, "monotonic", side_effect=[0, 60]):
+            with self.assertRaises(engine.EngineUnavailable):
+                self.engine.ensure("qwen3-main:30b")
+        self.assertIsNone(self.engine.loaded)
+        with mock.patch.object(self.engine, "_unload_ollama", side_effect=engine.EngineUnavailable("still loaded")):
+            with self.assertRaises(ollama.ResponseError) as caught:
+                self.client.chat(model="qwen3-main:30b", messages=[{"role": "user", "content": "hello"}])
+            self.assertEqual(caught.exception.status_code, 503)
+        self.assertFalse([r for r in FakeOllama.seen if r[1] == "/api/chat"])
+
+    def test_ollama_owns_the_slot_until_its_reply_finishes(self):
+        started = threading.Event()
+        finished = threading.Event()
+        def load_main():
+            started.set()
+            self.engine.ensure("qwen3-main:30b")
+            finished.set()
+        with self.engine.ollama_turn("other:30b"):
+            thread = threading.Thread(target=load_main)
+            thread.start()
+            self.assertTrue(started.wait(5))
+            self.assertFalse(finished.wait(.05))
+            self.assertIsNone(self.engine.loaded)
+        thread.join(5)
+        self.assertTrue(finished.is_set())
 
     def test_only_a_few_saved_chats_per_brain(self):
         for n in range(4):

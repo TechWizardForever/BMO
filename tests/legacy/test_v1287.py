@@ -106,6 +106,7 @@ class TestTurns(unittest.TestCase):
         obj.active_profile_name='normal'
         obj.active_model='qwen3-main:30b'
         obj._runtime_response_class=mode
+        obj._project_mode=lambda:False
         obj._mark_project_read=lambda:None  # no project here (2026-12-10)
         obj.chat_history=[]
         obj.stop_event=threading.Event()

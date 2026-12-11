@@ -78,11 +78,14 @@ class InAProject(unittest.TestCase):
 
     def test_the_leaving_brain_writes_it_and_the_new_one_reads_it(self):
         c = self.c
+        tools = [{"type": "function", "function": {"name": "get_project_facts"}}]
+        c._project_read_tools = {"normal": tools}
         self.assertTrue(c._write_handoff("coding"))
         self.assertIn("Getting the Coding brain up to speed.", c.said)
         messages, kw = c.fold_requests[-1]
         self.assertIn("The Coding brain is taking over this project now.", messages[-1]["content"])
         self.assertEqual(kw["num_predict"], int(config.HANDOFF_NUM_PREDICT))
+        self.assertEqual(kw["tools"], tools)
         stored = handoff.load(c.project_manager.project_dir("shed-solar"))["brains"]["coding"]
         self.assertEqual(stored["text"], "Battery: 600 Ah.")
         self.assertEqual(stored["from"], "normal")
@@ -105,6 +108,38 @@ class InAProject(unittest.TestCase):
         self.assertFalse(any(t.startswith("question 0") for t in chat_part))  # the start it never read
         self.assertTrue(chat_part[0].startswith("question 6"))
         self.assertEqual(chat_part[-1], "Write the sizing script.")
+
+    def test_cancelled_handoff_never_updates_the_target_view(self):
+        c = self.c
+        c.cancel_turn_event = threading.Event()
+
+        def cancel_fold(messages, cancel, **kwargs):
+            self.assertIs(cancel, c.cancel_turn_event)
+            cancel.set()
+            return "Incomplete."
+
+        c._fold = cancel_fold
+        self.assertFalse(c._write_handoff("coding"))
+        c.active_profile_name = "coding"
+        self.assertIsNone(c._handoff_view())
+
+    def test_warmup_uses_the_handoff_and_keeps_a_pending_question(self):
+        c = self.c
+        c._write_handoff("coding")
+        c.active_profile_name = "coding"
+        del c._ollama_messages, c._warm_runtime_prompt
+        c.conversation_summary, c._selected_image_paths = "", []
+        c.task_ledger = mock.Mock(prompt_context=lambda **kw: "")
+        c._record_message("user", "Write the sizing script.")
+        with mock.patch.object(config, "RUNTIME_WARM_ACTIVE_PROMPT_ON_START", True), \
+                mock.patch("systems.chat.ollama.chat") as send:
+            c._warm_runtime_prompt()
+        messages = send.call_args.kwargs["messages"]
+        contents = [m["content"] for m in messages if m["role"] != "system"]
+        self.assertTrue(contents[0].startswith("question 6"))
+        self.assertIn("Write the sizing script.", contents)
+        self.assertIn("Startup readiness probe", contents[-1])
+        self.assertEqual(c.chat_history[-1]["content"], "Write the sizing script.")
 
     def test_the_notes_are_never_folded_from_a_handoff(self):
         c = self.c

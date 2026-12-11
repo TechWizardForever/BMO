@@ -92,7 +92,7 @@ class BaseHarness(ChatUnderTest):
     def _project_tool_schemas(self):return []
     def _apply_project_classification(self,q):return None
     def _record_message(self,role,content):pass
-    def _condense_newest(self):pass  # per-message condensing (2026-12-10), tested in test_compaction
+    def _condense_newest(self, final_reply=None):pass  # per-message condensing (2026-12-10), tested in test_compaction
     def _set_live_assistant_text(self,content):pass
     def speak(self,*args,**kw):pass
     def _coding_spoken_text(self,text):return 'Coding done.'
@@ -243,7 +243,7 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(said[-1],'The Engineering brain would do this better. Pick it in the brain menu, or say use '
                                   'the engineering brain.')
     def test_missing_model_switch_fails_without_fake_success(self):
-        self.c._switch_profile=lambda profile:(False,'Could not load specialist')
+        self.c._switch_profile=lambda profile, **kwargs:(False,'Could not load specialist')
         self.c.respond('Calculate the shaft torque')
         self.assertEqual(self.c.task_ledger.complete_calls,[])
 

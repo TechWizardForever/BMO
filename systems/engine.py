@@ -16,6 +16,7 @@ chat is saved to disk when it unloads and put back when it loads again (0.3 s in
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import http.client
@@ -203,6 +204,10 @@ class EngineError(RuntimeError):
     pass
 
 
+class EngineUnavailable(EngineError):
+    """Neither backend may start an inference request at this time."""
+
+
 class _Loaded:
     def __init__(self, model: str, spec: dict, ctx: int, port: int, proc: subprocess.Popen, files: dict,
                  load_seconds: float):
@@ -311,22 +316,32 @@ class Engine:
         finally:
             conn.close()
 
-    def ollama_loaded(self) -> list[str]:
+    def ollama_loaded(self, *, required: bool = False) -> list[str]:
         try:
             return [m.get("name") or m.get("model") for m in self._ollama_json("GET", "/api/ps").get("models", [])]
-        except Exception:
+        except Exception as exc:
+            if required:
+                raise EngineUnavailable("Could not verify that Ollama finished unloading the previous brain.") from exc
             return []
 
-    def _unload_ollama(self) -> None:
-        """One big brain in memory at a time: Ollama's goes before one loads here."""
-        names = self.ollama_loaded()
+    def _unload_ollama(self, keep: str | None = None) -> None:
+        """Free other Ollama models before either backend starts a new one."""
+        def other_models(*, required=False):
+            return [name for name in self.ollama_loaded(required=required) if name and
+                    (keep is None or name.removesuffix(":latest") != keep.removesuffix(":latest"))]
+
+        names = other_models()
+        if not names:
+            return
         for name in names:
             try:
                 self._ollama_json("POST", "/api/generate", {"model": name, "keep_alive": 0})
             except Exception:
                 LOG.warning("Could not ask Ollama to unload %s", name)
         deadline = time.monotonic() + 30
-        while names and self.ollama_loaded() and time.monotonic() < deadline:
+        while other_models(required=True):
+            if time.monotonic() >= deadline:
+                raise EngineUnavailable("Ollama is still unloading the previous brain.")
             time.sleep(0.25)
 
     # ---- loading and unloading --------------------------------------------------------------------------------
@@ -336,12 +351,11 @@ class Engine:
         if spec is None:
             raise EngineError(f"{model} doesn't run here")
         want = max(int(spec.get("ctx") or 0), int(ctx or 0), 2048)
-        with self.lock:
+        with self.idle:
+            self._wait_idle()
             current = self.loaded
             if current and current.model == model and current.ctx >= want and current.proc.poll() is None:
                 return current
-            while self.busy:
-                self.idle.wait(timeout=5)
             if self.loaded:
                 self._unload_locked("another brain" if self.loaded.model != model else "more room")
             self._unload_ollama()
@@ -394,27 +408,28 @@ class Engine:
                 proc.wait(timeout=10)
 
     def unload(self, model: str | None = None, reason: str = "asked") -> bool:
-        with self.lock:
+        with self.idle:
+            self._wait_idle()
             if not self.loaded or (model and self.loaded.model != model):
                 return False
-            while self.busy:
-                self.idle.wait(timeout=5)
-            if self.loaded:
-                self._unload_locked(reason)
+            self._unload_locked(reason)
             return True
 
     def _unload_locked(self, reason: str) -> None:
-        loaded, self.loaded = self.loaded, None
+        loaded = self.loaded
         if loaded is None:
             return
-        if loaded.proc.poll() is None and loaded.chain:
+        if not self.busy and loaded.proc.poll() is None and loaded.chain:
             self._save(loaded)
+            self._prune(loaded.model)
         self._kill(loaded.proc)
+        self.loaded = None
         LOG.info("ENGINE unloaded %s (%s)", loaded.model, reason)
 
     def close(self) -> None:
         self._stop.set()
-        with self.lock:
+        with self.idle:
+            self.idle.notify_all()
             if self.loaded:
                 self._unload_locked("BMO stopped")
 
@@ -451,7 +466,6 @@ class Engine:
         except Exception as exc:
             LOG.warning("ENGINE couldn't save %s's read chat: %s", loaded.model, type(exc).__name__)
             return
-        self._prune(loaded.model)
 
     def _saved(self, model: str) -> list[tuple[Path, dict]]:
         found = []
@@ -460,14 +474,18 @@ class Engine:
                 meta = json.loads(side.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if meta.get("model") == model and side.with_suffix("").exists():
+            if (isinstance(meta, dict) and meta.get("model") == model and isinstance(meta.get("chain"), list)
+                    and isinstance(meta.get("saved_at"), str) and side.with_suffix("").is_file()):
                 found.append((side.with_suffix(""), meta))
         return sorted(found, key=lambda item: item[1].get("saved_at", ""), reverse=True)
 
     def _prune(self, model: str) -> None:
         """Only the newest few saved chats per brain are kept (they're BMO's own working files, 0.05 MB a token)."""
-        for path, _meta in self._saved(model)[self.saved_per_brain:]:
-            self._remove_saved(path)
+        try:
+            for path, _meta in self._saved(model)[self.saved_per_brain:]:
+                self._remove_saved(path)
+        except OSError as exc:
+            LOG.warning("ENGINE couldn't prune %s's saved chats: %s", model, type(exc).__name__)
 
     @staticmethod
     def _remove_saved(path: Path) -> None:
@@ -479,8 +497,8 @@ class Engine:
             except FileNotFoundError:
                 pass
 
-    def _restore(self, loaded: _Loaded, chain: list[str]) -> None:
-        best, best_n = None, 0
+    def _restore(self, loaded: _Loaded, chain: list[str], live_prefix: int = 0) -> None:
+        best, best_n = None, live_prefix
         for path, meta in self._saved(loaded.model):
             n = _common(chain, meta.get("chain") or [])
             if n > best_n:
@@ -501,27 +519,55 @@ class Engine:
         try:
             conn.request(method, path, body=json.dumps(body) if body is not None else None,
                          headers={"Content-Type": "application/json"})
-            return json.loads(conn.getresponse().read() or b"{}")
+            response = conn.getresponse()
+            if response.status >= 400:
+                raise EngineError(f"slot request failed ({response.status})")
+            return json.loads(response.read() or b"{}")
         finally:
             conn.close()
 
     # ---- a request --------------------------------------------------------------------------------------------
+    def _wait_idle(self) -> None:
+        self.idle.wait_for(lambda: not self.busy or self._stop.is_set())
+        if self._stop.is_set():
+            raise EngineUnavailable("BMO's engine is stopping.")
+
+    @contextmanager
+    def ollama_turn(self, model: str, *, unload_only: bool = False):
+        """Hold the same reservation as an ik request while Ollama answers or unloads."""
+        with self.idle:
+            self._wait_idle()
+            if not unload_only:
+                self._unload_locked("an Ollama brain")
+                self._unload_ollama(keep=model)
+            self.busy += 1
+        try:
+            yield
+        finally:
+            with self.idle:
+                self.busy -= 1
+                self.idle.notify_all()
+
     def begin(self, model: str, body: dict) -> _Loaded:
         """The brain ready for this request (loaded, its saved chat put back if it just loaded), counted as busy."""
         ctx = int((body.get("options") or {}).get("num_ctx") or 0)
-        loaded = self.ensure(model, ctx)
-        with self.lock:
-            self.busy += 1
         chain = chain_of(body)
-        if loaded.fresh:
-            loaded.fresh = False
-            self._restore(loaded, chain)
-        elif (loaded.chain and loaded.tokens >= int(getattr(config, "ENGINE_SAVE_MIN_TOKENS", 256))
-              and _common(chain, loaded.chain) < len(loaded.chain)):
-            # Something else (a warm-up, a tidy-up's slice, another chat) is about to take the brain's place in it: the
-            # chat it holds is saved first, so it can come back after an unload (2026-12-10: the Supervisor's standby
-            # warm-up left only itself to save). A chat that carries on shares its whole start, and isn't saved.
-            self._save(loaded)
+        # The server has one slot. Saving or restoring it must wait for the previous request to finish.
+        with self.idle:
+            loaded = self.ensure(model, ctx)
+            shared = _common(chain, loaded.chain)
+            if loaded.fresh:
+                self._restore(loaded, chain)
+                loaded.fresh = False
+            elif shared < len(loaded.chain):
+                if loaded.tokens >= int(config.ENGINE_SAVE_MIN_TOKENS):
+                    self._save(loaded)
+                # Coming back to another project or from a short probe on the same brain.
+                # Keep the live slot whenever it already matches at least as far.
+                self._restore(loaded, chain, live_prefix=shared)
+                # The saved project we came back for may be the oldest one at the eviction boundary.
+                self._prune(model)
+            self.busy += 1
         return loaded
 
     def end(self, loaded: _Loaded, body: dict, completed: bool, tokens: int = 0) -> None:
@@ -531,6 +577,9 @@ class Engine:
             if completed:
                 loaded.chain = chain_of(body)
                 loaded.tokens = int(tokens or 0)
+            else:
+                # An interrupted decode may already have replaced the slot with part of a different prompt.
+                loaded.chain, loaded.tokens, loaded.fresh = [], 0, True
             loaded.expires_at = None if keep < 0 else time.monotonic() + keep
             self.idle.notify_all()
 
@@ -600,6 +649,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._post()
         except (BrokenPipeError, ConnectionResetError):
             return None
+        except EngineUnavailable as exc:
+            return self._send_json({"error": str(exc)}, 503)
         except Exception as exc:  # an error answer, never a dropped connection (and never the request's words)
             LOG.exception("ENGINE request failed: %s", type(exc).__name__)
             try:
@@ -617,9 +668,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             body = {}
         model = body.get("model") or body.get("name")
         if path in ("/api/chat", "/api/generate", "/api/show") and self.engine.managed(model) is None:
-            if path != "/api/show":
-                self.engine.unload(reason="an Ollama brain")  # one big brain in memory at a time
-            return self._proxy("POST", raw)
+            if path == "/api/show":
+                return self._proxy("POST", raw)
+            unload_only = (not any(body.get(key) for key in ("messages", "prompt", "images"))
+                           and keep_alive_seconds(body.get("keep_alive"), self.engine.default_keep_alive) == 0)
+            with self.engine.ollama_turn(model, unload_only=unload_only):
+                return self._proxy("POST", raw)
         if path == "/api/show":
             return self._show(model)
         if path == "/api/chat":
@@ -692,18 +746,20 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         started = time.monotonic()
         try:
             loaded = engine.begin(model, body)
+        except EngineUnavailable:
+            raise
         except EngineError as exc:
             LOG.warning("ENGINE %s", exc)
             if not (engine.managed(model) or {}).get("files"):  # Ollama has this brain too: it answers instead
                 LOG.warning("ENGINE %s goes to Ollama this time", model)
-                return self._proxy("POST", json.dumps(dict(body, model=model)).encode())
+                with engine.ollama_turn(model):
+                    return self._proxy("POST", json.dumps(dict(body, model=model)).encode())
             return self._send_json({"error": str(exc)}, 500)
-        load_seconds = loaded.load_seconds if time.monotonic() - loaded.loaded_at < 2 else 0.0
-        spec_flags = loaded.spec.get("request", {})
-        upstream = to_openai_body(body, loaded.files["defaults"], spec_flags)
+        load_seconds = loaded.load_seconds if loaded.loaded_at >= started else 0.0
         completed, tokens = False, 0
         conn = http.client.HTTPConnection("127.0.0.1", loaded.port, timeout=3600)
         try:
+            upstream = to_openai_body(body, loaded.files["defaults"], loaded.spec.get("request", {}))
             conn.request("POST", "/v1/chat/completions", body=json.dumps(upstream),
                          headers={"Content-Type": "application/json"})
             response = conn.getresponse()
@@ -749,12 +805,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                           load_seconds))
         return out
 
-    def _relay_stream(self, model, response, started, load_seconds, generate) -> bool:
+    def _relay_stream(self, model, response, started, load_seconds, generate) -> tuple[bool, int]:
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
         self.end_headers()
         calls: dict[int, dict] = {}
         usage, timings, finish = {}, {}, None
+        ended = False
 
         def emit(data: dict) -> None:
             self.wfile.write((json.dumps(data) + "\n").encode())
@@ -766,11 +823,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 continue
             line = line[5:].strip()
             if line == "[DONE]":
+                ended = True
                 break
             try:
                 chunk = json.loads(line)
             except ValueError:
                 continue
+            if chunk.get("error"):
+                emit({"error": "The brain stopped before finishing its response."})
+                return False, 0
             usage = chunk.get("usage") or usage
             timings = chunk.get("timings") or timings
             for choice in chunk.get("choices") or []:
@@ -785,6 +846,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     slot["name"] = slot["name"] or function.get("name") or ""
                     slot["arguments"] += function.get("arguments") or ""
                 finish = choice.get("finish_reason") or finish
+        if not (ended or finish):
+            emit({"error": "The brain stopped before finishing its response."})
+            return False, 0
         if calls:
             emit({"model": model, "created_at": _now(), "done": False, **self._message(
                 "", calls=_tool_calls_out([{"function": calls[k]} for k in sorted(calls)]), generate=generate)})

@@ -55,7 +55,7 @@ def bare_chat(model="qwen3-coder:30b"):
     chat.chat_history = []
     chat.active_profile_name = "coding"
     chat._tool_schemas_for_active_profile = lambda text: []
-    chat._ollama_messages = lambda text, tool_schema_chars=0: [{"role": "user", "content": text}]
+    chat._ollama_messages = lambda text, **kwargs: [{"role": "user", "content": text}]
     chat._ollama_options = lambda: {"num_ctx": 8192}
     chat._keep_alive = lambda: "10m"
     return chat
@@ -90,6 +90,17 @@ class SwapStopsWarmupTests(unittest.TestCase):
         self.assertIsNotNone(chat._background_warmup)
         chat._background_warmup = None
         self.assertFalse(chat._stop_background_warmup(keep_model="qwen3-main:30b"))
+
+    def test_a_new_warmup_releases_the_old_connection_first(self):
+        first, second = SlowOllama(), SlowOllama(answer={"done": True})
+        chat = bare_chat()
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": f"127.0.0.1:{first.port}"}):
+            chat._warm_runtime_prompt(background=True)
+            self.assertTrue(wait_for(lambda: first.body))
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": f"127.0.0.1:{second.port}"}):
+            chat._warm_runtime_prompt(background=True)
+            self.assertTrue(first.closed.wait(2))
+            self.assertTrue(wait_for(lambda: second.body and chat._background_warmup is None))
 
     def test_a_finished_warmup_clears_itself(self):
         ollama = SlowOllama(answer={"prompt_eval_duration": 2e9, "prompt_eval_count": 700, "done": True})

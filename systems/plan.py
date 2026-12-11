@@ -29,7 +29,7 @@ FILE_NAME = "PLAN.md"
 APPROVAL_FILE = "plan-approval.json"  # in the project's folder, beside worklog.jsonl
 BRAINS = ("Main", "Coding", "Engineering", "Deep Vision", "Vision")
 BRAIN_PROFILES = {"Main": "normal", "Coding": "coding", "Engineering": "engineering", "Deep Vision": "deep-vision",
-                  "Vision": "fast-vision"}
+                  "Vision": "deep-vision"}
 STATUS = {" ": "todo", "x": "done", "X": "done", "-": "skipped", "~": "working"}
 MARK = {"todo": " ", "done": "x", "skipped": "-", "working": "~"}
 
@@ -74,8 +74,12 @@ def load(workspace: Path) -> Plan | None:
     path = path_for(workspace)
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except (OSError, UnicodeError):
         return None
+    return _parse(path, lines)
+
+
+def _parse(path: Path, lines: list[str]) -> Plan:
     plan = Plan(path)
     section = ""
     for n, line in enumerate(lines):
@@ -122,49 +126,56 @@ def write_new(workspace: Path, goal: str, steps: list[tuple[str, str]], today: d
     return path
 
 
-def _rewrite_line(plan: Plan, line_number: int, new_line: str | None, insert_after: bool = False) -> None:
-    lines = plan.path.read_text(encoding="utf-8").splitlines()
-    if insert_after:
-        lines.insert(line_number + 1, new_line)
-    else:
-        lines[line_number] = new_line
-    tmp = plan.path.with_name(FILE_NAME + ".tmp")
+def _save_lines(path: Path, lines: list[str]) -> None:
+    tmp = path.with_name(FILE_NAME + ".tmp")
     tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    tmp.replace(plan.path)
+    tmp.replace(path)
 
 
 def set_status(plan: Plan, number: int, status: str, note: str = "") -> Step | None:
-    """Tick a step off (or skip, reopen, start it), changing only its [ ] and, with `note`, what's in brackets."""
+    """Update the same step even if the owner has inserted lines during a model switch."""
     step = plan.step(number)
     if step is None:
         return None
-    line = plan.path.read_text(encoding="utf-8").splitlines()[step.line]
+    try:
+        lines = plan.path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    current = _parse(plan.path, lines)
+    target = current.step(number)
+    if (current.goal != plan.goal or target is None or target.text != step.text
+            or target.brain != step.brain or target.status != step.status):
+        return None
+    line = lines[target.line]
     found = _STEP.match(line)
-    head = f"{found.group('indent')}{found.group('number')}. [{MARK[status]}] {found.group('text').strip()}"
-    if found.group("brain"):
-        head += f" - {found.group('brain')}"
-    if note:
-        head += f" ({note})"
-    elif found.group("note") and status != "todo":
-        head += found.group("note")
-    _rewrite_line(plan, step.line, head)
+    # Retain the owner's spacing, separators and indentation.
+    line = line[:found.start("mark")] + MARK[status] + line[found.end("mark"):]
+    if note or status == "todo":
+        if found.group("note"):
+            line = line[:found.start("note")]
+        if note:
+            line = f"{line.rstrip()} ({note})"
+    lines[target.line] = line
+    _save_lines(plan.path, lines)
     step.status = status
     return step
 
 
 def add_step(plan: Plan, text: str, brain: str = "Main") -> int:
-    """A new step after the last one; its number."""
-    number = max((s.number for s in plan.steps), default=0) + 1
+    """Append to the steps currently on disk, creating the section for a handwritten plan."""
+    lines = plan.path.read_text(encoding="utf-8").splitlines()
+    current = _parse(plan.path, lines)
+    number = max((s.number for s in current.steps), default=0) + 1
     new = f"{number}. [ ] {text.strip().rstrip('.')} - {brain if brain in BRAINS else 'Main'}"
-    if plan.steps:
-        _rewrite_line(plan, plan.steps[-1].line, new, insert_after=True)
+    if current.steps:
+        at = current.steps[-1].line
     else:
-        lines = plan.path.read_text(encoding="utf-8").splitlines()
         at = next((i for i, line in enumerate(lines) if re.match(r"^\s*#+\s*steps\b", line, re.I)), None)
         if at is None:
-            lines += ["", "## Steps"]
+            lines.extend(["", "## Steps"])
             at = len(lines) - 1
-        _rewrite_line(plan, at, new, insert_after=True)
+    lines.insert(at + 1, new)
+    _save_lines(plan.path, lines)
     return number
 
 
