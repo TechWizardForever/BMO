@@ -39,6 +39,15 @@ class BrainPicked(Typed):
         return picked
 
 
+class ProjectAction(Typed):
+    """A workbench control queued for the chat thread with its project ID."""
+
+    def __new__(cls, action, slug):
+        picked = super().__new__(cls, action)
+        picked.action, picked.slug = action, slug
+        return picked
+
+
 class DropHint(Typed):
     """A file dropped on BMO's window outside project mode (2026-12-09): he says how, when he's listening again."""
 
@@ -64,6 +73,9 @@ class TypingBox:
         self._history: list[str] = []
         self._recall = None  # where Up / Down are in the history
         self._draft = ""  # what was in the box before Up
+        # Completions (2026-12-12): callable(text, history) -> the whole line it
+        # likely becomes, or "". Set by BMO; none in tests unless given.
+        self.suggester = None
 
     def show(self):
         self.visible = True
@@ -115,6 +127,8 @@ class TypingBox:
             self._edit(self.text[:self.cursor] + self.text[end:], self.cursor)
         elif ctrl and key == pygame.K_u:
             self._edit(self.text[self.cursor:], 0)
+        elif (key == pygame.K_TAB or (key == pygame.K_RIGHT and self.cursor == len(self.text))) and self.suggestion():
+            self._edit(self.text + self.suggestion(), len(self.text) + len(self.suggestion()))
         elif key == pygame.K_LEFT:
             self.cursor = self._word_left() if ctrl else max(0, self.cursor - 1)
         elif key == pygame.K_RIGHT:
@@ -132,6 +146,19 @@ class TypingBox:
         else:
             return False  # F11 and the like still do their own jobs
         return True
+
+    def suggestion(self) -> str:
+        """What a completion would add at the end, shown grey after the cursor; "" with none, or mid-line."""
+        if self.suggester is None or self.cursor != len(self.text) or not self.text:
+            return ""
+        key = (self.text, len(self._history))
+        if getattr(self, "_suggested", (None, ""))[0] != key:
+            try:
+                whole = str(self.suggester(self.text, list(self._history)) or "")
+            except Exception:
+                whole = ""
+            self._suggested = (key, whole[len(self.text):] if whole.lower().startswith(self.text.lower()) else "")
+        return self._suggested[1]
 
     # --- Editing ---------------------------------------------------------------------------------------------------
 

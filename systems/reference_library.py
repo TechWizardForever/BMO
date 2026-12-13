@@ -176,13 +176,32 @@ class TechnicalReferenceLibrary:
             raise ReferenceLibraryError("read path must be inside Bemo's reference library") from exc
         if not resolved.exists():
             raise ReferenceLibraryError("Reference document not found")
-        sections = self._extract_sections(resolved)
+        selected = []
         if locator:
-            selected = [(loc, text) for loc, text in sections if locator.lower() in loc.lower()]
-            if not selected:
-                raise ReferenceLibraryError(f"Locator not found: {locator}")
-        else:
-            selected = sections[:5]
+            # Search returns an indexed chunk locator. Reuse its exact text only
+            # while the indexed file still matches, avoiding a second PDF parse.
+            stat = resolved.stat()
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT locator, text FROM chunks JOIN docs ON docs.path = chunks.doc_path "
+                    "WHERE doc_path=? AND locator=? COLLATE NOCASE AND docs.mtime=? AND docs.size=?",
+                    (str(resolved), locator.strip(), stat.st_mtime, stat.st_size),
+                ).fetchall()
+            selected = [(row["locator"], row["text"]) for row in rows]
+        if not selected:
+            sections = self._extract_sections(resolved)
+            if locator:
+                wanted = locator.strip().casefold()
+                selected = [(loc, text) for loc, text in sections if loc.casefold() == wanted]
+                if not selected:
+                    selected = [(part, value) for loc, text in sections for part, value in self._chunk(loc, text)
+                                if part.casefold() == wanted]
+                if not selected:
+                    selected = [(loc, text) for loc, text in sections if wanted in loc.casefold()]
+                if not selected:
+                    raise ReferenceLibraryError(f"Locator not found: {locator}")
+            else:
+                selected = sections[:5]
         text = "\n\n".join(f"--- {loc} ---\n{text}" for loc, text in selected)
         return {"path": str(resolved), "locator": locator or "first sections", "text": text[:max_chars], "truncated": len(text) > max_chars, "citation_hint": "When answering, name this local document and page/locator for any fact taken from it."}
 

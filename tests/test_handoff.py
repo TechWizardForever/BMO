@@ -123,6 +123,31 @@ class InAProject(unittest.TestCase):
         c.active_profile_name = "coding"
         self.assertIsNone(c._handoff_view())
 
+    def test_what_the_chat_doesnt_back_is_taken_out_of_a_handoff(self):
+        c = self.c  # 2026-12-11: "43°C" for a limit recorded as 43 degrees; a real one added R-19 and R-38 insulation
+        c._record_message("user", "The cabinet limit is 43 degrees. The house needs 60,000 BTU, 90% at -10.")
+        c._record_message("assistant", "Noted: 43 degrees.")
+        stored = lambda: handoff.load(c.project_manager.project_dir("shed-solar"))["brains"]["coding"]["text"]
+        c._fold = lambda messages, cancel, **kw: ("Cabinet limit: 43°C.\nWalls R-19, attic R-38.\nDelivers 54,000 BTU."
+                                                  "\nPart 7 is 700 watts.\nPart 2 is 200 watts.")
+        self.assertTrue(c._write_handoff("coding"))
+        self.assertEqual(stored(), "Cabinet limit: 43 degrees.\nDelivers 54,000 BTU.\nPart 7 is 700 watts.\n"
+                                   "Part 2 is 200 watts.")  # 60,000 x 0.9 is worked out from the chat, so it stays
+        c._fold = lambda messages, cancel, **kw: "Temperatures are in °C.\nPart 7 is 700 watts.\nPart 2 is 200 watts."
+        self.assertTrue(c._write_handoff("coding"))
+        self.assertEqual(stored(), "Part 7 is 700 watts.\nPart 2 is 200 watts.")  # no scale the chat never named
+        c._fold = lambda messages, cancel, **kw: "Alert at 41 degrees.\nCheck it 75 times.\nPart 7 is 700 watts."
+        self.assertFalse(c._write_handoff("coding"))  # mostly made up: the whole chat is read instead
+        self.assertEqual(stored(), "Part 7 is 700 watts.\nPart 2 is 200 watts.")  # the last good one, untouched
+
+    def test_repair_on_its_own(self):
+        source = "The limit is 43 degrees. Size: 60,000 BTU, 0.9 at -10°F."
+        self.assertEqual(compaction.repair_numbers("Limit 43 degrees Celsius.\nRated at -10°F.", source),
+                         ("Limit 43 degrees.\nRated at -10°F.", 0))
+        self.assertEqual(compaction.repair_numbers("Limit 43.\nR-19 walls.\nSize 60,000.", source),
+                         ("Limit 43.\nSize 60,000.", 1))
+        self.assertIsNone(compaction.repair_numbers("R-19 walls.\nR-38 attic.\nLimit 43.", source))
+
     def test_warmup_uses_the_handoff_and_keeps_a_pending_question(self):
         c = self.c
         c._write_handoff("coding")

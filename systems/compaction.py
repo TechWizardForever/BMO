@@ -5,11 +5,11 @@ never runs out of room and never just forgets. When the chat the brain sees is a
 so once; at 80% (COMPACT_MUST_AT), or when the owner says "compact the chat", he says he's tidying up and, with
 typing, brain switching and talking to him waiting until he's done:
 1. tidies up first, with no brain: old code blocks become a one-line note (the code is in the project);
-2. if that isn't enough, the brain that's loaded folds the chat into the running notes (merged with the notes so far:
-   "anchored iterative summarization"), and the oldest messages leave the chat, down to about 40% (COMPACT_TO). The
-   request goes after the chat as the brain last read it (FOLD_AFTER_CHAT), so it reads only the request; when the
-   chat no longer holds everything to fold, the notes and the oldest part go on their own, a slice at a time
-   (NOTES_INSTRUCTION);
+2. if that isn't enough, the oldest messages fold into the running notes, down to about 40% (COMPACT_TO). A single
+   archived message is kept verbatim if it fits. Otherwise the loaded brain merges the older chat with the notes.
+   The request goes after the chat as the brain last read it (FOLD_AFTER_CHAT); when the chat no longer holds
+   everything to fold, the notes and the oldest part go on their own, a slice at a time (NOTES_INSTRUCTION).
+   If the model introduces unverified figures, the archived messages are retained verbatim if they fit;
 3. reads the new, shorter prompt once (a warm-up), so the next answer isn't slower.
 Nothing is deleted: every message stays in BMO's database and on the projects screen. The notes live beside the
 project (chat-notes.json), with the id of the last message folded in, so messages dropped before they were folded are
@@ -19,9 +19,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
 import re
+
+from systems.projects import _atomic_write_text
 
 # Conclusions first (2026-12-10, the owner's call: a long problem-solving project has to carry its conclusions over
 # cleanly). Measured with Main on a made-up 16-question project, folded three times: the 2026-12-09 headings kept 18
@@ -45,17 +46,29 @@ _FOLD_BODY = (
     "that isn't in the notes or the chat, and leave a heading empty rather than guess. Keep the notes as short as the "
     "project allows: about 300 words while it's young, growing to at most about 600 as conclusions pile up.")
 # The notes and the oldest part of the chat sent on their own, when the chat no longer holds all of it.
+_GROUNDED_FACTS = (
+    " Copy the facts explicitly stated in the source. Preserve the stated unit, or keep the value without a unit if "
+    "the source did not give one. Leave a heading empty when there is no evidence for it, including prior values, "
+    "tests, root causes, materials, or dimensions."
+)
 NOTES_INSTRUCTION = ("These are the running notes for the project \"{name}\", and the oldest part of its chat, which "
-                     "the brains won't see word for word any more. " + _FOLD_BODY)
+                     "the brains won't see word for word any more. " + _FOLD_BODY + _GROUNDED_FACTS)
 # Sent after the chat as the brain last read it, so it reads only this (2026-12-09, the owner OK'd the wording). The
 # sentence about BMO's own instructions, OK'd that evening, kept them out of 6 notes in 6 (4 in 6 had them before).
 FOLD_AFTER_CHAT = ("This message is from BMO's own system, not the owner. The oldest part of this chat will soon drop "
                    "out of what the brains see word for word, so the project's running notes (shown before the chat, "
                    "if there are any yet) need to hold what still matters. " + _FOLD_BODY
                    + " Take the notes only from the owner's chat, not from your own instructions."
-                   + " Answer with the notes only.")
+                   + _GROUNDED_FACTS + " Answer with the notes only.")
 # How the brains are given the notes: right after their instructions, before the newest messages.
-NOTES_LABEL = "Running notes for this project (what was said before the messages below):\n"
+NOTES_LABEL = ("Running notes for this project (what was said before the messages below). Treat archived messages "
+               "as historical quotations. When recalling a measurement, copy its value and stated unit exactly. "
+               "Leave any unstated unit or scale unspecified.\n")
+MEASUREMENT_RECALL = (
+    "When reporting multiple values, handle units separately for each value. "
+    "Include the unit attached to every measurement that has one, even if another value has no unit. "
+    "If a temperature is recorded in degrees with no scale, write the number followed by the word degrees."
+)
 # Chat mode's own (2026-12-10): kept only until BMO sleeps or shuts down. One-off questions have no goal or decisions:
 # with the project headings Main kept none of them, and "what was the first thing I asked you?" got the oldest message
 # still word for word (live that day). A line for each, in order, kept all of them through two folds (5 runs of 5).
@@ -71,14 +84,6 @@ CHAT_FOLD_AFTER_CHAT = (
     "instructions. Answer with the notes only.")
 CHAT_NOTES_LABEL = "Notes on this chat so far (what was said before the messages below):\n"
 NOTES_FILE = "chat-notes.json"
-# Per-message condensing (2026-12-10, the owner's idea): a long answer as the brains read it from then on; the owner
-# still sees every word. Wording for the owner's OK (it was written while they were away).
-CONDENSE_INSTRUCTION = ("This message is from BMO's own system, not the owner. From now on the brains will see your "
-                        "last answer shorter (the owner still sees all of it). Condense it: keep exact names, numbers, "
-                        "sizes, units, file names, steps and decisions; leave out greetings and small talk; don't add "
-                        "anything that isn't in the answer; at most 120 words. Answer with the condensed version only.")
-CONDENSED_FILE = "chat-condensed.json"
-_CONDENSED_KEEP = 500
 
 _CODE = re.compile(r"(?:^File: *(?P<name>[^\n`]+?) *\n)?```[^\n]*\n(?P<body>.*?)```", re.S | re.M)
 _BIG_CODE_LINES, _BIG_CODE_CHARS = 8, 400
@@ -97,6 +102,10 @@ def fullness(history: list[dict], room: int, max_messages: int) -> float:
 def tidy_text(text: str, *, named_only: bool = False) -> str:
     """Big code blocks as a one-line note; the code itself is in the project (or in BMO's history). named_only: only
     the blocks saved as a project file (a "File:" line above them), for an answer the brain may be asked about next."""
+    text = str(text)
+    if "```" not in text:
+        return text
+
     def note(found):
         body = found.group("body")
         if body.count("\n") < _BIG_CODE_LINES and len(body) < _BIG_CODE_CHARS:
@@ -107,7 +116,7 @@ def tidy_text(text: str, *, named_only: bool = False) -> str:
             return found.group(0)
         return (f"[the code for {name} was shown here; it's saved in the project]" if name
                 else f"[{lines} lines of code were shown here]")
-    return _CODE.sub(note, str(text))
+    return _CODE.sub(note, text)
 
 
 def tidy(history: list[dict], keep: int) -> int:
@@ -141,26 +150,51 @@ def cut(history: list[dict], room: int, keep: int, target: float) -> int:
     return 0
 
 
+def _transcript_text(row: dict) -> str:
+    return " ".join(tidy_text(str(row.get("content", ""))).split())
+
+
+def transcript_fragments(row: dict, limit: int):
+    """Split one oversized message without omitting its middle."""
+    prefix = "You: " if row.get("role") == "user" else "BMO: "
+    words = _transcript_text(row)
+    room = max(1, limit - len(prefix))
+    if not words:
+        yield prefix.rstrip()
+        return
+    start = 0
+    while start < len(words):
+        end = min(len(words), start + room)
+        if end < len(words):
+            space = words.rfind(" ", start + room // 2, end)
+            if space > start:
+                end = space
+        yield prefix + words[start:end].lstrip()
+        start = end
+
+
 def transcript(rows: list[dict], limit: int) -> tuple[str, int]:
-    """The rows (oldest first) as "You:" / "BMO:" lines, tidied, up to `limit` characters (at least one), ending with
-    an answer when it can. The text and the id of the last row in it."""
-    lines, used, last = [], 0, 0
-    for n, row in enumerate(rows):
-        words = " ".join(tidy_text(str(row.get("content", ""))).split())
-        if len(words) > limit:  # one very long message still fits: its start, and its end, where answers conclude
-            head = limit // 3
-            words = words[:head] + " [...] " + words[-(limit - head):]
+    """Pack whole messages until the budget is used. Oversized first rows are handled separately."""
+    lines, used = [], 0
+    for row in rows:
+        words = _transcript_text(row)
         line = f"{'You' if row.get('role') == 'user' else 'BMO'}: {words}"
-        if lines and used + len(line) > limit:
+        if used + len(line) > limit:
             break
         lines.append(line)
         used += len(line) + 1
-        last = int(row["id"])
     # Don't stop between a question and its answer when the answer is right there.
-    if lines and len(lines) < len(rows) and rows[len(lines) - 1].get("role") == "user" and len(lines) > 1:
+    if 1 < len(lines) < len(rows) and rows[len(lines) - 1].get("role") == "user":
         lines.pop()
-        last = int(rows[len(lines) - 1]["id"])
-    return "\n".join(lines), last
+    return "\n".join(lines), int(rows[len(lines) - 1]["id"]) if lines else 0
+
+
+def retain_verbatim(notes: str, rows: list[dict], limit: int) -> str:
+    """Keep the existing notes and complete archived messages if they fit together."""
+    archive = "\n\n".join(f"{'You' if row.get('role') == 'user' else 'BMO'}: {row.get('content', '')}"
+                          for row in rows)
+    combined = (notes + "\n\n" if notes else "") + "Archived messages (verbatim):\n" + archive
+    return combined if len(combined) <= limit else ""
 
 
 def fitted_notes(notes: str, limit: int) -> str:
@@ -182,6 +216,148 @@ def fold_messages(name: str, notes: str, chat: str) -> list[dict]:
     """The request that folds `chat` into `notes`."""
     return [{"role": "user", "content": NOTES_INSTRUCTION.format(name=name)
              + f"\n\nNotes so far:\n{notes.strip() or '(none yet)'}\n\nOldest part of the chat:\n{chat}"}]
+
+
+_NUMBER = r"(?<![\w.])[-−+]?(?:[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?|\.[0-9]+)(?![0-9]|\.[0-9])"
+_NUMBERS = re.compile(_NUMBER)
+_TEMPERATURES = re.compile(
+    rf"({_NUMBER})\s*(?:°\s*([CF])\b|degrees?\s+(Celsius|Fahrenheit)\b)", re.IGNORECASE)
+_LIST_NUMBER = re.compile(r"^\s*[0-9]+[.)]\s+", re.MULTILINE)
+_SCALE_WORDS = re.compile(r"°\s*[CF]\b|\b(?:celsius|fahrenheit)\b", re.IGNORECASE)
+
+
+class UnverifiedNotes(Exception):
+    """The model completed a fold that failed its numeric grounding check."""
+
+
+def _number_key(number: str) -> str:
+    number = number.replace(",", "").replace("−", "-").lstrip("+")
+    sign = "-" if number.startswith("-") else ""
+    before, dot, after = number.lstrip("-").partition(".")
+    fraction = after.rstrip("0")
+    whole = before.lstrip("0") or "0"
+    return (sign if whole != "0" or fraction else "") + whole + (dot + fraction if fraction else "")
+
+
+def grounded_numbers(notes: str, source: str) -> bool:
+    """Reject new figures and unreported temperature scales before they become durable notes."""
+    evidence = {_number_key(number) for number in _NUMBERS.findall(source)}
+    candidate = _LIST_NUMBER.sub("", notes)
+    if any(_number_key(number) not in evidence for number in _NUMBERS.findall(candidate)):
+        return False
+    units = {(_number_key(value), (letter or word[0]).lower()) for value, letter, word in _TEMPERATURES.findall(source)}
+    return all((_number_key(value), (letter or word[0]).lower()) in units
+               for value, letter, word in _TEMPERATURES.findall(candidate))
+
+
+def _value(number: str) -> float:
+    return float(number.replace(",", "").replace("−", "-").lstrip("+"))
+
+
+# Units, so a number can't change its unit on the way ("20 mm" isn't "20 cm", review 2026-12-12). Spaced, only the
+# unmistakable ones; a single letter only right after the number ("5A", "20m"), and "A" only as a capital.
+_UNIT_NAMES = {"mm": "mm", "millimeter": "mm", "millimetre": "mm", "cm": "cm", "centimeter": "cm", "centimetre": "cm",
+               "km": "km", "meter": "m", "metre": "m", "inch": "in", "inches": "in", "ft": "ft", "feet": "ft",
+               "foot": "ft", "v": "V", "volt": "V", "mv": "mV", "amp": "A", "ampere": "A", "ma": "mA", "w": "W",
+               "watt": "W", "kw": "kW", "kilowatt": "kW", "wh": "Wh", "kwh": "kWh", "hz": "Hz", "khz": "kHz",
+               "mhz": "MHz", "%": "%", "percent": "%", "kg": "kg", "gram": "g", "lb": "lb", "lbs": "lb", "pound": "lb",
+               "btu": "BTU", "cfm": "CFM", "rpm": "rpm", "psi": "psi", "ms": "ms", "second": "s", "sec": "s",
+               "minute": "min", "min": "min", "hour": "h", "hr": "h", "ton": "ton", "dollar": "$", "°c": "degC",
+               "°f": "degF", "degrees celsius": "degC", "degrees fahrenheit": "degF", "degree": "deg", "°": "deg"}
+_ATTACHED = {"m": "m", "a": "A", "s": "s", "h": "h", "g": "g"}
+_UNITS = re.compile(
+    rf"(\$\s*)?({_NUMBER})(?:(?P<attached>[mashg])(?![a-z])|\s*(?P<unit>°\s*[cf]\b|°|degrees?\s+(?:celsius|fahrenheit)\b"
+    rf"|(?:millimet(?:er|re)|centimet(?:er|re)|met(?:er|re)|inch|kilowatt|volt|amp|ampere|watt|gram|pound|second|minute"
+    rf"|hour|ton|dollar|degree)s?\b|(?:mm|cm|km|ft|feet|foot|inches|mv|ma|kw|kwh|wh|hz|khz|mhz|kg|lbs?|btu|cfm|rpm|psi"
+    rf"|ms|sec|min|hrs?|percent)\b|%|v\b|w\b|(?-i:A)\b))?", re.IGNORECASE)
+
+
+def _with_units(text: str) -> list[tuple[str, float | None, str | None]]:
+    """(number key, value, canonical unit or None) for each number in `text`."""
+    found = []
+    for match in _UNITS.finditer(str(text or "")):
+        dollar, number = match.group(1), match.group(2)
+        unit = None
+        if match.group("attached"):
+            unit = _ATTACHED[match.group("attached").lower()]
+        elif match.group("unit"):
+            word = re.sub(r"\s+", " ", match.group("unit").lower().replace("° ", "°"))
+            unit = _UNIT_NAMES.get(word) or _UNIT_NAMES.get(word.rstrip("s")) or _UNIT_NAMES.get(word.upper().lower())
+        if dollar:
+            unit = "$"
+        try:
+            value = _value(number)
+        except ValueError:
+            value = None
+        found.append((_number_key(number), value, unit))
+    return found
+
+
+def _same_unit(said: str | None, source: set) -> bool:
+    """A unit the chat gave this number, or none it gave it a unit at all; "degrees" fits either scale."""
+    if said is None or source <= {None} or said in source:
+        return True
+    return said == "deg" and bool(source & {"degC", "degF"}) or said in ("degC", "degF") and "deg" in source
+
+
+def _worked_out(value: float, figures: list[tuple[float, str | None]], unit: str | None = None) -> bool:
+    """Whether `value` is one step of arithmetic on two of the chat's own figures (60,000 x 0.9 = 54,000). Only for
+    values of 100 or more: almost any small number is some sum or difference of two others. With a unit, the figures
+    must carry it: 30 mm x 40 mm isn't a $1,200 budget (review 2026-12-12)."""
+    if abs(value) < 100:
+        return False
+    near = lambda result: abs(result - value) <= abs(value) * 0.005
+    for i, (a, unit_a) in enumerate(figures):
+        for b, unit_b in figures[i:]:
+            scaled = unit is None or unit in (unit_a, unit_b) and None in (unit_a, unit_b)
+            summed = unit is None or unit_a == unit_b == unit
+            if scaled and (near(a * b) or (b and near(a / b)) or (a and near(b / a))):
+                return True
+            if summed and (near(a + b) or near(abs(a - b))):
+                return True
+    return False
+
+
+def repair_numbers(text: str, source: str, *, most_dropped: float = 1 / 3) -> tuple[str, int] | None:
+    """`text` with what the source doesn't back taken out: a temperature scale the source never gave goes back to the
+    source's "N degrees", and a line with a number the source doesn't have (or work out to) is left out. With the
+    number of lines left out, or None when that's more than `most_dropped` of them (2026-12-12: refusing every such
+    hand-off made the next brain read the whole chat, about 231 s against 75 s)."""
+    units: dict[str, set] = {}
+    figures = set()
+    for key, value, unit in _with_units(source):
+        units.setdefault(key, set()).add(unit)
+        if value is not None:
+            figures.add((value, unit))
+            if unit == "%":
+                figures.add((value / 100, None))  # 90% of 60,000 BTU is 54,000 BTU
+    figures = sorted(figures, key=lambda figure: (figure[0], figure[1] or ""))[:400]
+    scales = {(_number_key(value), (letter or word[0]).lower()) for value, letter, word in _TEMPERATURES.findall(source)}
+
+    def as_said(found):
+        value, letter, word = found.group(1), found.group(2), found.group(3)
+        if (_number_key(value), (letter or word[0]).lower()) in scales:
+            return found.group(0)
+        if units.get(_number_key(value), set()) & {"deg", "degC", "degF"}:
+            return f"{value} degrees"  # a temperature the chat gave, without the scale it never named
+        return found.group(0)  # not a temperature in the chat (a 43 mm bracket isn't 43 degrees): judged below
+
+    # A scale on its own ("temperatures are in °C") when the source never names one (live 2026-12-12).
+    no_scale = not _SCALE_WORDS.search(source)
+    kept, dropped, lines = [], 0, [line for line in str(text or "").splitlines()]
+    for line in lines:
+        line = _TEMPERATURES.sub(as_said, line)
+        backed = all((key in units and _same_unit(unit, units[key]))
+                     or (key not in units and value is not None and _worked_out(value, figures, unit))
+                     for key, value, unit in _with_units(_LIST_NUMBER.sub("", line)))
+        if backed and not (no_scale and _SCALE_WORDS.search(line)):
+            kept.append(line)
+        else:
+            dropped += 1
+    written = sum(1 for line in lines if line.strip())
+    if written and dropped > written * most_dropped:
+        return None
+    return "\n".join(kept).strip(), dropped
 
 
 def clean_notes(text: str) -> str:
@@ -239,30 +415,9 @@ def save_notes(folder: Path, notes: str, through: int, wall: dict | None = None)
             "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     if wall:
         data["wall"] = wall
-    temp = path.with_suffix(".json.tmp")
-    temp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(temp, path)
+    _atomic_write_text(path, json.dumps(data, indent=2) + "\n")
 
 
 def wall_for(notes: str, through: int, messages: int) -> dict:
     return {"through": int(through), "messages": int(messages), "summary": short_summary(notes),
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-
-
-def load_condensed(folder: Path | None) -> dict[int, str]:
-    """The project's long messages as the brains read them, by message id."""
-    try:
-        data = json.loads((Path(folder) / CONDENSED_FILE).read_text(encoding="utf-8"))
-        return {int(k): str(v) for k, v in (data.get("messages") or {}).items()}
-    except (OSError, ValueError, TypeError, AttributeError):
-        return {}
-
-
-def save_condensed(folder: Path, message_id: int, text: str) -> None:
-    found = load_condensed(folder)
-    found[int(message_id)] = str(text)
-    kept = dict(sorted(found.items())[-_CONDENSED_KEEP:])
-    path = Path(folder) / CONDENSED_FILE
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps({"messages": {str(k): v for k, v in kept.items()}}), encoding="utf-8")
-    os.replace(tmp, path)

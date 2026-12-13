@@ -18,6 +18,19 @@ SNAKE = f"Here's the game.\n\nFile: snake.py\n{F}python\nimport pygame\nprint('s
 
 
 class ExtractTests(unittest.TestCase):
+    def test_arduino_sketch_and_library_manifest(self):
+        from systems.code_blocks import extract_files
+        sketch = "#include <WiFi.h>\nvoid setup() { }\nvoid loop() { }\n// End.\n"
+        answer = f"File: weather.ino\n```arduino\n{sketch}```\nFile: platformio.ini\n```ini\nlib_deps = adafruit/DHT sensor library\n```"
+        asked = "Can you code a weather monitoring program for an ESP32"
+        files = extract_files(answer, asked)
+        self.assertEqual([item.path for item in files], ["weather.ino", "platformio.ini"])
+        self.assertEqual(files[0].content, sketch)
+        self.assertIn("lib_deps", files[1].content)
+        fallback, = extract_files(f"```arduino\n{sketch}```", asked)
+        self.assertTrue(fallback.path.endswith(".ino"))
+
+
     def test_naming_styles(self):
         def names(text, request=""):
             return [f.path for f in extract_files(text, request)]

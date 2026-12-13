@@ -3,10 +3,12 @@ ik_llama.cpp's server. Here with a stand-in server and a stand-in Ollama, so no 
 both ways (streaming, tool calls, thinking, pictures), one brain at a time, saved chats put back after a switch,
 everything else passed on to Ollama, and no words in the logs."""
 import base64
+import http.client
 import http.server
 import json
 import logging
 import os
+import socket
 from pathlib import Path
 import sys
 import tempfile
@@ -55,6 +57,10 @@ FAKE_SERVER = textwrap.dedent('''
             tool = body.get("tools") and "file" in text
             usage = {"prompt_tokens": 1234, "completion_tokens": 3}
             timings = {"prompt_ms": 500.0, "predicted_ms": 300.0, "prompt_n": 34, "predicted_n": 3, "cache_n": 1200}
+            if text == "stall before headers":
+                time.sleep(8)
+            if text == "empty response":
+                return self._json({"error": {"message": "backend error"}})
             if not body.get("stream"):
                 message = {"role": "assistant", "content": "" if tool else "Hello there friend"}
                 if tool:
@@ -189,6 +195,13 @@ class Translation(unittest.TestCase):
         call = out[1]["tool_calls"][0]
         self.assertEqual((call["function"]["arguments"], out[2]["tool_call_id"], out[2]["name"]),
                          ('{"a": 1}', call["id"], "f"))
+
+    def test_invalid_backend_tool_arguments_are_never_emitted_as_empty_calls(self):
+        invalid = [{"function": {"name": "run", "arguments": args}}
+                   for args in ('{"path":', "[]", [1], None)]
+        valid = {"function": {"name": "list_project_files", "arguments": "{}"}}
+        self.assertEqual(engine._tool_calls_out([*invalid, valid]),
+                         [{"function": {"name": "list_project_files", "arguments": {}}}])
 
     def test_options(self):
         body = engine.to_openai_body({"messages": [{"role": "user", "content": "hi"}], "stream": False, "think": False,
@@ -371,6 +384,30 @@ class AsOllama(Harness):
         while self.engine.busy and time.monotonic() < deadline:
             time.sleep(0.1)
         self.assertEqual(self.engine.busy, 0)
+
+    def test_hanging_up_before_the_first_byte_releases_the_engine(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        body = {"model": "qwen3-main:30b", "messages": [{"role": "user", "content": "stall before headers"}]}
+        try:
+            conn.request("POST", "/api/chat", body=json.dumps(body))
+            deadline = time.monotonic() + 5
+            while not any("chat" in item for item in self.requests()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(self.engine.busy, 1)
+            conn.sock.shutdown(socket.SHUT_RDWR)
+        finally:
+            conn.close()
+        deadline = time.monotonic() + 2
+        while self.engine.busy and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.engine.busy, 0)
+
+    def test_error_body_does_not_finish_or_save_a_nonstreaming_reading(self):
+        model = "qwen3-main:30b"
+        with self.assertRaises(ollama.ResponseError):
+            self.client.chat(model=model, stream=False, messages=[{"role": "user", "content": "empty response"}])
+        self.client.chat(model=model, messages=[], keep_alive=0)
+        self.assertFalse([request for request in self.requests() if request.get("slot") == "save"])
 
     def test_no_words_in_the_logs(self):
         with self.assertLogs("bemo-engine", level=logging.INFO) as logs:

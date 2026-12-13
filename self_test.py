@@ -286,8 +286,9 @@ def main():
     assert install_aliases[config.MODEL_PROFILES["engineering"]["model"]] == "qwen3:30b-a3b-thinking-2507-q4_K_M"
     assert install_aliases[config.MODEL_PROFILES["coding"]["model"]] == "qwen3-coder:30b-a3b-q4_K_M"
     assert "qwen3-vl-fast:30b" not in install_aliases
-    # Ollama's Vision brain (the fallback, and other PCs without ik_llama.cpp); on ik_llama.cpp it's Gemma 4 (2026-12-10).
-    assert install_aliases["internvl3.5-deep:30b"] == "hf.co/bartowski/OpenGVLab_InternVL3_5-30B-A3B-GGUF:Q4_K_M"
+    # The Vision brain is Gemma 4 on BMO's engine (2026-12-10). InternVL isn't downloaded any more (2026-12-12); a PC
+    # that has it keeps it until Gemma has read the test picture (systems/vision_upgrade.py).
+    assert "internvl3.5-deep:30b" not in install_aliases
     assert config.MODEL_PROFILES["deep-vision"]["model"] in (["gemma4-vision:26b", "internvl3.5-deep:30b"]
                                                               if config.ENGINE_READY else ["internvl3.5-deep:30b"])
     assert install_aliases[config.MODEL_PROFILES["emergency"]["model"]] == "qwen3:4b-instruct-2507-q4_K_M"

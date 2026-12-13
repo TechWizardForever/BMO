@@ -16,12 +16,13 @@ sys.path.insert(0, str(ROOT))
 
 class SlowOllama:
     """Accepts one connection, reads the request, then answers only if told to."""
-    def __init__(self, answer=None):
+    def __init__(self, answer=None, stall_after_headers=False):
         self.server = socket.socket()
         self.server.bind(("127.0.0.1", 0))
         self.server.listen(1)
         self.port = self.server.getsockname()[1]
         self.answer, self.request, self.body, self.closed = answer, b"", b"", threading.Event()
+        self.stall_after_headers = stall_after_headers
         threading.Thread(target=self._serve, daemon=True).start()
 
     def _serve(self):
@@ -40,11 +41,14 @@ class SlowOllama:
                 body = json.dumps(self.answer).encode()
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s"
                              % (len(body), body))
+            elif self.stall_after_headers:
+                conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n")
             while conn.recv(65536):  # until BMO's side goes away
                 pass
         except OSError:
             pass
         finally:
+            self.server.close()
             self.closed.set()
             conn.close()
 
@@ -56,7 +60,7 @@ def bare_chat(model="qwen3-coder:30b"):
     chat.active_profile_name = "coding"
     chat._tool_schemas_for_active_profile = lambda text: []
     chat._ollama_messages = lambda text, **kwargs: [{"role": "user", "content": text}]
-    chat._ollama_options = lambda: {"num_ctx": 8192}
+    chat._ollama_options = lambda **kwargs: {"num_ctx": 8192}
     chat._keep_alive = lambda: "10m"
     return chat
 
@@ -110,6 +114,41 @@ class SwapStopsWarmupTests(unittest.TestCase):
             self.assertTrue(wait_for(lambda: chat._background_warmup is None))
         body = json.loads(ollama.body)
         self.assertEqual((body["model"], body["stream"], body["options"]["num_predict"]), ("qwen3-coder:30b", False, 2))
+
+    def test_tidy_timeout_closes_a_stalled_prompt_warmup(self):
+        ollama = SlowOllama(stall_after_headers=True)
+        chat = bare_chat()
+        chat._compaction_cancel = threading.Event()
+        ended = threading.Event()
+
+        def warm():
+            chat._warm_runtime_prompt(cancel=chat._compaction_cancel)
+            ended.set()
+
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": f"127.0.0.1:{ollama.port}"}), \
+                mock.patch("systems.chat.config.RUNTIME_WARM_ACTIVE_PROMPT_ON_START", True):
+            threading.Thread(target=warm, daemon=True).start()
+            self.assertTrue(wait_for(lambda: ollama.body))
+            self.assertTrue(wait_for(lambda: chat._compaction_request["conn"].sock is None))
+            chat._stop_compaction()
+            self.assertTrue(ended.wait(2))
+            self.assertTrue(ollama.closed.wait(2))
+
+    def test_tidy_timeout_interrupts_the_stream_after_http_headers(self):
+        ollama = SlowOllama(stall_after_headers=True)
+        chat = bare_chat()
+        chat._compaction_cancel = threading.Event()
+        results = []
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": f"127.0.0.1:{ollama.port}"}):
+            worker = threading.Thread(target=lambda: results.append(
+                chat._fold([{"role": "user", "content": "compact"}], chat._compaction_cancel)), daemon=True)
+            worker.start()
+            self.assertTrue(wait_for(lambda: ollama.body))
+            chat._stop_compaction()
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(results, [""])
+            self.assertTrue(ollama.closed.wait(2))
 
     def test_switching_stops_it_before_the_supervisor_loads_the_new_brain(self):
         src = (ROOT / "systems" / "chat.py").read_text()

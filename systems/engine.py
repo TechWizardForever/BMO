@@ -26,6 +26,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import select
 import socket
 import subprocess
 import threading
@@ -156,13 +157,17 @@ def _tool_calls_out(calls) -> list[dict]:
     out = []
     for call in calls or []:
         function = call.get("function") or {}
-        arguments = function.get("arguments") or {}
+        name = function.get("name")
+        arguments = function.get("arguments", {})
+        if not name:
+            continue
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(arguments) if arguments.strip() else {}
             except ValueError:
-                arguments = {}
-        out.append({"function": {"name": function.get("name", ""), "arguments": arguments}})
+                continue
+        if isinstance(arguments, dict):
+            out.append({"function": {"name": name, "arguments": arguments}})
     return out
 
 
@@ -739,6 +744,28 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     + [{"role": "user", "content": body.get("prompt", ""), "images": body.get("images") or []}])
         return self._chat(model, chat, generate=True)
 
+    def _watch_client(self, upstream_socket, finished, disconnected):
+        """Release a model request if its client leaves before the first response bytes."""
+        while not finished.is_set():
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0.2)
+            except (OSError, ValueError):
+                return
+            if not readable:
+                continue
+            try:
+                if self.connection.recv(1, socket.MSG_PEEK):
+                    return  # this handler serves one request, never consume another request's bytes
+            except OSError:
+                pass  # a reset is also a disconnect
+            if not finished.is_set():
+                disconnected.set()
+                try:
+                    upstream_socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            return
+
     def _chat(self, model, body, *, generate: bool = False):
         if not body.get("messages"):
             return self._load_or_unload(model, body, generate=False)
@@ -758,8 +785,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         load_seconds = loaded.load_seconds if loaded.loaded_at >= started else 0.0
         completed, tokens = False, 0
         conn = http.client.HTTPConnection("127.0.0.1", loaded.port, timeout=3600)
+        finished, disconnected = threading.Event(), threading.Event()
+        response = None
         try:
             upstream = to_openai_body(body, loaded.files["defaults"], loaded.spec.get("request", {}))
+            conn.connect()
+            threading.Thread(target=self._watch_client, args=(conn.sock, finished, disconnected),
+                             name="bemo-engine-client", daemon=True).start()
             conn.request("POST", "/v1/chat/completions", body=json.dumps(upstream),
                          headers={"Content-Type": "application/json"})
             response = conn.getresponse()
@@ -771,13 +803,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 completed, tokens = self._relay_stream(model, response, started, load_seconds, generate)
             else:
                 reply = json.loads(response.read() or b"{}")
-                completed = True
+                if reply.get("error") or not reply.get("choices"):
+                    return self._send_json({"error": "The brain returned no answer."}, 502)
                 out = self._ollama_reply(model, reply, started, load_seconds, generate)
                 tokens = out["prompt_eval_count"] + out["eval_count"]
+                completed = True
                 self._send_json(out)
-        except (BrokenPipeError, ConnectionResetError):
-            pass  # BMO hung up (the owner spoke): closing the connection below stops the brain
+        except (OSError, http.client.HTTPException) as exc:
+            if not disconnected.is_set() and not isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+                raise
         finally:
+            finished.set()
+            if response is not None:
+                response.close()
             conn.close()
             engine.end(loaded, body, completed, tokens)
 

@@ -428,8 +428,9 @@ class DownloadsStep:
             need = dl.still_needed_gb(state, already=io.model_installed)
             if need > 0:
                 free = io.free_gb()
-                if free < need + dl.HEADROOM_GB:
-                    more = need + dl.HEADROOM_GB - free
+                more = (io.space_short_gb(state) if hasattr(io, "space_short_gb")  # each disk on its own
+                        else max(0.0, need + dl.HEADROOM_GB - free))
+                if more > 0:
                     io.say(f"My brains need about {more:.0f} more gigabytes of free disk space. Please free some "
                            "space, and I'll try again.")
                     return StepResult(FAILED, {"reason": "disk", "need_gb": round(need + dl.HEADROOM_GB),
@@ -951,6 +952,10 @@ class ChatIO:
     def free_gb(self) -> float:
         from systems.downloads import free_gb, model_dir
         return free_gb(model_dir())
+
+    def space_short_gb(self, state) -> float:
+        from systems.downloads import space_short_gb
+        return space_short_gb(state, already=self.model_installed)
 
     def start_downloads(self) -> None:
         from systems.downloads import start_in_background

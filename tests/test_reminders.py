@@ -52,6 +52,42 @@ class ParseTests(unittest.TestCase):
             self.assertIsNone(r.parse(said, NOW), said)
 
 
+class DaysAndTimes(unittest.TestCase):
+    """A day and a time anywhere in a reminder (2026-12-12). Before,
+    "remind me to order filament on Friday at 3" was set for today at 3 pm."""
+    NOW = datetime(2026, 12, 12, 10, 0)  # a Saturday
+
+    def when(self, said):
+        got = r.parse(said, self.NOW)
+        return (datetime.fromtimestamp(got["due"]).strftime("%a %d %H:%M"), got["task"]) if got else None
+
+    def test_the_day_and_time_said(self):
+        for said, due, task in (
+                ("remind me to order filament on friday at 3", "Fri 18 15:00", "order filament"),
+                ("remind me on friday at 3 to order filament", "Fri 18 15:00", "order filament"),
+                ("remind me to order filament at 3 pm on friday", "Fri 18 15:00", "order filament"),
+                ("remind me next tuesday at 10 am to pay the bill", "Tue 15 10:00", "pay the bill"),
+                ("remind me on monday to call the supplier", "Mon 14 09:00", "call the supplier"),
+                ("remind me tomorrow morning to check the print", "Sun 13 09:00", "check the print"),
+                ("remind me this evening to feed the cat", "Sat 12 19:00", "feed the cat"),
+                ("remind me friday evening to back up the laptop", "Fri 18 19:00", "back up the laptop"),
+                ("remind me on december 15th at noon to renew the domain", "Tue 15 12:00", "renew the domain"),
+                ("remind me to renew the domain on the 20th", "Sun 20 09:00", "renew the domain"),
+                ("remind me a week from friday to send the invoice", "Fri 25 09:00", "send the invoice"),
+                ("remind me in 2 days to check the glue", "Mon 14 10:00", "check the glue"),
+                ("remind me tonight at 8 to take the trash out", "Sat 12 20:00", "take the trash out")):
+            self.assertEqual(self.when(said), (due, task), said)
+
+    def test_no_time_it_can_set_is_no_reminder(self):
+        for said in ("remind me sometime to clean the desk", "remind me today to call", "remind me on new years eve to call"):
+            self.assertIsNone(r.parse(said, self.NOW), said)
+
+    def test_a_week_out_says_the_date(self):
+        got = r.parse("remind me a week from friday to send the invoice", self.NOW)
+        self.assertIn("on Friday, December 25th", r.confirmation(got, self.NOW))
+        self.assertIn("on Friday I", r.confirmation(r.parse("remind me on friday at 3 to order filament", self.NOW), self.NOW))
+
+
 class KeeperTests(unittest.TestCase):
     def setUp(self):
         self.now = NOW.timestamp()

@@ -237,6 +237,20 @@ class Updater:
                 if line.strip().endswith("install ok installed")}
         return [name for name in wanted if name not in have]
 
+    def new_downloads(self) -> dict:
+        """What this version added to download (the vision brain, its engine, memo hearing: 2026-12-12), put on the
+        downloader's list and started in the background, if the disks have room: {"new": [...], "short_gb": GB more
+        needed, 0 when it fits}. Never in the way of the update's own report."""
+        try:
+            from systems import downloads
+            new = downloads.reopen_for_new_extras()
+            short = downloads.space_short_gb(downloads.DownloadState()) if new else 0.0
+            if new and short <= 0:
+                downloads.start_in_background()
+            return {"new": new, "short_gb": short}
+        except Exception:
+            return {"new": [], "short_gb": 0.0}
+
     def mark_ready(self) -> str | None:
         """BMO reached "ready": confirm a verifying update, or report a switch-back once. The sentence to say."""
         record = self.state()
@@ -246,6 +260,13 @@ class Updater:
             record["missing_packages"] = missing
             self.save(record)
             line = f"I'm updated to version {spoken_version(tuple(record.get('to_version') or ()))}."
+            added = self.new_downloads()
+            if added["new"] and added["short_gb"] > 0:
+                line += (f" My new vision brain needs about {added['short_gb']:.0f} more gigabytes of free disk space. "
+                         "Please free some space, and I'll try again.")
+            elif added["new"]:
+                line += (" I'm also downloading my new vision brain in the background. It takes a while, and you can "
+                         "use me meanwhile.")
             if missing:
                 line += (f" This version also needs {', '.join(missing)}, which I can't install myself. "
                          f"Open the Terminal and type: sudo apt install {' '.join(missing)}.")

@@ -15,6 +15,7 @@ brain menu and a brain in it.
 from __future__ import annotations
 
 from datetime import datetime
+import json
 import math
 import re
 from pathlib import Path
@@ -125,9 +126,14 @@ def _fitted(font, text, room):
     text = str(text)
     if font.size(text)[0] <= room:
         return text
-    while text and font.size(text + "...")[0] > room:
-        text = text[:-1]
-    return text.rstrip() + "..."
+    start, end = 0, len(text)
+    while start < end:
+        middle = (start + end + 1) // 2
+        if font.size(text[:middle] + "...")[0] <= room:
+            start = middle
+        else:
+            end = middle - 1
+    return text[:start].rstrip() + "..."
 
 
 def _checkbox(screen, box, status, thick):
@@ -149,15 +155,82 @@ def _panel(screen, rect, radius, alpha=235):
     screen.blit(surface, rect)
 
 
+_folded = None  # the sidebar folded to a strip (the owner's call 2026-12-12: more room for the chat on a CRT)
+
+
+def _fold_file():
+    import config
+    return Path(config.DATA_ROOT) / "display" / "workbench.json"
+
+
+def folded():
+    """Whether the project list is folded away; kept from one run to the next."""
+    global _folded
+    if _folded is None:
+        try:
+            _folded = bool(json.loads(_fold_file().read_text(encoding="utf-8")).get("sidebar_folded"))
+        except (OSError, ValueError, AttributeError):
+            _folded = False
+    return _folded
+
+
+def set_folded(on):
+    global _folded
+    _folded = bool(on)
+    try:
+        path = _fold_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps({"sidebar_folded": _folded}), encoding="utf-8")
+        temporary.replace(path)
+    except OSError:
+        pass  # still folded until BMO restarts
+
+
+def _fold_size(h):
+    return max(26, h // 22)
+
+
 def sides(w, h):
-    """(sidebar, right side) on a w x h screen: the sidebar 29% wide, both 4% in from the edges."""
+    """(sidebar, right side) on a w x h screen: the sidebar 29% wide, both 4% in from the edges. Folded, the sidebar
+    is a thin strip and the right side takes the rest."""
     top, bottom = int(h * 0.04), int(h * 0.96)
-    side = pygame.Rect(int(w * 0.04), top, int(w * 0.29), bottom - top)
-    left = side.right + int(w * 0.03)
+    width = _fold_size(h) + 8 if folded() else int(w * 0.29)
+    side = pygame.Rect(int(w * 0.04), top, width, bottom - top)
+    left = side.right + int(w * (0.015 if folded() else 0.03))
     return side, pygame.Rect(left, top, int(w * 0.96) - left, bottom - top)
 
 
+def _arrow(screen, box, pointing_left):
+    """A small triangle in `box` (the pixel font has no arrows)."""
+    cx, cy, r = box.centerx, box.centery, max(4, box.height // 4)
+    points = ([(cx + r // 2, cy - r), (cx + r // 2, cy + r), (cx - r // 2, cy)] if pointing_left
+              else [(cx - r // 2, cy - r), (cx - r // 2, cy + r), (cx + r // 2, cy)])
+    pygame.draw.polygon(screen, TEXT, points)
+
+
+def _folded_strip(renderer, screen, side, h):
+    """The folded project list: a strip down the left with an arrow; a click anywhere on it opens it again."""
+    radius = max(4, h // 100)
+    _panel(screen, side, radius)
+    pygame.draw.rect(screen, EDGE, side, 2, border_radius=radius)
+    box = pygame.Rect(0, 0, _fold_size(h), _fold_size(h))
+    box.midtop = (side.centerx, side.top + max(6, h // 80))
+    pygame.draw.rect(screen, PICKED, box, border_radius=radius)
+    _arrow(screen, box, pointing_left=False)
+    renderer._click_targets.append((side, ("sidebar", False)))
+
+
+NAME_LINES = 3  # a long project name wraps to this many lines in the sidebar, then is cut (the owner's call 2026-12-12)
+_side_pages = 0  # "scroll down" said with the list up, waiting for the next frame (from BMO's thread)
+
+
 def _sidebar(renderer, screen, lib, side, fonts, h):
+    """Every project, newest first, scrolled with the wheel or the bar at its right when they don't all fit (the
+    owner's call 2026-12-12: pages of ten cut names short)."""
+    global _side_pages
+    if folded():
+        return _folded_strip(renderer, screen, side, h)
     _title_font, row_font, small_font = fonts
     radius = max(4, h // 100)
     _panel(screen, side, radius)
@@ -165,35 +238,106 @@ def _sidebar(renderer, screen, lib, side, fonts, h):
     picked = (lib.get("extra") or {}).get("slug")
     x, y = side.left + max(8, side.width // 22), side.top + max(8, h // 64)
     screen.blit(small_font.render("Projects", True, GOLD), (x, y))
-    tiles, total, first = lib.get("tiles") or [], int(lib.get("total") or 0), int(lib.get("first") or 1)
-    if total > len(tiles):
-        count = small_font.render(f"{first}-{first + len(tiles) - 1} of {total}", True, DIM)
-        screen.blit(count, count.get_rect(topright=(side.right - x + side.left, y)))
+    fold = pygame.Rect(0, 0, _fold_size(h), _fold_size(h))
+    fold.topright = (side.right - max(6, side.width // 30), side.top + max(6, h // 80))
+    pygame.draw.rect(screen, PICKED, fold, border_radius=radius)
+    _arrow(screen, fold, pointing_left=True)
+    renderer._click_targets.append((fold, ("sidebar", True)))
     y += small_font.get_linesize() + max(6, h // 80)
     new = small_font.render("+ New project", True, DIM)
     new_top = side.bottom - max(8, h // 64) - new.get_height()
+    area = pygame.Rect(side.left + 6, y - 4, side.width - 12, max(0, new_top - 4 - (y - 4)))
+    tiles = lib.get("tiles") or []
     number_w = max((small_font.size(str(tile["number"]))[0] for tile in tiles), default=0)
-    row_h = row_font.get_linesize() + small_font.get_linesize() + max(6, h // 80)
+    bar_w = max(4, h // 160)
+    nx = x + number_w + max(6, side.width // 30)
+    text_width = area.right - bar_w - 10 - nx
+    line, gap = row_font.get_linesize(), max(6, h // 80)
+    rows = []
     for tile in tiles:
-        if y + row_h > new_top - 4:
-            break
-        row = pygame.Rect(side.left + 6, y - 4, side.width - 12, row_h)
-        mine = tile.get("key") == picked
-        if mine:
-            pygame.draw.rect(screen, PICKED, row, border_radius=radius)
-            pygame.draw.rect(screen, GREEN, (row.left, row.top + 6, max(3, h // 200), row.height - 12))
-        screen.blit(small_font.render(str(tile["number"]), True, DIM), (x, y + 3))
-        name = str(tile["title"]).removesuffix(" (open)")
-        nx = x + number_w + max(6, side.width // 30)
-        screen.blit(row_font.render(_fitted(row_font, name, side.right - nx - 10), True, GREEN if mine else TEXT), (nx, y))
-        note = ((tile.get("data") or {}).get("note") or "")
-        if note:
-            screen.blit(small_font.render(_fitted(small_font, note, side.right - nx - 10), True, DIM),
-                        (nx, y + row_font.get_linesize()))
-        renderer._click_targets.append((row, ("open", tile.get("key"))))
-        y += row_h + 4
+        lines = _wrapped(renderer, row_font, str(tile["title"]).removesuffix(" (open)"), text_width) or [""]
+        if len(lines) > NAME_LINES:
+            lines = lines[:NAME_LINES - 1] + [_fitted(row_font, " ".join(lines[NAME_LINES - 1:]), text_width)]
+        rows.append((tile, lines, len(lines) * line + small_font.get_linesize() + gap))
+    most = max(0, sum(tall + 4 for _tile, _lines, tall in rows) + 4 - area.height)
+    offset = int(getattr(renderer, "side_scroll", 0)) + _side_pages * max(line, area.height - line)
+    _side_pages = 0
+    if picked != getattr(renderer, "_side_picked", None):  # a project just opened: in sight
+        renderer._side_picked, top = picked, 0
+        for tile, _lines, tall in rows:
+            if tile.get("key") == picked:
+                if not offset <= top <= offset + area.height - tall:
+                    offset = top - area.height // 3
+                break
+            top += tall + 4
+    offset = renderer.side_scroll = max(0, min(offset, most))
+    track = pygame.Rect(area.right - bar_w - 2, area.top + 4, bar_w, max(1, area.height - 8))
+    thumb_h = max(bar_w * 4, track.height * area.height // max(1, area.height + most))
+    renderer._side_view = {"area": area, "most": most, "line": line, "page": max(line, area.height - line),
+                           "track": track, "thumb_h": thumb_h}
+    clip = screen.get_clip()
+    screen.set_clip(area.clip(clip) if clip else area)
+    cy = area.top + 4 - offset
+    for tile, lines, tall in rows:
+        row = pygame.Rect(area.left, cy - 4, area.width - (bar_w + 6 if most else 0), tall)
+        if row.bottom > area.top and row.top < area.bottom:
+            mine = tile.get("key") == picked
+            if mine:
+                pygame.draw.rect(screen, PICKED, row, border_radius=radius)
+                pygame.draw.rect(screen, GREEN, (row.left, row.top + 6, max(3, h // 200), row.height - 12))
+            screen.blit(small_font.render(str(tile["number"]), True, DIM), (x, cy + 3))
+            for n, text in enumerate(lines):
+                screen.blit(row_font.render(text, True, GREEN if mine else TEXT), (nx, cy + n * line))
+            note = ((tile.get("data") or {}).get("note") or "")
+            if note:
+                screen.blit(small_font.render(_fitted(small_font, note, text_width), True, DIM),
+                            (nx, cy + len(lines) * line))
+            # A double-click renames it (app.py; the owner's call 2026-12-12: a Rename button on every row crowded
+            # the names). Only the part in sight takes a click.
+            seen = row.clip(area)
+            if seen.height >= line // 2:
+                renderer._click_targets.append((seen, ("open", tile.get("key"))))
+        cy += tall + 4
+    screen.set_clip(clip)
+    if most:
+        pygame.draw.rect(screen, EDGE, track, border_radius=bar_w // 2)
+        thumb = pygame.Rect(track.left, track.top + (track.height - thumb_h) * offset // most, bar_w, thumb_h)
+        pygame.draw.rect(screen, TEXT, thumb, border_radius=bar_w // 2)
+        renderer._click_targets.append((track.inflate(bar_w * 2, 0), ("side_bar",)))
     screen.blit(new, (x, new_top))
     renderer._click_targets.append((pygame.Rect(side.left + 6, new_top - 4, side.width - 12, new.get_height() + 8), ("new",)))
+
+
+def request_side_scroll(pages):
+    """From BMO's thread: "scroll down" (negative pages go up) with the project list up; done on the next frame."""
+    global _side_pages
+    _side_pages += pages
+
+
+def scroll_side(renderer, notches=0):
+    """The mouse wheel over the project list (up is positive)."""
+    view = getattr(renderer, "_side_view", None)
+    if not view or not view["most"]:
+        return bool(view)
+    renderer.side_scroll = max(0, min(int(getattr(renderer, "side_scroll", 0) - notches * SCROLL_LINES * view["line"]),
+                                      view["most"]))
+    return True
+
+
+def drag_side(renderer, y):
+    """The project list's bar dragged (or clicked) at height `y`: the thumb's middle goes there."""
+    view = getattr(renderer, "_side_view", None)
+    if not view or not view["most"]:
+        return False
+    track, thumb_h = view["track"], view["thumb_h"]
+    share = (y - track.top - thumb_h / 2) / max(1, track.height - thumb_h)  # 0 at the top
+    renderer.side_scroll = int(max(0.0, min(1.0, share)) * view["most"])
+    return True
+
+
+def over_side(w, h, pos):
+    """Whether `pos` is over the project list (for the mouse wheel)."""
+    return not folded() and sides(w, h)[0].collidepoint(pos)
 
 
 def _little_bmo(renderer, size, mouth_open):
@@ -428,13 +572,15 @@ def _chips(renderer, screen, mode, bottom, area, small_font, h):
     return top
 
 
-def _talk(renderer, screen, shown, area, small_font, typing, mode=None, now=0.0):
+def _talk(renderer, screen, shown, area, small_font, typing, mode=None, now=0.0, slug=None):
     """The conversation, newest at the bottom, above the status line and the typing box: the open one (`typing`, its
     layout), or a one-line stand-in to click (none while BMO tidies up a full chat: typing waits, 2026-12-09)."""
     font, pad = renderer._typing_font_and_pad()
     box = _input_box(renderer, area, typing)
+    locked = bool((mode or {}).get("typing_locked"))
+    button_width = _file_button_width(screen.get_height())
     if typing is None:
-        locked = bool((mode or {}).get("typing_locked"))
+        box.width -= button_width + 8
         _panel(screen, box, max(4, area.height // 100))
         pygame.draw.rect(screen, DIM if locked else EDGE, box, 2, border_radius=max(4, area.height // 100))
         screen.blit(font.render(">", True, renderer.TYPING_EDGE), (box.left + pad, box.top + pad))
@@ -443,6 +589,14 @@ def _talk(renderer, screen, shown, area, small_font, typing, mode=None, now=0.0)
         screen.blit(font.render(_fitted(font, hint, box.right - pad - x), True, renderer.TYPING_HINT), (x, box.top + pad))
         if not locked:
             renderer._click_targets.append((box, ("type",)))
+    file_button = pygame.Rect(area.right - button_width, box.bottom - small_font.get_linesize() - 12,
+                              button_width, small_font.get_linesize() + 12)
+    _panel(screen, file_button, 5)
+    pygame.draw.rect(screen, DIM if locked else EDGE, file_button, 2, border_radius=5)
+    label = small_font.render("Open file", True, DIM if locked else TEXT)
+    screen.blit(label, label.get_rect(center=file_button.center))
+    if slug and not locked:
+        renderer._click_targets.append((file_button, ("project_action", "open_file", slug)))
     line_h, gap = small_font.get_linesize() + 2, max(4, small_font.get_linesize() // 3)
     bottom = box.top - 10
     if mode:
@@ -659,12 +813,33 @@ def render(renderer, lib, now, mode=None):
             below = ctrl_h - small_font.get_linesize()
     title = title_font.render(_fitted(title_font, shown.get("name", ""), title_room - right.left - 12), True, GREEN)
     screen.blit(title, (right.left, right.top))
+    if extra.get("slug"):  # click the name to rename it
+        renderer._click_targets.append((title.get_rect(topleft=(right.left, right.top)).inflate(8, 4),
+                                        ("project_action", "rename", extra["slug"])))
     y = right.top + title.get_height() + 2
     corner = "   ".join(part for part in (shown.get("status", ""), shown.get("worked", "")) if part)
     if corner:
         room = (ctrl_left if below else right.right) - right.left - 8
         screen.blit(small_font.render(_fitted(small_font, corner, room), True, DIM), (right.left, y + below // 2))
     y += small_font.get_linesize() + below + max(8, h // 64)
+    slug = extra.get("slug")
+    if slug:
+        # No "…" on them: the pixel font has none, and they read "FACTS_" (live 2026-12-12).
+        actions = (("Facts", "facts"), ("Save fact", "save_fact"), ("Log test", "log_test"),
+                   ("References", "references"), ("Open folder", "open_folder"), ("Export info", "export_information"),
+                   ("Models", "models"))
+        x, row = right.left, small_font.get_linesize() + 10
+        for label, action in actions:
+            surface = small_font.render(label, True, TEXT)
+            width = surface.get_width() + 12
+            if x + width > right.right:
+                x, y = right.left, y + row
+            hit = pygame.Rect(x, y, width, row - 4)
+            pygame.draw.rect(screen, PICKED, hit, border_radius=4)
+            screen.blit(surface, surface.get_rect(center=hit.center))
+            renderer._click_targets.append((hit, ("project_action", action, slug)))
+            x += width + 5
+        y += row + 4
     if extra.get("mode") == "notes":
         _notes_view(renderer, screen, shown, pygame.Rect(right.left, y, right.width, right.bottom - y), fonts, h)
     elif extra.get("mode") == "plan":
@@ -682,12 +857,16 @@ def render(renderer, lib, now, mode=None):
                     (bar.left + 8, bar.top + 6))
         _talk(renderer, screen, shown, pygame.Rect(right.left, bar.bottom + 12, right.width,
                                                    right.bottom - bar.bottom - 12),
-              small_font, getattr(renderer, "_typing_frame", None), mode, now)
+              small_font, getattr(renderer, "_typing_frame", None), mode, now, slug=slug)
     if button is not None and getattr(renderer, "brain_menu_open", False):
         _brain_menu(renderer, screen, button, small_font, h, mode)  # last, over the rest
+
+
+def _file_button_width(h):
+    return max(94, h // 5)
 
 
 def typing_span(w, h):
     """Where the typing box goes on this screen: under the conversation, not across the sidebar."""
     _side, right = sides(w, h)
-    return right.left, right.right
+    return right.left, right.right - _file_button_width(h) - 8

@@ -87,7 +87,7 @@ These are the set phrases BMO always handles the same way. The movie, game and l
 | Say | What it does |
 |---|---|
 | **set a timer for [time]** | Like "set a pasta timer for 8 minutes". It rings with a chime and BMO's voice, even while he's asleep. |
-| **remind me [when] to [something]** | Like "remind me in 20 minutes to check the oven" or "remind me tomorrow at 9 to call Sam". He says it back so you know he got it. |
+| **remind me [when] to [something]** | Like "remind me in 20 minutes to check the oven", "remind me on Friday at 3 to order filament" or "remind me tomorrow morning to call Sam". Dates and "a week from Friday" work too. He says it back so you know he got it. |
 | **how much time is left?** | Time left on each timer. "What reminders do I have?" lists your reminders. |
 | **cancel the timer** | Or "cancel the pasta timer", "cancel all timers", "cancel the reminder to water the basil". |
 
@@ -206,16 +206,16 @@ These are the set phrases BMO always handles the same way. The movie, game and l
 | Say | What it does |
 |---|---|
 | **list projects** | Your projects. |
-| **project mode** | Your projects in a sidebar, and the open one's own chat beside it: everything you say or type there goes in it, and he gets its last few messages back. Click a project, or say switch to and its name or number. Said, it always starts with Hey BMO; typed, it never needs it. Esc or "chat mode" goes back to his face. "Open workbench", "project area" and "show my projects" work too. |
+| **project mode** | Your projects in a sidebar, and the open one's own chat beside it: everything you say or type there goes in it, and he gets its last few messages back. Click a project, or say switch to and its name or number. Said, it always starts with Hey BMO; typed, it never needs it. Esc or "chat mode" goes back to his face. Typing, Tab takes the grey suggestion. The list's arrow folds it away for more room, and a long list scrolls. "Open workbench", "project area" and "show my projects" work too. |
 | **bring in [file] from downloads** | Copies it into the open project, and it goes with your next message, typed or said; pictures go to the Vision brain. "The newest download", "everything from my desktop" and any folder by name work too, and so does dropping a file on his screen in project mode. Always a copy: the original stays. Click its x above the typing box to leave it off the message. |
 | **compact the chat** | In project mode: folds the older chat into the project's running notes, keeping the newest messages. BMO warns at 70% full, and at 80% (answers a third slower) does it himself; typing, brain switching and talking wait until he's done. Closing a big project tidies it up first, so it opens quickly next time. In chat mode it's compacted in memory only, and not kept after he sleeps. "Tidy up the chat" and typing /compact work too. |
 | **move this chat into a project** | In chat mode (the face): makes a new project with this conversation and opens it in project mode, where everything is kept. "Save this chat as a project called Bird House" and "make this a project" work too. Chat mode keeps nothing after BMO sleeps; when a chat gets long he offers this, or to compact it. |
 | **show the notes** | In project mode: the running notes auto-compact keeps of the older chat, in place of the chat; "go back" or Esc for the chat. The chat scrolls back with the mouse wheel, Page Up or the bar at its right, as far as the last compact wall, which has a short summary; click it for the notes too. |
 | **voice off / voice on** | In project mode: answers only as text in the chat, or said out loud too. Click Voice on / Voice off at the top right too. "Text only", "turn your voice off" and "speak out loud" work too. The face always talks. |
 | **auto brains / manual brains** | In project mode. On Auto, BMO switches to the brain the work needs without asking, says so, and keeps it loaded for your next message. On Manual only you change it: click the brain menu at the top right, or say "use the coding brain", and if another brain would do better he says which. Click Auto or Manual at the top right too. "Brains on auto", "let me pick the brains" and "pick the brains for me" work too. |
-| **delete number 2 / delete project [name]** | With your project list up. He says its name and how many files it has, and it takes "Hey BMO, yes". "No", or saying nothing, keeps it. It goes to the Trash, so you can get it back from there. "Remove", "trash" and "get rid of" work too. Ask with the list closed and he opens it first. |
+| **delete number 2 / delete project [name]** | With your project list up. He says its name and how many files it has, and it takes "Hey BMO, yes". "No", or saying nothing, keeps it. It goes to the Trash, so you can get it back from there. "Remove", "trash" and "get rid of" work too. Said with the list closed, he puts it up, asks about that one straight away, and goes back to his face after. |
 | **current project** | The project that's open. "What am I working on?" works too. |
-| **create project [name]** | Makes a new project and opens it. |
+| **create project [name]** | Makes a new project and opens it. "New project called Bird House" and "start a project" work too; "new firmware project called Kiln Timer" (or 3D print, electronics, or your own in .bemo/templates) starts with files. |
 | **open project [name]** | Opens a project. It stays open until you close it or he sleeps or restarts. |
 | **close project** | Closes the project. |
 | **import project from USB** | Copies a project from a USB stick, checks it, and opens it. |
@@ -226,6 +226,14 @@ These are the set phrases BMO always handles the same way. The movie, game and l
 | **save project snapshot** | Saves the project as it is now, so you can go back to it. |
 | **undo last BMO change** | Undoes the last change BMO made to the project, when he can tell exactly what it was. |
 | **remember for this project [note]** | Adds a note to the project. |
+| **log a bench test** | In project mode: a form for a measurement (name, value, units, setup, conditions), kept apart from the project's settled facts. Said in one go, "log a bench test, name intake fan, value 23.8, units volts" saves it without the form, and anything left out stays blank. "Save that as a project fact" opens the form for a fact, with his last answer as its source; "show project facts" and "show project references" list them. |
+| **what's due?** | Tasks with due dates in your projects' notes, overdue first. "Any overdue tasks?", "what's due today?", "what's on my plate?", "is anything due tomorrow?" and "what do I need to do this week?" work too. "Add a task to order filament by Friday" puts one in the open project's TASKS.md; "list my tasks" and "mark the filament task done" too. |
+| **what did we do yesterday?** | What happened on your projects that day: exchanges, files and facts. "Today", "this week", "last week" and "on Friday" work too, and "on the heat pump" picks one project. "Give me a recap of yesterday" too. |
+| **list the measurements over 20 volts** | In project mode: facts, measurements and old values picked by number, unit or day. "Which facts are in millimeters?" and "what changed this week?" work too. |
+| **take a memo** | Saves what you say as a note in the open project's memos folder. "End memo" ends it; after about 3 seconds of quiet he asks "Are you done?", and Hey BMO, yes saves it while Hey BMO, no lets you go on. "Record a memo", "new memo", "take a note" and "start dictating" work too; "save the memo", "stop dictating" or Esc end it too. |
+| **how has the intake fan changed?** | In project mode: a measurement's readings, first to last, highest and lowest. "How is the intake fan trending?" too; "chart the intake fan" or "show me a chart of the intake fan" draws it. |
+| **what changed in plan.md today?** | In project mode, from BMO's snapshots. "Show the history of notes.md" too, and "put back yesterday's plan.md" asks for Hey BMO, yes, and can be undone. "The notes file" works for a name too. |
+| **save that as a prompt called [name]** | Keeps your last message, word for word, as your own command; "run my parts list" or "run the parts list" sends it again. They're files in .bemo/prompts you can edit. |
 | **what do you remember about this project?** | Reads the project's notes back, word for word. |
 | **what did we do on this project?** | The last three things done on the open project: which brain, what changed and whether the checks passed. "Where did we leave off?" and "catch me up" work too. |
 | **make a plan for [goal]** | A brain writes the steps and says which brain does each. Say Hey BMO, yes, to keep it as PLAN.md in the project, a file you can edit yourself. |
@@ -233,7 +241,7 @@ These are the set phrases BMO always handles the same way. The movie, game and l
 | **work on the next step** | Loads the brain the step needs and has it do that step, with the plan and the project's recent work, then checks it (its tests, compiling, or a 3D part's checks) and ticks it off if it passes. Keeping the plan was your yes for its brain switches; changing files and running code still ask. "Do step 3" picks one. |
 | **mark step [n] done** | Ticks a step off. "Skip step 3" and "undo step 2" work too. |
 | **put the project on hold** | Marks it on hold; "mark the project done" and "take the project off hold" work the same way, with "the project", its name, or "number 2" while the project list is up. The list shows each one's status and when it was last worked on, newest first. |
-| **rename the project to [name]** | Changes the name BMO says and shows; its folder stays as it is. |
+| **rename the project to [name]** | Changes the name BMO says and shows; its folder stays as it is. Double-clicking a project in the list, or clicking the open one's name at the top, renames it too. |
 | **show this project / show the plan** | The projects screen with the open project's conversation; "show the plan" puts its steps there instead, ticked off with the brain each needs, with the latest work and the newest files, and "go back" (no Hey BMO needed) brings the conversation back. "Show project [name]" switches to that one. |
 | **switch to [name] / next project** | With the projects screen up, without Hey BMO: opens that project beside the list. "Go to", "let's work on", "number 2" and "previous project" work too. |
 | **add a step [step]** | Adds a step at the end of the plan; "add a coding step ..." gives it to Coding. |

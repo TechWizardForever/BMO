@@ -4,7 +4,9 @@ import http.client
 import json
 import os
 import queue
+import shutil
 import socket
+import subprocess
 import threading
 import time
 from urllib.parse import urlparse
@@ -35,7 +37,7 @@ from systems.context_policy import (
     PROJECT, PROJECT_FILE_QUESTION, READ_ONLY_PROJECT_TOOLS,
     needs_archive_memory, tool_names_for_request, direct_specialist_route,
     compact_history, authorize_route, requires_verified_computer_action,
-    coding_work_request, needs_engineering,
+    coding_work_request, needs_engineering, firmware_authoring_only, FIRMWARE_HOST_TOOLS,
 )
 from systems.windows_screensaver import WindowsScreensaverManager
 from systems.first_boot import SetupView
@@ -49,7 +51,7 @@ from systems.sound import host_sound, needs_ok, parse_sound_command, plan_change
 from systems import calibration
 from systems import desktop_settings
 from systems.spoken_match import closest as closest_spoken
-from systems.typing_box import BrainPicked, Clicked, DropHint, Typed
+from systems.typing_box import BrainPicked, Clicked, DropHint, ProjectAction, Typed
 from systems.gui_control import (
     GUI_TOOL_SCHEMA, ROLE_HINTS, display_name, find_controls, numbered_view, open_dialog_text, parse_gui_command,
     resolve_window, view_changes,
@@ -94,6 +96,15 @@ def _abort_ollama_request(client) -> int:
             except OSError:
                 pass
     return count
+
+
+def _shutdown_http_request(request):
+    sock = (request or {}).get("sock")
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 class State(Enum):
@@ -340,6 +351,13 @@ class _StreamingSpeechPipeline:
                 self.chat.stop_event.wait(config.POST_SPEECH_COOLDOWN_SECONDS)
 
 # Clipboard controls: only when the owner asked for pasting/copying.
+# After about 3 s of quiet a memo asks "Are you done?" (the owner's design, 12-12); "end memo" ends it at once. This,
+# plus the 1.1 s BMO already waits to know a phrase is over, is that 3 s (measured end to end: 3.2 s).
+MEMO_QUIET_SECONDS = 2
+MEMO_START_SECONDS = 10  # but waits this long for its first words after "Go ahead"
+MEMO_ANSWER_SECONDS = 8  # "Are you done?": no answer in this long saves the memo (nobody's there)
+MEMO_MOST_SECONDS = 600  # and is never longer than this
+SYSTEM_PYTHON = "/usr/bin/python3"  # the desktop's own Python, with GTK, for BMO's file chooser (tools/pick_files.py)
 _CLIPBOARD_CONTROL = re.compile(r"\b(?:paste|clipboard|copy|cut)\b", re.IGNORECASE)
 
 # A promise to act with no tool call behind it ("I'll find and click it. One moment.").
@@ -580,13 +598,7 @@ class Chat:
                     logger.exception("Could not abort the Ollama request for cancel")
 
     def _close_handoff_connection(self):
-        conn = (getattr(self, "_handoff_request", None) or {}).get("conn")
-        sock = getattr(conn, "sock", None)
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+        _shutdown_http_request(getattr(self, "_handoff_request", None))
 
     def _turn_cancelled(self):
         cancel = getattr(self, "cancel_turn_event", None)
@@ -1075,6 +1087,14 @@ class Chat:
                 self.speak(message)
         except Exception:
             logger.exception("Could not read the update state")
+        try:
+            # Downloads left unfinished carry on each time he wakes, not only at login (2026-12-12: an engine build
+            # waiting for cmake would otherwise wait for the next login after the owner installed it).
+            from systems.downloads import resume_if_unfinished
+            if resume_if_unfinished():
+                logger.info("Carrying on with unfinished downloads in the background")
+        except Exception:
+            logger.exception("Could not check the downloads")
 
     # "Remind me ..." or a timer BMO couldn't read: he says how to put it, never a brain's "I'll remind you".
     _REMINDER_LIKE = re.compile(r"^(?:(?:please|can you|could you) )*(?:remind me (?:to|that|about|in|at|tomorrow|"
@@ -1484,7 +1504,18 @@ class Chat:
         if asked and view is not None and view.active and view.kind == "projects":
             return self._delete_from_list(command, asked)
         if asked:  # deleted from the list, by number or name. Never "number 1" with a stray word in front: that plays it.
-            return self._open_project_list(command, to_delete=True) if asked["says_project"] else False
+            if not asked["says_project"]:
+                return False
+            if "this" in asked:
+                return self._open_project_list(command, to_delete=True)
+            # Named from the face (live 2026-12-12): the list comes up and he asks about it straight away, then it
+            # goes again. It only opened the list, so it had to be said twice, and it stayed in project mode.
+            self._show_projects()
+            self._delete_asked = False
+            answered = self._delete_from_list(command, asked)
+            if self._delete_asked and self.library_view.active and not self.project_manager.active_slug:
+                self.library_view.close()  # back to his face; a name he couldn't find leaves the list up to pick from
+            return answered
         if view is not None and view.kind == "projects" and (self._screen_back(view, command)
                                                              or self._handle_project_switch(command)):
             return True
@@ -1856,13 +1887,14 @@ class Chat:
                 return self._say_local(command, "Which one? Say delete and its number.")
             item = view.items[0]
         else:
-            slug = manager.resolve_project(asked["name"])
+            slug = manager.resolve_project(asked["name"])  # exact only: a close name is never enough to delete
             item = next((row for row in view.items if row.key == slug), None) if slug else None
             if item is None:
                 return self._say_local(command, f"I don't see a project called {asked['name']}. Say delete and its number.")
         name = item.title.removesuffix(" (open)")
         count = manager.file_count(item.key)
         files = f" It has {count} file{'' if count == 1 else 's'}." if count else ""
+        self._delete_asked = True
         approved = self._confirm_by_voice(f"Delete the project {name}?{files} It goes to the Trash. Say Hey BMO, yes, or no.",
                                           tag="PROJECT_DELETE", target=item.key,
                                           extra_yes={"delete it", "yes delete it"},
@@ -1884,6 +1916,12 @@ class Chat:
         view = self.library_view
         self.note_user_activity()
         logger.info("LIBRARY {}{}", action, f" {number}" if number else "")
+        if view.kind == "projects" and action in ("down", "up", "top", "bottom"):
+            # The project list is one list now, scrolled on the screen (2026-12-12), not pages of ten.
+            from systems import project_screen
+            project_screen.request_side_scroll({"down": 1, "up": -1, "top": -10**6, "bottom": 10**6}[action])
+            self.state = State.READY
+            return True
         if action in ("down", "up"):
             if view.scroll(1 if action == "down" else -1):
                 self.state = State.READY  # the page turning is the answer
@@ -2118,7 +2156,7 @@ class Chat:
             response = report(state)
         return self._say_local(command, response)
 
-    def _warm_runtime_prompt(self, *, background=False):
+    def _warm_runtime_prompt(self, *, background=False, cancel=None):
         """Prime the exact chat prefix of the active model.
 
         A weight-only Ollama preload is not enough: the first real turn can still
@@ -2152,38 +2190,50 @@ class Chat:
         }
         if tools:
             kwargs["tools"] = tools
-        if background:
-            # A plain connection whose socket a brain swap can shut (_stop_background_warmup): closing an
-            # Ollama client from another thread doesn't reach the socket, and the request ran on (2026-10-27).
-            warmup = {"model": kwargs["model"], "conn": None, "stopped": False}
-            self._background_warmup = warmup
+        if background or cancel is not None:
+            # Keep the socket even after HTTPConnection hands it to an HTTP/1.0 response.
+            warmup = {"model": kwargs["model"], "conn": None, "sock": None, "stopped": False}
+            holder = "_background_warmup" if background else "_compaction_request"
+            setattr(self, holder, warmup)
+
+            def stopped():
+                return warmup["stopped"] or (cancel is not None and cancel.is_set())
 
             def _warm():
                 try:
-                    from ollama._client import _parse_host  # the host the ollama library itself would use
+                    from ollama._client import _parse_host
                     host = urlparse(_parse_host(os.getenv("OLLAMA_HOST")))
                     conn = http.client.HTTPConnection(host.hostname or "127.0.0.1", host.port or 11434, timeout=900)
                     warmup["conn"] = conn
-                    if warmup["stopped"]:
+                    if stopped():
                         return
                     conn.connect()
-                    if warmup["stopped"]:
+                    warmup["sock"] = conn.sock
+                    if stopped():
                         return
                     conn.request("POST", "/api/chat", body=json.dumps(kwargs, default=str),
                                  headers={"Content-Type": "application/json"})
-                    response = json.loads(conn.getresponse().read() or b"{}")
-                    logger.info("LATENCY background prompt warmup {} prefill={:.2f}s prompt_tokens={}",
-                                kwargs["model"], float(response.get("prompt_eval_duration") or 0) / 1e9,
-                                int(response.get("prompt_eval_count") or 0))
+                    with conn.getresponse() as response:
+                        if response.status != 200:
+                            logger.warning("Prompt warmup for {} returned HTTP {}", kwargs["model"], response.status)
+                            return
+                        result = json.loads(response.read() or b"{}")
+                    if not stopped():
+                        logger.info("LATENCY prompt warmup {} prefill={:.2f}s prompt_tokens={}",
+                                    kwargs["model"], float(result.get("prompt_eval_duration") or 0) / 1e9,
+                                    int(result.get("prompt_eval_count") or 0))
                 except Exception:
-                    if not warmup["stopped"]:
-                        logger.warning("Background prompt warmup failed for {}", kwargs["model"])
+                    if not stopped():
+                        logger.warning("Prompt warmup failed for {}", kwargs["model"])
                 finally:
                     if warmup["conn"] is not None:
                         warmup["conn"].close()
-                    if getattr(self, "_background_warmup", None) is warmup:
-                        self._background_warmup = None
-            threading.Thread(target=_warm, name="bemo-prompt-warmup", daemon=True).start()
+                    if getattr(self, holder, None) is warmup:
+                        setattr(self, holder, None)
+            if background:
+                threading.Thread(target=_warm, name="bemo-prompt-warmup", daemon=True).start()
+            else:
+                _warm()
             return
         warm_response = ollama.chat(**kwargs)
         try:
@@ -2290,15 +2340,15 @@ class Chat:
                     if not prompt:
                         self.state = State.READY
                         continue
-                    self._stop_condense()  # the owner comes first (2026-12-10)
-                    self._last_round = None  # this turn's own round is condensed after it, never an older one
 
-                    if isinstance(prompt, (Clicked, BrainPicked, DropHint)):  # a click or drop on the screen (2026-12-08)
+                    if isinstance(prompt, (Clicked, BrainPicked, DropHint, ProjectAction)):
                         self.state = State.THINKING
                         if isinstance(prompt, Clicked):
                             self._open_clicked(prompt)
                         elif isinstance(prompt, BrainPicked):
                             self._pick_brain(prompt)
+                        elif isinstance(prompt, ProjectAction):
+                            self._run_project_action(prompt)
                         else:
                             self.state = State.RESPONDING
                             self.speak("Files go into a project. Say project mode, open a project, and drop it on my "
@@ -2405,7 +2455,7 @@ class Chat:
         rounds could each add 10,000 characters unchecked). Returns how many characters were cut."""
         per_token = float(config.PROMPT_CHAR_PER_TOKEN_BUDGET)
         room = int(self._effective_context() * per_token
-                   - int(getattr(config, "ANSWER_RESERVE_TOKENS", 0) or 0) * per_token
+                   - self._reply_reserve_tokens() * per_token
                    - len(json.dumps(tools or [], default=str)))
 
         def size(message):
@@ -3000,16 +3050,18 @@ class Chat:
         hotwords = self._stt_hotwords()
         if hotwords:
             transcribe_kwargs["hotwords"] = hotwords
-        try:
-            segments, _ = self.stt.transcribe(samples, **transcribe_kwargs)
-        except TypeError as exc:
-            # Older faster-whisper builds may not expose hotwords. Preserve the
-            # rest of the wake improvements instead of breaking STT startup.
-            if "hotwords" not in str(exc):
-                raise
-            transcribe_kwargs.pop("hotwords", None)
-            segments, _ = self.stt.transcribe(samples, **transcribe_kwargs)
-        segments = list(segments)
+        # One at a time: a memo writes its phrases down on a thread of its own while "are you done?" is heard here.
+        with self.__dict__.setdefault("_stt_lock", threading.Lock()):
+            try:
+                segments, _ = self.stt.transcribe(samples, **transcribe_kwargs)
+            except TypeError as exc:
+                # Older faster-whisper builds may not expose hotwords. Preserve the
+                # rest of the wake improvements instead of breaking STT startup.
+                if "hotwords" not in str(exc):
+                    raise
+                transcribe_kwargs.pop("hotwords", None)
+                segments, _ = self.stt.transcribe(samples, **transcribe_kwargs)
+            segments = list(segments)
         text = " ".join(segment.text.strip() for segment in segments).strip()
         if not text:
             return None
@@ -3433,7 +3485,7 @@ class Chat:
             return False
         warmup["stopped"] = True
         self._background_warmup = None
-        sock = getattr(warmup.get("conn"), "sock", None)
+        sock = warmup.get("sock") or getattr(warmup.get("conn"), "sock", None)
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)  # its wait ends at once, and Ollama drops the request
@@ -4055,7 +4107,7 @@ class Chat:
         self.speak(question)
         deadline = time.monotonic() + float(timeout or config.SPECIALIST_SWITCH_APPROVAL_TIMEOUT_SECONDS)
         self._awaiting_answer_until = deadline  # the ear on BMO's face while he waits for the answer
-        hinted = False
+        hinted = woke_alone = False
         while not self.stop_event.is_set() and time.monotonic() < deadline:
             # listen() performs the existing local Whisper transcription, no
             # new model or LLM call. It uses the already calibrated microphone.
@@ -4080,8 +4132,12 @@ class Chat:
                                                       "do it", "yes do it", "sure thing"}:
                 answer = "yes"  # a brain switch takes everyday yeses (decided 2026-10-19: plain yes)
             if not answer:
+                # "Hey BMO" heard on its own, and "yes" after it (live 2026-12-12: the yes was lost): it counts as said
+                # with Hey BMO.
                 logger.info("{} ignored wake-only response", tag)
+                woke_alone = woke
                 continue
+            woke, woke_alone = woke or woke_alone, False
             # Declining is always safe, so a bare "no" counts. Approving
             # still needs the explicit Hey Bemo prefix.
             if answer in negative:
@@ -4376,13 +4432,13 @@ class Chat:
             return brief + (
                 "Brains are on Auto: BMO switches without asking the owner, and the brain that answers stays loaded "
                 "for the next message. Do the work yourself when you can do it well. When another brain would clearly "
-                "do this request better, reply with only its ROUTE line, for example ROUTE: HEAVY_CODING, and nothing "
-                "else; it gets the same request, with the project's notes and plan. Don't switch for a short question "
+                "do this request better, reply only with its ROUTE line from the list; it gets the same request, "
+                "with the project's notes and plan. Don't switch for a short question "
                 "you can answer, and never route to yourself.")
         return brief + (
             "Brains are on Manual: the owner picks the brain, so never reply with a ROUTE line. Do the work yourself as "
-            "well as you can. If another brain would clearly do it better, end with one short sentence saying which, "
-            "like: The Coding brain would do this better.")
+            "well as you can. Suggest a different brain only if its specific capability would help. "
+            "Never recommend the brain that is already loaded.")
 
     def set_project_brains(self, mode):
         """The Auto / Manual toggle, from the window's thread. The brains hear it from their next turn."""
@@ -4451,29 +4507,35 @@ class Chat:
         """A file or folder dropped on BMO's window, from the window's thread. In project mode it's copied into the open
         project now, beside the typing box, and goes with the next message: True. Elsewhere BMO says how when he's
         listening: False."""
-        from systems import project_files
         slug = self.project_manager.active_slug if self._project_mode() else None
         self.note_user_activity()
         if not slug:
             self._typed_inbox().append(DropHint())
             return False
+        self._copy_project_attachments([Path(path)], slug)
+        return True
+
+    def _copy_project_attachments(self, paths, slug, *, background=True):
+        from systems import project_files
         workspace = self.project_manager._workspace(slug)
         with self._visual_lock:
             self._copying = getattr(self, "_copying", 0) + 1
 
         def copy():
             try:
-                placed = project_files.copy_in([Path(path)], workspace)
+                placed = project_files.copy_in(paths, workspace)
                 self._attach(placed, slug)
-                logger.info("FILES dropped into {}: {}", slug, len(placed))
+                logger.info("FILES attached to {}: {}", slug, len(placed))
                 self._refresh_project_page()
             except Exception:
                 logger.exception("Could not copy a dropped file into the project")
             finally:
                 with self._visual_lock:
                     self._copying -= 1
-        threading.Thread(target=copy, name="bemo-drop", daemon=True).start()
-        return True
+        if background:
+            threading.Thread(target=copy, name="bemo-drop", daemon=True).start()
+        else:
+            copy()
 
     def _take_attachments(self, user_input):
         """The files waiting go with this message: their names in the chat, pictures to the brain as pictures, and the
@@ -4632,7 +4694,15 @@ class Chat:
             message_id = self._session_only_id
         if message_id:
             prompt_content = str(content)
-            limit = int(config.PROJECT_MESSAGE_CHAR_LIMIT if self._project_mode() else config.RECENT_MESSAGE_CHAR_LIMIT)
+            project_mode = self._project_mode()
+            if project_mode and role == "assistant":
+                from systems.compaction import tidy_text
+                prompt_content = tidy_text(prompt_content, named_only=True)
+            limit = int(config.PROJECT_MESSAGE_CHAR_LIMIT if project_mode else config.RECENT_MESSAGE_CHAR_LIMIT)
+            if len(prompt_content) > limit and message_id < 0:
+                # Chat mode keeps no archive: the whole of it stays here, for a move into a project (review
+                # 2026-12-12: the end of a long reply was lost when the chat became a project).
+                self.__dict__.setdefault("_session_full", {})[message_id] = str(content)
             if len(prompt_content) > limit:
                 prompt_content = (
                     prompt_content[:limit]
@@ -4718,7 +4788,7 @@ class Chat:
                 item = view.item(library.spoken_number(number.group(1)) or 0)
                 slug = item.key if item is not None else None
             else:
-                slug = pm.resolve_project(re.sub(r" project$", "", target)) or pm.resolve_project(target)
+                slug = pm.find_project(re.sub(r" project$", "", target)) or pm.find_project(target)
             if not slug:
                 return None
         if not slug:
@@ -4747,11 +4817,11 @@ class Chat:
             new = spelled.group(0) if spelled else heard
             if new == new.lower():
                 new = " ".join(word[:1].upper() + word[1:] for word in new.split())
-            other = pm.resolve_project(new)
-            if other and other != slug:
-                return self._say_local(command, f"There's already a project called {new}.")
-            pm.rename_project(slug, new)
-            reply = f"Okay, {name} is called {new} now."
+            try:
+                renamed = pm.rename_project(slug, new)
+            except (ValueError, FileNotFoundError) as exc:
+                return self._say_local(command, str(exc))
+            reply = f"Okay, {name} is called {renamed['name']} now."
         else:
             status = {"hold": "on hold", "done": "done", "active": "active"}[action]
             pm.set_project_status(slug, status)
@@ -4847,6 +4917,7 @@ class Chat:
                     reason = str(result.get("reason") or "")
                     if result.get("ok"):
                         slug = str(result.get("slug") or "")
+                        self._import_project_talk(slug)
                         try:
                             metadata = self.project_manager.open_project(slug)
                             name = str(metadata.get("name") or result.get("name") or slug)
@@ -4966,7 +5037,29 @@ class Chat:
             self._archive_local_exchange(command, response)
             return True
 
-        create_match = re.match(r"^(?:create|new|make) project\s+(.+)$", command, re.I)
+        # From a template (2026-12-12): "new firmware project called Kiln Timer".
+        templated = re.match(r"^(?:create|new|make|start)(?: a| an)?(?: new)? (?P<kind>[a-z0-9 ]+?) project[\s,:]+"
+                             r"(?:(?:called|named|titled)[\s,:]+)?(?P<name>.+)$", put_right(command), re.I)
+        if templated:
+            from systems import project_templates
+            root = Path(config.DATA_ROOT) / "templates"
+            template = project_templates.which(templated.group("kind"), root)
+            name = re.sub(r"[\s.!?,]+$", "", templated.group("name")).strip()
+            if template and name and not self.project_manager.resolve_project(name):
+                self._compact_before_closing()
+                metadata = self.project_manager.create_project(name)
+                written = project_templates.apply(template, self.project_manager.active_workspace, metadata["name"], root)
+                self.project_manager.index_project(metadata["slug"], now=True)
+                self._follow_project()
+                response = (f"Created and opened {metadata['name']}, from the {template} template: "
+                            f"{len(written)} starter file{'s' if len(written) != 1 else ''}.")
+                self.state = State.RESPONDING
+                self.speak(response)
+                self._archive_local_exchange(command, response)
+                return True
+        # "New project called Bench Scratch" was named "called Bench Scratch" (live 2026-12-10 and 12-12).
+        create_match = re.match(r"^(?:create|new|make|start)(?: a| an)?(?: new)? project[\s,:]+(?:(?:called|named|"
+                                r"titled)[\s,:]+)?(.+)$", command, re.I)
         if create_match:
             name = re.sub(r"[\s.!?,]+$", "", create_match.group(1)).strip()  # live 2026-10-23: "Garden."
             try:
@@ -4997,6 +5090,7 @@ class Chat:
             open_match = re.match(r"^(?:open|load)\s+(.+?)\s+project$", command, re.I)
         if open_match:
             target = open_match.group(1).strip()
+            target = self.project_manager.find_project(target) or target  # Whisper's version of its name
             try:
                 if (self.project_manager.resolve_project(target) or "") != self.project_manager.active_slug:
                     self._compact_before_closing()  # the project being left, if its chat is big (2026-12-10)
@@ -5205,7 +5299,7 @@ class Chat:
             else:
                 self.state = State.THINKING
                 try:
-                    result = self.project_manager.export_active_project()
+                    result = self.project_manager.export_active_project(self._project_talk_for_export())
                     if result.get("ok"):
                         response = "Project exported and verified on the removable drive."
                     elif result.get("reason") == "no-removable-drive":
@@ -7255,11 +7349,6 @@ class Chat:
                 self.speak(response)
                 self._archive_local_exchange(command, response)
                 return True
-            if task.get("project_slug"):
-                try:
-                    self.project_manager.activate_slug(str(task["project_slug"]))
-                except Exception:
-                    logger.exception("Could not restore task project")
             self.respond(
                 str(task.get("original_request", "")),
                 resume_task_id=str(task.get("id")),
@@ -7528,9 +7617,18 @@ class Chat:
         if self._handle_show_notes(command):
             return True
 
+        if self._handle_project_fact_capture(command):
+            return True
+
         if self._handle_plan_command(command):
             return True
 
+        if self._handle_day_question(command) or self._handle_task_command(command) or self._handle_file_history(command):
+            return True
+        if self._handle_fact_question(command) or self._handle_trend_question(command) or self._handle_memo(command):
+            return True
+        if self._handle_saved_prompt(command):
+            return True
         if self._handle_work_log_question(command):
             return True
 
@@ -7712,8 +7810,7 @@ class Chat:
         if tool_mode:
             budget = max(4500, budget - int(config.PROJECT_TOOL_SCHEMA_CHAR_RESERVE))
         # Room for the answer (2026-10-31): it never had any, so a full prompt squeezed the reply.
-        budget = max(1800, budget - int(int(getattr(config, "ANSWER_RESERVE_TOKENS", 0) or 0)
-                                        * config.PROMPT_CHAR_PER_TOKEN_BUDGET))
+        budget = max(1800, budget - int(self._reply_reserve_tokens() * config.PROMPT_CHAR_PER_TOKEN_BUDGET))
 
         # STATIC PREFIX: never vary this for a given role unless its policy is
         # intentionally changed. Re-sending it through the chat API is harmless;
@@ -7734,6 +7831,7 @@ class Chat:
                 messages.append({"role": "system", "content": owner_notes})
                 used += len(owner_notes)
         brains = self._project_brains()
+        measurement_recall = ""
         if brains:
             # Project mode (2026-12-09): the same words every turn while the project, brain and toggle stay the same.
             piece = self._project_mode_brief(brains)
@@ -7742,10 +7840,12 @@ class Chat:
             notes = self._running_notes()
             if notes:
                 # The chat before the messages below, summed up by auto-compact; it changes only when it compacts.
-                from systems.compaction import NOTES_LABEL, fitted_notes
+                from systems.compaction import MEASUREMENT_RECALL, NOTES_LABEL, fitted_notes
                 piece = NOTES_LABEL + fitted_notes(notes, int(config.COMPACT_NOTES_CHARS))
                 messages.append({"role": "system", "content": piece})
-                used += len(piece)
+                if self.active_profile_name == config.MAIN_MODEL_PROFILE:
+                    measurement_recall = MEASUREMENT_RECALL
+                used += len(piece) + len(measurement_recall)
             if handoff_view:
                 # A hand-off from the brain before it (2026-12-10, systems/handoff.py): in place of the chat between
                 # the notes and the messages below, which it never read.
@@ -7978,6 +8078,10 @@ class Chat:
                 "content": "TURN-SPECIFIC CONTEXT (not policy):\n\n" + "\n\n".join(turn_pieces),
             })
 
+        # Main follows the unit rule here when a short question asks for several measurements.
+        if measurement_recall:
+            messages.append({"role": "system", "content": measurement_recall})
+
         # Keep the live request last. Vision attachments belong only to the live
         # user turn; text-only roles never receive unsupported image payloads.
         if self.active_profile.get("vision") and self._selected_image_paths:
@@ -8025,6 +8129,9 @@ class Chat:
     def _effective_context(self):
         profile_ctx = self.active_profile.get("num_ctx")
         return int(profile_ctx or config.OLLAMA_NUM_CTX)
+
+    def _reply_reserve_tokens(self):
+        return int(self.active_profile.get("reply_reserve", getattr(config, "ANSWER_RESERVE_TOKENS", 0)) or 0)
 
     def _keep_alive(self):
         return self.active_profile.get("keep_alive", config.OLLAMA_KEEP_ALIVE)
@@ -8089,7 +8196,8 @@ class Chat:
     def _ollama_options(self, *, summary=False):
         profile = self.active_profile
         num_predict = int(config.SUMMARY_NUM_PREDICT) if summary else int(profile.get("num_predict", 1024))
-        if not summary and self.active_profile_name == "normal":
+        role = ((getattr(self, "active_profile", None) or {}).get("role") or self.active_profile_name)
+        if not summary and role == "normal":
             runtime_cap = getattr(self, "_runtime_num_predict_cap", None)
             if runtime_cap:
                 num_predict = min(num_predict, int(runtime_cap))
@@ -8762,7 +8870,9 @@ class Chat:
         """
         if not getattr(config, "CODE_SAVE_BLOCKS", True):
             return ""
-        from systems.code_blocks import changes_existing, extract_files, versioned_destination, wants_files
+        from systems.code_blocks import (
+            changes_existing, extract_files, platformio_bundle_paths, same_file_content, versioned_destination, wants_files,
+        )
         offer = self._offer_just_accepted(request)
         if offer:
             request = offer  # "yes" to "Want me to write a snake game?": name and save as that request
@@ -8781,11 +8891,22 @@ class Chat:
                 raise ValueError("outside the code folder")
             return path
 
+        editing_existing = changes_existing(request)
+        if not editing_existing:
+            try:
+                files = platformio_bundle_paths(files, target)
+            except (OSError, ValueError) as exc:
+                logger.warning("CODE could not select a firmware directory: {}", type(exc).__name__)
+                return "I couldn't save the code as a file." + self._details_hint()
         saved, written = [], []
         for item in files:
             rel = item.path
             try:
-                replace = target(rel).exists() and changes_existing(request) and self._confirm_by_voice(
+                path = target(rel)
+                if editing_existing and same_file_content(path, item.content):
+                    saved.append(rel)
+                    continue
+                replace = path.exists() and editing_existing and self._confirm_by_voice(
                     f"{rel} already exists. Replace it? Say Hey BMO, yes, or just say no.",
                     tag="CODE_OVERWRITE", target=rel)
                 if not replace:
@@ -8796,11 +8917,8 @@ class Chat:
                 if in_project:
                     pm.write_workspace_file(rel, item.content)
                 else:
-                    path = target(rel)
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = path.with_name(path.name + ".tmp")
-                    tmp.write_text(item.content, encoding="utf-8")
-                    os.replace(tmp, path)
+                    from systems.projects import _atomic_write_text
+                    _atomic_write_text(target(rel), item.content)
                 saved.append(rel)
                 written.append(rel)
                 logger.info("CODE saved {} ({} lines) to {}", rel, item.content.count("\n"),
@@ -8975,6 +9093,17 @@ class Chat:
         return (" The details are on my screen." if mode == "text"
                 else " Say Hey BMO, text mode, to read the details.")
 
+    def _strip_coding_self_recommendation(self, text):
+        """Remove a trailing referral to the current Coding brain without changing the code."""
+        if sum(line.lstrip().startswith("```") for line in text.splitlines()) % 2:
+            return text
+        return re.sub(
+            r"(?:^|(?<=[.!?\n]))\s*(?:[-*]\s+)?\*{0,2}(?:the\s+)?coding brain\s+"
+            r"(?:would|will)\s+(?:be (?:best|better)(?: at this)?|do (?:this|it) better)"
+            r"\s*[.!?]?\*{0,2}\s*$",
+            "", text, flags=re.IGNORECASE,
+        ).rstrip()
+
     def _coding_spoken_text(self, text):
         """Speak a short summary of finished work in whole sentences only."""
         cleaned = re.sub(r"```.*?```", " ", text, flags=re.S)
@@ -9001,6 +9130,12 @@ class Chat:
                                r"the (?:first|second|third|last) one|correct|right|exactly|absolutely|definitely|"
                                r"that'?s (?:it|right|the one)|no|nope)\b")
 
+    def _active_role(self):
+        """The active brain's job: "normal" (Main), "coding" or "engineering". A local brain says it in its profile;
+        before, its own name was taken for the job, and a local Engineering brain got none of Engineering's tools
+        (review 2026-12-12). Written out where it's used too, as the older tests copy those methods on their own."""
+        return (getattr(self, "active_profile", None) or {}).get("role") or self.active_profile_name
+
     def _tool_schemas_for_active_profile(self, user_input=""):
         tools = self._shared_tool_schemas()
         if config.ENABLE_ENGINEERING_TOOLS and self.active_profile.get("engineering_tools"):
@@ -9023,7 +9158,7 @@ class Chat:
                              if t["function"]["name"] in READ_ONLY_PROJECT_TOOLS)
         allowed = tool_names_for_request(
             user_input,
-            self.active_profile_name,
+            ((getattr(self, "active_profile", None) or {}).get("role") or self.active_profile_name),
             bool(self.project_manager.active_slug),
         )
         # A short answer to Main's own question ("yes", "do it", "that one") keeps the tools of the turn that
@@ -9072,6 +9207,16 @@ class Chat:
                 (self.project_manager.active_slug, self.active_profile_name), set())  # each brain its own, as it read
             offered.update(allowed & {item.get("function", {}).get("name") for item in tools})
             allowed = allowed | offered
+        if self.active_profile.get("project_tools") and firmware_authoring_only(user_input):
+            allowed -= FIRMWARE_HOST_TOOLS | {
+                "select_project_image", "checkpoint_task", "set_project_fact", "supersede_project_fact",
+            }
+            slug = self.project_manager.active_slug
+            if slug and not self.project_manager.project_facts(slug):
+                allowed.discard("get_project_facts")
+            if slug and next(self.project_manager._iter_all_project_files(slug), None) is None:
+                allowed -= {"list_project_files", "read_project_file", "search_project", "search_project_assets",
+                            "replace_project_text", "show_project_diff"}
         selected = [item for item in tools if item.get("function", {}).get("name") in allowed]
         # Advertise only routes actually supported by the ORIGINAL task.
         # Models previously hallucinated GENERAL_IMAGE_READ with zero images,
@@ -9199,6 +9344,15 @@ class Chat:
         if config.ENABLE_ENGINEERING_TOOLS and name in ENGINEERING_TOOL_NAMES:
             if not self.active_profile.get("engineering_tools"):
                 return "Engineering tools are only available to the Engineering / Deep Reasoning profile."
+            if name in {"inspect_cad", "inspect_engineering_file"} and pm is not None and pm.active_slug:
+                arguments = dict(arguments or {})
+                for key in ("path", "other_path"):
+                    value = arguments.get(key)
+                    if value and not Path(str(value)).expanduser().is_absolute():
+                        try:
+                            arguments[key] = str(pm._safe_workspace_path(str(value)))
+                        except ValueError as exc:
+                            return f"Tool error: {exc}"
             if name in ("make_cad_model", "make_cad_part"):
                 # The folder is BMO's choice, never the model's: the open project's models/ folder, else ~/BMO-3D.
                 arguments = {k: v for k, v in dict(arguments or {}).items() if k != "_output_dir"}
@@ -9383,7 +9537,7 @@ class Chat:
         response_class = getattr(self, "_runtime_response_class", "")
         short_sentence_cap = (
             (1 if response_class == "brief" else 2)
-            if self.active_profile_name == "normal"
+            if ((getattr(self, "active_profile", None) or {}).get("role") or self.active_profile_name) == "normal"
             and (response_class == "brief" or (response_class == "default" and not config.ENGINE_READY))
             and not tools else None
         )
@@ -9631,7 +9785,7 @@ class Chat:
             # last incomplete sentence to TTS or recording assistant history.
             if (
                 full_text and not tool_calls and not route_signal
-                and self.active_profile_name == "normal"
+                and ((getattr(self, "active_profile", None) or {}).get("role") or self.active_profile_name) == "normal"
             ):
                 completed = self._finish_main_sentence(messages, full_text)
                 if completed != full_text:
@@ -9691,9 +9845,6 @@ class Chat:
                 and not tool_calls
                 and not route_signal
             )
-            # As the brain read and wrote it, for condensing the answer after it (_condense_newest).
-            self._last_round = {"messages": kwargs["messages"], "tools": tools,
-                                "reply": str(assistant_message.get("content") or "")}
             return assistant_message, full_text.strip(), tool_calls
         except Exception:
             if speech is not None:
@@ -9799,6 +9950,7 @@ class Chat:
             if not baseline.get("ok") and baseline.get("reason") != "git-not-installed":
                 logger.warning("Could not make pre-change snapshot: {}", baseline)
 
+        firmware_only = bool(self.active_profile.get("project_tools") and firmware_authoring_only(user_input))
         tools = self._tool_schemas_for_active_profile(user_input)
         if suppress_handoffs:
             tools = [x for x in tools if x.get("function", {}).get("name") != "request_capability_handoff"]
@@ -9806,6 +9958,19 @@ class Chat:
             user_input,
             tool_schema_chars=len(json.dumps(tools, ensure_ascii=False, default=str)),
         )
+        if firmware_only:
+            messages.insert(max(1, len(messages) - 1), {
+                "role": "system",
+                "content": (
+                    "Write the firmware for the requested board. Put complete source and configuration files first "
+                    "as named code blocks, then brief setup notes. For PlatformIO, put the application in src/main.cpp "
+                    "with Arduino.h for Arduino, or declare a different src_dir in platformio.ini. Before answering, "
+                    "match every third-party include to its package in lib_deps. For example, ArduinoJson.h requires "
+                    "bblanchon/ArduinoJson. Match the build instructions to the files supplied. For other frameworks, "
+                    "declare all target libraries in the manifest or list them once in setup. Check existing project "
+                    "files only when they help. Local desktop checks are unnecessary for this request."
+                ),
+            })
         gui_intro = self._gui_preobserve(tools)
         if gui_intro:
             messages.extend(gui_intro)
@@ -9936,9 +10101,16 @@ class Chat:
                     final_response = content
                     break
 
+                if self._last_done_reason == "length":
+                    logger.warning("TOOLS ignored a tool call from a response cut off at its token limit")
+                    final_response = content
+                    break
                 fresh_calls = []
+                offered = {schema["function"]["name"] for schema in tools} if firmware_only else set()
                 for call in tool_calls:
-                    key = json.dumps(self._tool_call_parts(call), sort_keys=True, default=str)
+                    name, arguments = self._tool_call_parts(call)
+                    denied = firmware_only and name not in offered
+                    key = json.dumps((name, {} if denied else arguments), sort_keys=True, default=str)
                     if key not in calls_made:
                         calls_made.add(key)
                         fresh_calls.append(call)
@@ -9955,7 +10127,10 @@ class Chat:
                     name, arguments = self._tool_call_parts(call)
                     logger.info("Bemo tool call: {}({})", name, self._tool_args_summary(arguments))
                     started = time.monotonic()
-                    output = self._execute_tool(name, arguments)
+                    if firmware_only and name not in offered:
+                        output = "That tool is unavailable for this firmware request. Continue with the source and build instructions."
+                    else:
+                        output = self._execute_tool(name, arguments)
                     output_text = str(output)
                     self._note_tool_for_work_log(name, arguments, output_text)
                     logger.info("Bemo tool done: {} in {:.2f} s ({} characters back)", name,
@@ -10055,6 +10230,535 @@ class Chat:
         r"|^(?:read |show |tell me |give me |play )?(?:me )?(?:the |this |my )?(?:project'?s? )?(?:work|project) "
         r"(?:log|blog|lock|history)(?: for (?:(?:this|the|my) project|(?:the |my )?(?P<name4>.+?)(?: project)?))?$")
 
+    # --- Days, tasks and fact questions, answered without a brain (2026-12-12: systems/daily_log.py, tasks_md.py,
+    # fact_query.py). Wording OK'd by the owner 2026-12-12.
+    @staticmethod
+    def _heard(command):
+        """The words for matching, with Whisper's usual mishearings of these questions put right (systems/sound_alikes.py:
+        "what's do?" for what's due, heard through BMO's own voice 2026-12-12). The brain still gets the words as heard."""
+        return Chat._normalize_command_text(put_right(Chat._normalize_command_text(command))).strip(" .?!")
+
+    _DAY_STEM = re.compile(r"^(?:so |okay |ok )?(?:(?:what|whats|what s)(?: did| have| has)? (?:we|i|you|bmo|bemo)(?: been)? "
+                           r"(?:do|done|doing|did|work on|worked on|working on|get done|got done|accomplish(?:ed)?|get "
+                           r"through)|what (?:got|was|have we got) done|(?:give me )?(?:a )?recap(?: of)?"
+                           r"(?= (?:today|yesterday|this week|last week|on [a-z]+day)\b))\b")
+    _TASKS_DUE = re.compile(r"^(?:(?:so |okay |ok )?(?:what s|whats|what is|what are|which tasks are|anything|is anything|"
+                            r"is there anything|do (?:i|we) have anything|what do (?:i|we) have|what have (?:i|we) got) "
+                            r"(?:due|overdue)(?: (?P<when>today|tomorrow|this week|soon))?"
+                            r"|any (?:overdue|late) tasks|(?:what|which) tasks are (?:overdue|late|due(?: (?P<when2>today|"
+                            r"this week))?)|what s on my (?:task|to do) list|what s on my plate(?: (?P<when3>today|tomorrow|"
+                            r"this week))?|what do (?:i|we) (?:have|need) to do (?P<when4>today|tomorrow|"
+                            r"this week))$")
+    _TASK_ADD = re.compile(r"^(?:add|put|make)(?: a| the)? (?:task|to do)(?: to (?:the |this |my )?(?:project|list|tasks))?"
+                           r"(?:,|:)? (?:to )?(?P<text>.+)$")
+    _TASK_LIST = re.compile(r"^(?:list|read|show)(?: me)? (?:my |the |this project s |all )?(?:open )?tasks$|^(?:what|which) "
+                            r"tasks (?:are|do i have|do we have) (?:left|open|still open)$")
+    # "test" for task too: "mark the filament test done" (heard 12-12), only when such a task is there.
+    _TASK_TICK = re.compile(r"^(?:mark|check off|tick off|cross off|check)(?: the)? (?P<what>.+?) (?:task|test)(?: as)?(?: done| "
+                            r"complete| completed| finished)?$|^(?:mark|check off|tick off|cross off) (?:the )?task (?P<what2>.+?)"
+                            r"(?: as)?(?: done| complete| completed| finished)?$|^i (?:finished|did|completed|got done) the "
+                            r"(?P<what3>.+?) task$")
+
+    def _handle_day_question(self, command):
+        """"What did we do yesterday?", "what did I work on this week?", "what did we do on Friday on the kiln?"."""
+        from datetime import date
+        from systems import daily_log
+        said = self._heard(command)
+        if not self._DAY_STEM.match(said):
+            return False
+        if not self._project_mode() and re.match(r"^(?:so |okay |ok )?(?:what|whats|what s)(?: did| have| has)? "
+                                                 r"(?:you|bmo|bemo)\b", said):
+            return False  # on his face, "what did you do today?" is about his day: the brain's
+        asked = daily_log.days_asked(said, date.today())
+        if not asked:
+            return False
+        pm = self.project_manager
+        rest = re.sub(r"\b(?:today|yesterday|this week|last week|on (?:monday|tuesday|wednesday|thursday|friday|saturday|"
+                      r"sunday)|in the (?:last|past) \d+ days)\b", " ", said[self._DAY_STEM.match(said).end():]).strip()
+        named = re.search(r"\b(?:on|for|with|in) (?:the |my |our )?(?P<name>[a-z0-9 ]+?)(?: project)?$", rest)
+        slug = None
+        if named and named.group("name") in ("this", "this project", "project"):
+            slug = pm.active_slug
+        elif named:
+            slug = pm.find_project(named.group("name"))
+            if not slug:
+                return False  # not a project he knows: the brain can answer that
+        elif self._project_mode() and pm.active_slug and re.match(r"^(?:so |okay |ok )?(?:what|whats|what s)(?: did| have)? we\b", said):
+            slug = pm.active_slug  # "what did we do yesterday" in a project: that project
+        return self._say_local(command, daily_log.answer(pm, said, date.today(), slug=slug))
+
+    def _handle_task_command(self, command):
+        """"What's due?", "add a task to order filament by Friday", "list my tasks", "mark the filament task done"."""
+        from datetime import date, datetime
+        from systems import name_match, reminders, tasks_md
+        said = self._heard(command)
+        pm = self.project_manager
+        names = {str(p["slug"]): str(p.get("name") or p["slug"]) for p in pm.list_projects()}
+        today = date.today()
+        due = self._TASKS_DUE.match(said)
+        if due:
+            when = due.group("when") or due.group("when2") or due.group("when3") or due.group("when4") or ""
+            days = 0 if when == "today" else 7
+            from datetime import timedelta
+            return self._say_local(command, tasks_md.due_report(
+                tasks_md.scan(pm), today, days=days, names=names, overdue_only=bool(re.search(r"\b(?:overdue|late)\b",
+                                                                                              said)),
+                on_day=today + timedelta(days=1) if when == "tomorrow" else None))
+        add = self._TASK_ADD.match(said)
+        if add:
+            slug = pm.active_slug
+            if not slug:
+                return self._say_local(command, "Open a project first, and I'll add it there.")
+            text, day = add.group("text"), None
+            padded = " " + re.sub(r"\b(?:by|due|before)\b", "on", text) + " "
+            when, spans = reminders._day_and_time(padded, datetime.now())
+            if re.search(r"\b(?:by|due|on|before) (?:today|tonight)$", text):
+                day, text = today, re.sub(r" (?:by|due|on|before) (?:today|tonight)$", "", text)
+            elif when:
+                day = when.date()
+                for start, end in reversed(spans):
+                    padded = padded[:start] + " " + padded[end:]
+                text = re.sub(r"\s+", " ", padded).strip()
+                text = re.sub(r" (?:on|at)$", "", text)
+            tasks_md.add(pm._workspace(slug), text, day)
+            due_words = f", due {tasks_md._spoken(day, today)}" if day else ""
+            return self._say_local(command, f"Okay, I added {text} to {names.get(slug, slug)}'s tasks{due_words}.")
+        if self._TASK_LIST.match(said):
+            slug = pm.active_slug
+            open_tasks = [t for t in tasks_md.scan(pm) if not t.done and (slug is None or t.project == slug)]
+            if not open_tasks:
+                return self._say_local(command, "No open tasks.")
+            shown = "; ".join(t.text + (f", due {tasks_md._spoken(t.due, today)}" if t.due else "") for t in open_tasks[:6])
+            more = f"; and {len(open_tasks) - 6} more" if len(open_tasks) > 6 else ""
+            return self._say_local(command, f"{len(open_tasks)} open task{'s' if len(open_tasks) != 1 else ''}: {shown}{more}.")
+        tick = self._TASK_TICK.match(said)
+        if tick:
+            what = tick.group("what") or tick.group("what2") or tick.group("what3")
+            open_tasks = [t for t in tasks_md.scan(pm) if not t.done]
+            # In a project, only its own tasks (review 2026-12-12: an empty project's "mark the redraw panel task
+            # done" ticked another project's, unnamed); on BMO's face, any project's, said with its name.
+            in_project = self._project_mode() and pm.active_slug
+            mine = [t for t in open_tasks if t.project == pm.active_slug] if in_project else open_tasks
+            picked = name_match.best(what, {n: t.text for n, t in enumerate(mine)}, cutoff=0.75)
+            if picked is None:
+                if not re.search(r"\btask\b", said):
+                    return False  # "mark the bench test done": not a task of his, so the brain's
+                return self._say_local(command, "I couldn't find that task.")
+            task = mine[picked]
+            following = tasks_md.tick(task, today)
+            after = f" The next one's due {tasks_md._spoken(following.due, today)}." if following else ""
+            where = "" if task.project == pm.active_slug else f" on {names.get(task.project, task.project)}"
+            return self._say_local(command, f"Ticked off {task.text}{where}.{after}")
+        return False
+
+    def _handle_fact_question(self, command):
+        """"List the measurements over 20 volts", "what changed this week": from the open project's facts."""
+        if not self._project_mode() or not self.project_manager.active_slug:
+            return False
+        from systems import fact_query
+        said = self._heard(command)
+        query = fact_query.parse(said)
+        if query is None:
+            return False
+        self._sync_file_fields(self.project_manager.active_slug)
+        facts = self.project_manager.project_facts(self.project_manager.active_slug, include_superseded=True)
+        if not fact_query.names_a_fact(facts, query):
+            return False  # "show me the history of the Roman Empire": nothing here is about that
+        return self._say_local(command, fact_query.answer(facts, said))
+
+    _TREND = re.compile(r"^(?:how (?:has|have|did) (?:the |our |my )?(?P<a>.+?) (?:changed|change|gone|been "
+                        r"going|trended|trend)(?: over time| lately| so far)?|(?:chart|graph|plot|draw|show (?:me )?the "
+                        r"(?:trend|chart|graph|history) (?:for|of))\b (?:the |our |my )?(?P<b>.+?)|what s the trend (?:for|"
+                        r"of|on) (?:the |our |my )?(?P<c>.+?)|how (?:is|s|are) (?:the |our |my )?(?P<d>.+?) trending"
+                        r"(?: over time| lately)?|(?:show|give|draw|make)(?: me)? a (?:chart|graph|plot) (?:of|for) "
+                        r"(?:the |our |my )?(?P<e>.+?))$")
+    _FILE_CHANGES = re.compile(r"^what (?:changed|did we change|s changed|was changed) in (?:the )?(?P<file>.+?)"
+                               r" (?P<when>today|yesterday|this week)$")
+    _FILE_HISTORY = re.compile(r"^(?:show|read|tell me|what s) (?:me )?the (?:history|versions|old versions) of "
+                               r"(?:the )?(?P<file>.+?)$")
+    _FILE_RESTORE = re.compile(r"^(?:put back|restore|bring back|go back to) (?P<when>yesterday s|last week s|"
+                               r"this morning s) (?P<file>.+?)$|^(?:put back|restore) (?:the )?(?P<file2>.+?) from "
+                               r"(?P<when2>yesterday|last week)$")
+
+    def _handle_trend_question(self, command):
+        """"How has the intake fan changed?", "chart the intake fan" (2026-12-12)."""
+        if not self._project_mode() or not self.project_manager.active_slug:
+            return False
+        said = self._heard(command)
+        found = self._TREND.match(said)
+        if not found:
+            return False
+        from systems import fact_chart
+        pm, slug = self.project_manager, self.project_manager.active_slug
+        name = found.group("a") or found.group("b") or found.group("c") or found.group("d") or found.group("e")
+        key, points = fact_chart.readings(pm.project_facts(slug, include_superseded=True), name)
+        if not key:
+            return False  # not a fact here: "how has the weather changed?" is the brain's
+        chart = fact_chart.draw(key, points, pm.project_dir(slug))
+        if chart and re.match(r"^(?:chart|graph|plot|show|give|draw|make)\b", said):
+            self._open_project_path(chart)
+        return self._say_local(command, fact_chart.trend(key, points))
+
+    def _handle_file_history(self, command):
+        """"What changed in plan.md today?", "show the history of notes.md", "put back yesterday's plan.md"."""
+        if not self._project_mode() or not self.project_manager.active_slug:
+            return False
+        said = self._heard(command)
+        from datetime import date, datetime, timedelta
+        from systems import file_history
+        pm, slug = self.project_manager, self.project_manager.active_slug
+        changes, history, restore = (self._FILE_CHANGES.match(said), self._FILE_HISTORY.match(said),
+                                     self._FILE_RESTORE.match(said))
+        found = changes or history or restore
+        if not found:
+            return False
+        named = found.groupdict().get("file") or found.groupdict().get("file2")
+        relative = file_history.find_file(pm, slug, named)
+        if not relative:
+            return False  # not one of the project's files: the brain's
+        today = date.today()
+        if history:
+            return self._say_local(command, file_history.spoken_history(  # all of them: the count is said
+                relative, file_history.versions(pm, slug, relative, limit=None), datetime.now()))
+        if changes:
+            when = changes.group("when")
+            since = {"today": today, "yesterday": today - timedelta(days=1),
+                     "this week": today - timedelta(days=today.weekday())}[when]
+            until = today if when == "yesterday" else None
+            return self._say_local(command, file_history.spoken_changes(
+                relative, when, file_history.changes_since(pm, slug, relative, since, until)))
+        when = (restore.group("when") or restore.group("when2") or "").removesuffix(" s") or "yesterday"
+        day = file_history.restore_day(when, today)
+        approved = self._confirm_by_voice(f"Put back {Path(relative).name} as it was {when}? I'll save it as it is now "
+                                          "first. Say Hey BMO, yes, or no.",
+                                          tag="FILE_RESTORE", target=relative)
+        if not approved:
+            return self._say_local(command, f"Okay, I left {Path(relative).name} as it is.")
+        result = file_history.restore(pm, slug, relative, day)
+        if not result["ok"] and result.get("reason") == "snapshot":
+            return self._say_local(command, f"I couldn't save {Path(relative).name} as it is now, so I left it alone.")
+        if not result["ok"]:
+            return self._say_local(command, f"I don't have an older {Path(relative).name} from before then.")
+        return self._say_local(command, f"Put back {Path(relative).name}. Say undo last BMO change to switch back.")
+
+    _MEMO_START = re.compile(r"^(?:(?:can you |please )?(?:take|record|start|make|do)(?: me)? (?:a |an )?(?:new )?(?:voice )?"
+                             r"(?:memo|memos|dictation|voice note|note)|(?:voice )?memo mode|new (?:voice )?memo|let me "
+                             r"dictate(?: a note)?|start dictating|i want to dictate(?: a note)?)$")
+    _MEMO_END = re.compile(r"^(?:(?:(?:hey )?(?:bmo|bemo)[, ]+)?(?:end|stop|finish|finished|done with|that s the end of|save)(?: the| my)?"
+                           r" (?:memo|memos|dictation|voice note)|end of (?:the )?memo|memo (?:done|over)|that s all|"
+                           r"(?:stop|done|i m done) (?:dictating|recording))$")
+
+    @classmethod
+    def _is_memo_end(cls, text):
+        return bool(cls._MEMO_END.match(cls._heard(cls._MEMO_WAKE.sub("", str(text or "")))))
+
+    def _handle_memo(self, command):
+        """"Take a memo" (2026-12-12): everything said until "end memo", or a
+        long quiet, transcribed here as it comes, and saved as a note in the open project (memos/), else BMO's own."""
+        said = self._heard(command)
+        if not self._MEMO_START.match(said):
+            return False
+        source = getattr(self, "_active_microphone", None)
+        if source is None:
+            return self._say_local(command, "I can't hear a microphone, so I can't take a memo.")
+        self.state = State.RESPONDING
+        loaded = {}
+        loader = threading.Thread(target=lambda: loaded.update(model=self._memo_whisper()), daemon=True)
+        loader.start()  # while he says go ahead
+        self.speak("Go ahead.")  # the owner's wording (12-12): "end memo", Esc or a 3 s quiet end it
+        loader.join()
+        usual = getattr(self, "stt", None)
+        if loaded.get("model") is not None:
+            self.stt = loaded["model"]
+        try:
+            pieces = self._take_memo(source)
+        finally:
+            self.stt = usual  # commands are heard with the usual model again; the memo one is let go
+            if loaded.pop("model", None) is not None:
+                self._give_back_memory()
+        words = self._memo_join(pieces)
+        if not words:
+            return self._say_local(command, "I didn't hear anything, so there's no memo.")
+        from datetime import datetime
+        stamp = datetime.now()
+        pm = self.project_manager
+        folder = (pm.active_workspace if pm.active_slug else Path(config.DATA_ROOT)) / "memos"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{stamp.strftime('%Y-%m-%d-%H%M%S')}.md"
+        number = 2
+        while path.exists():  # two memos a second apart never overwrite each other (review 2026-12-12)
+            path = folder / f"{stamp.strftime('%Y-%m-%d-%H%M%S')}-{number}.md"
+            number += 1
+        from systems.projects import _atomic_write_text
+        _atomic_write_text(path, f"# Memo, {stamp.strftime('%B %d, %Y, %I:%M %p')}\n\n{words}\n")
+        if pm.active_slug:
+            pm.index_project(pm.active_slug, now=True)
+        where = f"in {(pm.active_metadata() or {}).get('name', 'the project')}'s memos" if pm.active_slug else "in my memos"
+        logger.info("MEMO saved: {} words", len(words.split()))  # its words stay out of the log
+        count = len(words.split())
+        return self._say_local(command, f"Saved your memo, {count} word{'s' if count != 1 else ''}, {where}.")
+
+    def _take_memo(self, source):
+        """What's said until "end memo", a long quiet, or the longest a memo can be: a phrase per pause. The microphone
+        keeps listening while a phrase is written down, on a thread of its own (live 2026-12-12: small.en takes about
+        3 s a phrase, and "Order a forty amp breaker", said meanwhile, was lost while listening was paused)."""
+        import queue
+        phrases, pieces, done = queue.Queue(), [], threading.Event()
+
+        def write_down():
+            while True:
+                audio = phrases.get()
+                if audio is None:
+                    return
+                if done.is_set():
+                    continue  # said after "end memo": not the memo's
+                try:
+                    text = audio[1] if isinstance(audio, tuple) else self._transcribe_local(audio)  # ("heard", words)
+                except Exception:
+                    logger.exception("MEMO could not write a phrase down")
+                    continue
+                words, ended = self._memo_words(text)
+                if words:
+                    pieces.append(words)
+                if ended:
+                    done.set()
+
+        writer = threading.Thread(target=write_down, name="memo-writer", daemon=True)
+        writer.start()
+        # Esc, or anything typed, ends it too (live 2026-12-12: nothing could stop a memo but closing the window). Esc
+        # on the projects screen arrives as a typed "chat mode", which then closes project mode as usual.
+        stopped = lambda: done.is_set() or bool(self._typed_inbox())  # noqa: E731
+        started = last = time.monotonic()
+        heard_any = False
+        try:
+            while not self.stop_event.is_set() and not stopped():
+                audio = self._capture_phrase(source, stop_waiting=stopped)
+                now = time.monotonic()
+                if audio is None:
+                    if now - started > MEMO_MOST_SECONDS or (not heard_any and now - last > MEMO_START_SECONDS):
+                        break
+                    if heard_any and now - last > MEMO_QUIET_SECONDS:
+                        if self._memo_asks_done(source, phrases, stopped):
+                            break
+                        last = time.monotonic()  # a no, or more words: another 3 s before he asks again
+                    continue
+                phrases.put(audio)
+                last, heard_any = now, True
+                if now - started > MEMO_MOST_SECONDS:
+                    break
+        finally:
+            phrases.put(None)
+            writer.join()  # every phrase said before the end is written down
+            self._suspend_microphone_capture(source)  # he speaks next
+        inbox = self._typed_inbox()
+        if inbox and self._is_memo_end(str(inbox[0])):
+            inbox.popleft()  # a typed "end memo" has done its job
+        return pieces
+
+    _MEMO_YES = frozenset({"yes", "yeah", "yep", "yup", "yes please", "yes i m done", "i m done", "done", "i am done",
+                           "that s it", "that s all", "save it", "yes save it", "finished", "all done"})
+    _MEMO_NO = frozenset({"no", "nope", "nah", "na", "ma", "no not yet", "not yet", "no i m not", "no keep going",
+                          "keep going", "wait", "hold on", "not done", "i m not done"})
+
+    def _memo_asks_done(self, source, phrases, stopped):
+        """After a quiet: "Are you done?" (the owner's design, 2026-12-12). Yes, "end memo" or no answer saves it; no
+        says sorry and listens on; anything else said is more of the memo. True when it's done."""
+        self._suspend_microphone_capture(source)
+        self.state = State.RESPONDING
+        self.speak("Are you done?")
+        deadline = time.monotonic() + MEMO_ANSWER_SECONDS
+        while time.monotonic() < deadline and not self.stop_event.is_set():
+            if stopped():
+                inbox = self._typed_inbox()
+                typed = self._normalize_command_text(str(inbox[0])).strip(" .!?") if inbox else ""
+                if typed in self._MEMO_NO:
+                    inbox.popleft()
+                    break
+                if typed in self._MEMO_YES:
+                    inbox.popleft()
+                return True  # Esc, or typed: done
+            audio = self._capture_phrase(source, stop_waiting=stopped)
+            if audio is None:
+                continue
+            text = self._transcribe_local(audio)
+            woke, rest = self.voice_gate.clipped_wake(str(text or ""))
+            answer = self._normalize_command_text(rest if woke else str(text or "")).strip(" .!?")
+            answer = re.sub(r"^(?:(?:oh|ah|um|uh|well|okay|ok)\s+)+", "", answer)
+            # A short answer that ends in yes or no is one, whatever Whisper made of "Hey BMO" before it ("Take the
+            # moe, yes", BMO's voice 12-12). Not "now" or "know": "I don't know" is dictation.
+            short = len(answer.split()) <= 4
+            if short and re.search(r"\b(?:yes|yeah|yep|yup)$", answer):
+                answer = "yes"
+            elif short and re.search(r"\b(?:no|nope|nah|not yet)$", answer):
+                answer = "no"
+            if answer in self._MEMO_YES or self._is_memo_end(answer):
+                logger.info("MEMO done: yes")
+                return True
+            if answer in self._MEMO_NO:
+                break
+            if answer:
+                phrases.put(("heard", str(text)))  # no answer, just more of the memo
+                return False
+        else:
+            logger.info("MEMO done: no answer")
+            return True
+        logger.info("MEMO not done yet")
+        self._suspend_microphone_capture(source)
+        self.state = State.RESPONDING
+        self.speak("Okay, sorry. Keep saying your memo.")  # the owner's words (12-12)
+        return False
+
+    @staticmethod
+    def _memo_join(pieces):
+        """The phrases as one text, with the full stop Whisper leaves off a phrase that ends a sentence (live 12-12:
+        "…Tuesday the 16th Order a 40 amp breaker…"): one goes in when the next phrase starts with a capital, as a new
+        sentence does, and at the end. "…breaker" then "and 25 feet…" is one sentence; "I" could be either, so not then."""
+        pieces = [str(piece).strip() for piece in pieces if str(piece).strip()]
+        out = []
+        for index, piece in enumerate(pieces):
+            following = pieces[index + 1] if index + 1 < len(pieces) else None
+            ends_sentence = following is None or (following[0].isupper() and not re.match(r"I\b", following))
+            if ends_sentence and piece[-1] not in ".!?,;:":
+                piece += "."
+            out.append(piece)
+        return " ".join(out)
+
+    def _capture_phrase(self, source, stop_waiting=None):
+        """One spoken phrase as audio, not written down (None after about a second of nobody speaking), with the
+        microphone left running so the next phrase is heard from its first word."""
+        self._resume_microphone_capture(source)
+        self.state = State.LISTENING
+        endpointer = getattr(self, "_endpointer", None)
+        if endpointer is None:
+            try:
+                return self.rec.listen(source, timeout=config.LISTEN_TIMEOUT, phrase_time_limit=config.PHRASE_TIME_LIMIT)
+            except sr.WaitTimeoutError:
+                return None
+        endpointer.on_audio = endpointer.on_speech_start = None
+        endpointer.stop_waiting = stop_waiting
+        return endpointer.capture(source)
+
+    _MEMO_WAKE = re.compile(r"^\W*(?:(?:hey|hay|hi|okay|ok)[\s,]+)?(?:bemo|beemo|bmo|be mo|habemo)\b[\s,.!?]*", re.IGNORECASE)
+    # At the end of a phrase: "…line set and memo.", "…comes on Habemo and Memo" (live 2026-12-12, the owner's voice).
+    # With BMO's name before it, more sound-alikes count; without, "end (the) memo", "stop (the) memo" and "and memo",
+    # not "…and the memo". "And Bemo": Whisper's hint to expect BMO's name turns memo into Bemo (fan noise, 12-12);
+    # "end the moe" (BMO's voice). Not "and Moe", which may be someone's name.
+    _MEMO_END_TRAILING = re.compile(
+        r"[\s,.!?]+(?:(?:(?:hey|hay|ha)[\s,]*)?(?:bmo|bemo|beemo|habemo|be mo)[\s,.!?]+(?:end|and|an|in|stop|finish) "
+        r"(?:the |my )?(?:memo|meno|nemo|moe)|(?:end|stop) (?:the |my )?(?:memo|meno|nemo|bemo|moe|mo)"
+        r"|and (?:memo|meno|nemo|bemo))\W*$", re.IGNORECASE)
+
+    def _memo_words(self, text):
+        """(the words for the memo, whether it ends here). "Hey BMO" is never the memo's, and "end memo" ends it at the
+        end of a phrase too: "and 25 feet of line set. End memo." came as one phrase (live 2026-12-12)."""
+        text = self._MEMO_WAKE.sub("", str(text or "").strip()).strip()
+        if not text:
+            return "", False
+        if self._is_memo_end(text):
+            return "", True
+        sentences = re.split(r"(?<=[.!?])\s+", text)
+        if len(sentences) > 1 and self._is_memo_end(sentences[-1]):
+            return " ".join(sentences[:-1]).strip(), True
+        trailing = self._MEMO_END_TRAILING.search(text)
+        if trailing:
+            words = text[:trailing.start()].rstrip(" ,")
+            if len(words.split()) <= 3:
+                return "", True  # "Hate the moe, end the moe": a misheard "Hey BMO" or an "okay", not the memo's
+            return (words + "." if words[-1] not in ".!?" else words), True
+        return text, False
+
+    @staticmethod
+    def _give_back_memory():
+        """After the memo model goes: without this the process keeps about 550 MB of it (measured 2026-12-12; 30-65 MB
+        left with it). glibc only; elsewhere nothing happens."""
+        import ctypes
+        import gc
+        gc.collect()
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass
+
+    @staticmethod
+    def _memo_whisper():
+        """config.MEMO_STT_MODEL if it's on this computer (never downloaded here), else None: the usual model."""
+        name = str(getattr(config, "MEMO_STT_MODEL", "") or "").strip()
+        if not name or name == config.STT_MODEL:
+            return None
+        try:
+            from faster_whisper import WhisperModel
+            return WhisperModel(name, device=config.STT_DEVICE, compute_type=config.STT_COMPUTE_TYPE,
+                                cpu_threads=config.STT_CPU_THREADS, num_workers=1, local_files_only=True)
+        except Exception as exc:
+            logger.info("MEMO Whisper {} isn't on this computer ({}); using {}", name, type(exc).__name__, config.STT_MODEL)
+            return None
+
+    def typing_suggestion(self, text, history):
+        """A completion for the typing box (systems/autocomplete.py): from the window's thread, files only read."""
+        from systems import autocomplete
+        if getattr(self, "_command_phrases", None) is None:
+            self._command_phrases = autocomplete.command_phrases()
+        pm = self.project_manager
+        names = {"projects": [str(p.get("name") or p["slug"]) for p in pm.list_projects()], "facts": [], "files": []}
+        slug = pm.active_slug
+        if slug:
+            names["facts"] = sorted({str(f.get("key", "")) for f in pm.project_facts(slug, include_superseded=True)})
+            names["files"] = sorted(p.name for p in pm._workspace(slug).glob("*") if p.is_file())
+        return autocomplete.suggest(text, commands=self._command_phrases, history=history, names=names)
+
+    _PROMPT_SAVE = re.compile(r"^(?:save|keep) (?:that|this|it|my last message) as (?:a |my |the )?(?:prompt|command|"
+                              r"saved prompt)(?: called| named)? (?P<name>.+)$")
+    _PROMPT_RUN = re.compile(r"^(?:run|do|use|send)(?: my| the)? (?P<name>.+?)(?: prompt| command)?$")
+
+    def _handle_saved_prompt(self, command):
+        """The owner's own prompts (systems/saved_prompts.py, 2026-12-12): saved from the last message, sent again by
+        name as if typed."""
+        from systems import saved_prompts
+        if getattr(self, "_sent_prompt", None) is not None and str(command) == self._sent_prompt:
+            self._sent_prompt = None  # a saved prompt's own words go on as typed, never run another (or itself) again
+            return False
+        said = self._heard(command)
+        root = Path(config.DATA_ROOT) / "prompts"
+        save = self._PROMPT_SAVE.match(said)
+        if save:
+            name = save.group("name").strip()
+            last = next((str(m.get("content", "")) for m in reversed(list(getattr(self, "chat_history", []) or []))
+                         if m.get("role") == "user" and self._normalize_command_text(str(m.get("content", ""))).strip(" .?!")
+                         != said), "")
+            last = re.sub(r"\n\[Attached: [^\]]*\]$", "", last).strip()
+            if not last:
+                return self._say_local(command, "There's no message of yours to save yet.")
+            saved_prompts.save(root, name, last)
+            return self._say_local(command, f"Saved. Say run my {name} to send it again.")
+        run = self._PROMPT_RUN.match(said)
+        first = said.split()[1:2]
+        # "Run the parts list" too (heard 12-12), but only for a name of two words or more: "run the tests" is
+        # someone's own request even with a prompt called tests (review 2026-12-12).
+        named = re.search(r" (?:prompt|command)$", said)  # "run the tests prompt": one word, said as a prompt
+        if run and (first == ["my"] or first == ["the"] and (len(run.group("name").split()) >= 2 or named)):
+            found = saved_prompts.find(root, run.group("name"))
+            if not found:
+                return False  # "run my tests" with no such prompt: the brain's, or another command's
+            name, text = found
+            # Review 2026-12-12: a prompt reading "run my review" ran itself again and again.
+            self._sent_prompt = " ".join(text.split())
+            self.submit_typed(text)
+            return self._say_local(command, f"Sending your {name} prompt.")
+        return False
+
+    def _sync_file_fields(self, slug):
+        """The owner's own "key:: value" lines and front matter as facts (systems/inline_fields.py, 2026-12-12): when a
+        project opens, and before a fact question. About 25 ms once read."""
+        if not slug:
+            return
+        try:
+            from systems import inline_fields
+            changed = inline_fields.sync(self.project_manager, slug)
+            if changed:
+                logger.info("FACTS from the project's files: {} saved or changed", len(changed))
+        except Exception:
+            logger.exception("Could not read the facts in the project's files")
+
     def _handle_work_log_question(self, command):
         said = self._normalize_command_text(command).strip(" .?!")
         said = re.sub(r"\b(project|work) (?:blog|lock|lug)\b", r"\1 log", said)  # Whisper's "log"
@@ -10064,7 +10768,7 @@ class Chat:
         pm = self.project_manager
         name = next((found.group(g) for g in ("name", "name2", "name3", "name4") if found.group(g)), None)
         if name:
-            slug = pm.resolve_project(name)
+            slug = pm.find_project(name)
             if not slug:
                 return False  # not a project he knows: the brain can answer that
         else:
@@ -10157,11 +10861,9 @@ class Chat:
                 logger.exception("Could not put the project's side of the screen together")  # the sidebar still shows
         # Project mode stays until it's closed (2026-12-09: it closed itself 5 minutes after opening, mid-chat). Left idle,
         # the screensaver comes on over it, and it's still there after.
-        view.open("projects", items, grid=False, extra={"slug": slug, "mode": mode, "page": page},
-                  idle_close=float("inf"))
-        at = next((i for i, item in enumerate(items) if item.key == slug), 0)
-        if at >= view.per_page:
-            view.scroll(at // view.per_page)  # the open one in sight
+        # All of them on one list the sidebar scrolls (2026-12-12): the open one is scrolled into sight as it draws.
+        view.open("projects", items, grid=False, per_page=max(1, len(items)),
+                  extra={"slug": slug, "mode": mode, "page": page}, idle_close=float("inf"))
         if touch:
             try:
                 self._brain_choice_cache = self._brain_choices()  # a brain installed since shows up in the menu
@@ -10198,8 +10900,8 @@ class Chat:
         self._prompt_ratios = {}
         self._project_read_tools = {}
         self._chat_notes = ""  # chat mode's notes belong to its chat, which starts again here
-        self._stop_condense()
         self._load_running_notes(slug)
+        self._sync_file_fields(slug)
         if slug and store is not None:
             try:
                 since = (self.project_manager._read_metadata(slug) or {}).get("created_at")
@@ -10210,13 +10912,15 @@ class Chat:
                 rows = []
             room = int(config.PROJECT_TALK_RESTORE_CHARS)
             from systems import compaction
-            condensed = compaction.load_condensed(self.project_manager.project_dir(slug))
             for row in reversed(rows):  # the newest first, while there's room
-                content = condensed.get(int(row["id"])) or str(row["content"])[:int(config.PROJECT_MESSAGE_CHAR_LIMIT)]
+                role, content = str(row["role"]), str(row["content"])
+                if role == "assistant":
+                    content = compaction.tidy_text(content, named_only=True)
+                content = content[:int(config.PROJECT_MESSAGE_CHAR_LIMIT)]
                 if len(content) > room:
                     break
                 room -= len(content)
-                history.insert(0, {"role": str(row["role"]), "content": content})
+                history.insert(0, {"role": role, "content": content})
                 ids.insert(0, int(row["id"]))
             while history and history[0]["role"] != "user":  # it starts with something said, not an answer
                 history.pop(0)
@@ -10294,7 +10998,6 @@ class Chat:
         self.state = State.RESPONDING
         self.speak(handoff.HANDOFF_NOTICE.format(brain=name))
         self.state = State.THINKING
-        self._stop_condense()
         tools = getattr(self, "_project_read_tools", {}).get(self.active_profile_name)
         tool_chars = len(json.dumps(tools, ensure_ascii=False, default=str)) if tools else 0
         with self._history_guard():
@@ -10313,6 +11016,22 @@ class Chat:
         if self._turn_cancelled() or not text or not ids or len(ids) != len(history):
             logger.warning("HANDOFF to {} not written; it reads the whole chat", target)
             return False
+        # On a short chat (2026-12-11) Main filled the hand-off's headings itself: "43°C" for a limit recorded as
+        # 43 degrees, a 41°C alert margin and a 1-minute log interval, and Coding answered with them; on a real one,
+        # insulation values the chat never had. Refusing those hand-offs made the next brain read the whole chat
+        # (about 231 s against 75 s), so what the chat doesn't back is taken out instead (2026-12-12): a scale it never
+        # gave goes back to "N degrees", and a line with a number it doesn't have, or work out to, is left out.
+        repaired = compaction.repair_numbers(text, "\n".join(str(m.get("content", "")) for m in messages[:-1]))
+        if repaired is None:
+            logger.warning("HANDOFF to {} was mostly numbers the chat doesn't back; it reads the whole chat", target)
+            return False
+        text, dropped = repaired
+        if dropped:
+            logger.info("HANDOFF to {}: left out {} line(s) with a number or scale the chat doesn't back", target, dropped)
+        from systems.project_information import handoff_bookmarks
+        bookmarks = handoff_bookmarks(self.project_manager, self.project_manager.active_slug)
+        if bookmarks:
+            text += "\n\n" + bookmarks
         start = max(0, len(history) - int(config.HANDOFF_KEEP_MESSAGES))
         while start > 0 and history[start].get("role") != "user":  # word for word from something said
             start -= 1
@@ -10388,7 +11107,13 @@ class Chat:
     def _compact_tokens(self):
         """The tokens the loaded brain may hold before its answers are a third slower than in a fresh chat (the owner's
         33% rule, measured for each brain on 2026-12-10)."""
-        return int(config.compact_tokens_for(self.active_profile_name))
+        return int(self.active_profile.get("compaction_trigger") or config.compact_tokens_for(self.active_profile_name))
+
+    def _compact_warning(self):
+        return float(self.active_profile.get("compact_warning", config.COMPACT_AT))
+
+    def _compact_target(self):
+        return float(self.active_profile.get("compact_target", config.COMPACT_TO))
 
     def _close_compact_tokens(self):
         """A project chat bigger than this is tidied up before it closes: about a minute of reading from scratch for
@@ -10416,7 +11141,7 @@ class Chat:
         if not self._project_mode():
             return False
         slug = self.project_manager.active_slug
-        if self._chat_fullness() < float(config.COMPACT_AT):
+        if self._chat_fullness() < self._compact_warning():
             if getattr(self, "_compact_warned", None) == slug:
                 self._compact_warned = None
             return False
@@ -10540,7 +11265,7 @@ class Chat:
             # would wait behind it: the engine keeps that reading, so the project opens at once next time.
             done = self._compact(slug, cancel, asked=True, warm=False, keep=int(config.CLOSE_KEEP_MESSAGES))
             if done and not cancel.is_set():
-                self._warm_runtime_prompt(background=False)
+                self._warm_runtime_prompt(background=False, cancel=cancel)
             return done
         done = self._compact_locked(self.COMPACT_ON_CLOSE, work=work)
         if done:
@@ -10563,7 +11288,6 @@ class Chat:
         BMO meanwhile gets COMPACT_BUSY. At most COMPACT_MUST_MAX_SECONDS; past that it's stopped like a word from the
         owner would stop it, connection and all. What happened, as _compact says."""
         slug = self.project_manager.active_slug
-        self._stop_condense()
         self._stop_compaction()
         cancel = self._compaction_cancel = threading.Event()
         timer = threading.Timer(float(config.COMPACT_MUST_MAX_SECONDS), self._stop_compaction)
@@ -10600,7 +11324,7 @@ class Chat:
         done = result["done"]
         if done:
             self._last_prompt_tokens = (0, 0)  # measured before the tidy-up
-        if self._chat_fullness() < float(config.COMPACT_AT):
+        if self._chat_fullness() < self._compact_warning():
             self._compact_warned = None  # the next time it gets full, a heads-up again
         if not done or self._chat_fullness() >= float(config.COMPACT_MUST_AT):
             logger.warning("COMPACT {}: a full chat couldn't be tidied up; trying again later", slug)
@@ -10697,7 +11421,7 @@ class Chat:
         try:
             while not self.stop_event.is_set() and time.monotonic() < deadline:
                 heard = self.listen(source, take_typed=True) if source is not None else self._take_typed()
-                if isinstance(heard, (Clicked, BrainPicked, DropHint)):
+                if isinstance(heard, (Clicked, BrainPicked, DropHint, ProjectAction)):
                     continue
                 if heard:
                     spoken = self.voice_gate.parse(heard)[1] if isinstance(heard, Typed) else \
@@ -10760,6 +11484,44 @@ class Chat:
         self.speak(line)
         self.state = State.DONE
 
+    def _project_talk_for_export(self):
+        """The open project's talk since its running notes, from BMO's own database: it goes along with an export."""
+        from systems import compaction
+        pm, store = self.project_manager, getattr(self, "memory_store", None)
+        if store is None or not pm.active_slug:
+            return []
+        try:
+            _, through = compaction.load_notes(pm.project_dir(pm.active_slug))
+            return store.load_project_recent(pm.active_slug, 100000, after_id=through)
+        except Exception:
+            logger.exception("Could not read the project's talk for the export")
+            return []
+
+    def _import_project_talk(self, slug):
+        """An imported project's talk (conversation.jsonl from the export) into this BMO's database, once; its running
+        notes then count from there (their old message numbers were the other BMO's)."""
+        from systems import compaction
+        pm, store = self.project_manager, getattr(self, "memory_store", None)
+        path = pm.project_dir(slug) / "conversation.jsonl" if slug else None
+        if store is None or path is None or not path.is_file():
+            return 0
+        ids = []
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                message = json.loads(line) if line.strip() else None
+                if isinstance(message, dict) and message.get("role") in ("user", "assistant") and message.get("content"):
+                    ids.append(int(store.add_message(
+                        session_id=self.session_id, role=message["role"], content=str(message["content"]),
+                        project_slug=slug, model_profile=self.active_profile_name, model_name=self.active_model) or 0))
+            notes, _ = compaction.load_notes(pm.project_dir(slug))
+            if notes:
+                compaction.save_notes(pm.project_dir(slug), notes, min(ids) - 1 if ids else 0)
+            path.rename(path.with_name("conversation.imported.jsonl"))
+        except Exception:
+            logger.exception("Could not bring in the imported project's talk")
+        logger.info("PROJECT import brought {} messages of its talk", len(ids))
+        return len(ids)
+
     def _move_chat_to_project(self, name, *, fold_first=False):
         """A new project named `name` with this chat in it (and its notes), opened in project mode, the conversation
         carrying on. fold_first (a full chat): compacted here first, which is cheap (the brain reads only the request),
@@ -10768,7 +11530,12 @@ class Chat:
         from systems import compaction
         pm = self.project_manager
         with self._history_guard():
+            full = getattr(self, "_session_full", {})
+            ids = list(self.chat_history_ids)
             everything = [dict(message) for message in self.chat_history]
+            if len(ids) == len(everything):  # the whole of each shortened reply, by its id
+                everything = [dict(message, content=full.get(int(message_id), message.get("content", "")))
+                              for message_id, message in zip(ids, everything)]
         if fold_first:
             self._compact_locked("", work=self._compact_chat)  # while it's still chat mode's: the reading is reused
         try:
@@ -10808,7 +11575,7 @@ class Chat:
         room, keep = self._cut_room(), int(config.COMPACT_KEEP_MESSAGES)
         with self._history_guard():
             saved = compaction.tidy(self.chat_history, keep)
-            n = compaction.cut(self.chat_history, room, keep, 0.0 if asked else float(config.COMPACT_TO))
+            n = compaction.cut(self.chat_history, room, keep, 0.0 if asked else self._compact_target())
             messages = self._ollama_messages("", prefix_only=True) if n else []
         if not n:
             return "tidied" if saved else ""
@@ -10839,13 +11606,7 @@ class Chat:
         if cancel is None or cancel.is_set():
             return
         cancel.set()
-        request = getattr(self, "_compaction_request", None)
-        sock = getattr((request or {}).get("conn"), "sock", None)
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)  # Ollama drops the request
-            except OSError:
-                pass
+        _shutdown_http_request(getattr(self, "_compaction_request", None))
         thread = getattr(self, "_compaction_thread", None)
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=5.0)
@@ -10853,9 +11614,10 @@ class Chat:
             pass  # a tidy-up being put in place has finished
         self._compacting_since = None
 
-    def _fold(self, messages, cancel, *, num_predict=None, tools=None, holder="_compaction_request"):
-        """The brain that's loaded folds the chat into the notes (or condenses an answer), streamed over a connection
-        _stop_compaction (or _stop_condense) can close. Its answer, or "" when stopped or failed."""
+    def _fold(self, messages, cancel, *, num_predict=None, tools=None, holder="_compaction_request", evidence=None):
+        """Stream the loaded brain's fold or hand-off over a cancellable connection. Return the answer, or "" when
+        stopped or failed. Raises
+        UnverifiedNotes when a completed answer fails the project's grounding check."""
         from ollama._client import _parse_host  # the host the ollama library itself would use
         options = dict(self._ollama_options(summary=True))
         options["num_predict"] = int(num_predict or config.COMPACT_NUM_PREDICT)
@@ -10865,9 +11627,15 @@ class Chat:
             body["tools"] = tools  # as the chat was read, so the reading is reused
         host = urlparse(_parse_host(os.getenv("OLLAMA_HOST")))
         conn = http.client.HTTPConnection(host.hostname or "127.0.0.1", host.port or 11434, timeout=900)
-        setattr(self, holder, {"conn": conn})
+        request = {"sock": None}
+        setattr(self, holder, request)
         parts = []
+        response = None
         try:
+            if cancel.is_set():
+                return ""
+            conn.connect()
+            request["sock"] = conn.sock
             if cancel.is_set():
                 return ""
             conn.request("POST", "/api/chat", body=json.dumps(body), headers={"Content-Type": "application/json"})
@@ -10884,83 +11652,26 @@ class Chat:
                         logger.warning("Auto-compact: the notes ran past {} tokens; kept as they were",
                                        config.COMPACT_NUM_PREDICT)
                         return ""
-                    return "" if cancel.is_set() else "".join(parts)
+                    if cancel.is_set():
+                        return ""
+                    text = "".join(parts)
+                    if evidence is not None:
+                        from systems import compaction
+                        if not compaction.grounded_numbers(compaction.clean_notes(text), evidence):
+                            logger.warning("COMPACT rejected notes with unverified numbers or temperature units")
+                            raise compaction.UnverifiedNotes
+                    return text
         except (OSError, ValueError, http.client.HTTPException):
             if not cancel.is_set():
                 logger.warning("Auto-compact: the brain couldn't fold the chat")
             return ""
         finally:
+            if response is not None:
+                response.close()
             conn.close()
-            setattr(self, holder, None)
+            if getattr(self, holder, None) is request:
+                setattr(self, holder, None)
         return ""  # EOF before the final chunk: partial notes cannot replace the project history.
-
-    def _condense_newest(self, final_reply=None):
-        """After an answer in a project chat (2026-12-10, the owner's idea): the brains read it shorter from now on,
-        while the screen keeps every word. Code saved in the project becomes a one-line note at once; an answer still
-        longer than CONDENSE_AT_CHARS is condensed by the loaded brain in the background, sent after the chat it just
-        read so it reads only the request. Anything said or typed stops it (_stop_condense)."""
-        from systems import compaction
-        if not self._project_mode() or not self.chat_history or self.chat_history[-1].get("role") != "assistant":
-            return
-        slug = self.project_manager.active_slug
-        folder = self.project_manager.project_dir(slug) if slug else None
-        with self._history_guard():
-            message_id = int(self.chat_history_ids[-1])
-            full = str(self.chat_history[-1].get("content", ""))
-            short = compaction.tidy_text(full, named_only=True)
-            if len(short) < len(full):
-                self.chat_history[-1]["content"] = short
-                if folder:
-                    compaction.save_condensed(folder, message_id, short)
-                logger.info("CONDENSE {}: saved code noted, {} -> {} characters", slug, len(full), len(short))
-        last = getattr(self, "_last_round", None)
-        reply = str((last or {}).get("reply") or "").strip()
-        # A response can have its claims corrected before it goes on screen. Summarizing the draft
-        # would silently undo that correction in the project, even when its opening sentences match.
-        recorded = full if final_reply is None else final_reply
-        if (len(short) < int(config.CONDENSE_AT_CHARS) or not reply or reply != recorded.strip() or not folder
-                or self.active_profile_name in getattr(config, "SLOW_BRAIN_HEADS_UP", {})):
-            return
-        self._stop_condense()
-        cancel = self._condense_cancel = threading.Event()
-        messages = list(last["messages"]) + [{"role": "assistant", "content": last["reply"]},
-                                             {"role": "user", "content": compaction.CONDENSE_INSTRUCTION}]
-
-        def run():
-            started = time.monotonic()
-            text = compaction.clean_notes(self._fold(
-                messages, cancel, num_predict=int(config.CONDENSE_NUM_PREDICT), tools=last.get("tools"),
-                holder="_condense_request"))
-            if not text or cancel.is_set() or len(text) >= len(short):
-                return
-            with self._history_guard():
-                if cancel.is_set() or self.project_manager.active_slug != slug:
-                    return
-                for item, item_id in zip(self.chat_history, self.chat_history_ids):
-                    if int(item_id) == message_id:
-                        item["content"] = text
-                        compaction.save_condensed(folder, message_id, text)
-                        logger.info("CONDENSE {}: an answer of {} characters is {} for the brains, in {:.1f}s", slug,
-                                    len(short), len(text), time.monotonic() - started)
-                        break
-        self._condense_thread = threading.Thread(target=run, name="bemo-condense", daemon=True)
-        self._condense_thread.start()
-
-    def _stop_condense(self):
-        """The owner said or typed something: a condensing under way stops at once (its connection too)."""
-        cancel = getattr(self, "_condense_cancel", None)
-        if cancel is None or cancel.is_set():
-            return
-        cancel.set()
-        sock = getattr((getattr(self, "_condense_request", None) or {}).get("conn"), "sock", None)
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-        thread = getattr(self, "_condense_thread", None)
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=5.0)
 
     def _compact(self, slug, cancel, *, asked=False, warm=True, keep=None):
         """Tidy up the open project's chat (systems/compaction.py). `asked`: "compact the chat": everything but the
@@ -10980,10 +11691,10 @@ class Chat:
         done = "tidied" if saved else ""
         if saved:
             logger.info("COMPACT {}: tidied up {} characters of old code", slug, saved)
-        enough = not asked and self._chat_fullness() < (float(config.COMPACT_AT) + float(config.COMPACT_TO)) / 2
+        enough = not asked and self._chat_fullness() < (self._compact_warning() + self._compact_target()) / 2
         slow = self.active_profile_name in getattr(config, "SLOW_BRAIN_HEADS_UP", {}) and not asked
         if not enough and not slow:  # a brain that thinks first would take minutes: later, or when asked
-            if self._fold_oldest(slug, cancel, room, keep, 0.0 if asked else float(config.COMPACT_TO)):
+            if self._fold_oldest(slug, cancel, room, keep, 0.0 if asked else self._compact_target()):
                 done = "folded"
             elif asked and keep == int(config.CLOSE_KEEP_MESSAGES):
                 # Only a persisted fold survives reopening. A RAM-only code tidy is insufficient.
@@ -11013,10 +11724,14 @@ class Chat:
         through = int(self._notes.get("through") or 0)
         rows = self.memory_store.messages_after(through, limit=len(self.chat_history_ids) + 1, before_id=cut_id,
                                                 project_slug=slug, since=since)
+        notes_limit = int(config.COMPACT_NOTES_CHARS)
+        if len(rows) == 1 and compaction.retain_verbatim(notes, rows, notes_limit):
+            return None  # Save the single message verbatim from the archive, without a model pass.
         with self._history_guard():
             held = {int(i) for i in self.chat_history_ids}
-            if (not rows or int(rows[-1]["id"]) != cut_id or len(notes) > int(config.COMPACT_NOTES_CHARS)
-                    or any(int(row["id"]) not in held for row in rows)):
+            if (not rows or int(rows[-1]["id"]) != cut_id or len(notes) > notes_limit
+                    or any(int(row["id"]) not in held or len(str(row.get("content") or "")) >
+                           int(config.PROJECT_MESSAGE_CHAR_LIMIT) for row in rows)):
                 return None
             messages = self._ollama_messages("", prefix_only=True, tool_schema_chars=tool_chars)
             shown = [m for m in messages if m.get("role") != "system"]
@@ -11029,7 +11744,13 @@ class Chat:
         started = time.monotonic()
         # With the tools the last answer was read with: they come first in what the brain reads, so without them it
         # would read the whole chat again (2026-12-10: a full chat cold is minutes).
-        new_notes = compaction.clean_notes(self._fold(messages, cancel, tools=tools))
+        evidence = "\n".join([notes, *(str(row.get("content") or "") for row in rows)])
+        try:
+            new_notes = compaction.clean_notes(self._fold(messages, cancel, tools=tools, evidence=evidence))
+        except compaction.UnverifiedNotes:
+            new_notes = compaction.retain_verbatim(notes, rows, notes_limit)
+            if not new_notes:
+                return None  # Smaller archive slices may still fit.
         if not new_notes or cancel.is_set():
             return 0
         with self._history_guard():
@@ -11057,7 +11778,8 @@ class Chat:
         name = (pm._read_metadata(slug) or {}).get("name") or slug
         since = (pm._read_metadata(slug) or {}).get("created_at")
         folded = self._fold_after_chat(slug, cancel, cut_id, since)
-        if folded is None:  # the chat doesn't hold it all: the notes and the oldest part sent on their own
+        if folded is None or (not folded and not cancel.is_set()):
+            # Retry from the raw archive when the cached prompt was incomplete or returned unusable notes.
             folded = self._fold_slices(slug, cancel, cut_id, name, since)
         if folded:
             # The compact wall the chat scrolls back to, with what the notes say so far (2026-12-09).
@@ -11078,11 +11800,31 @@ class Chat:
                                                     since=since)
             if not rows:
                 break
-            chat, last = compaction.transcript(rows, int(config.COMPACT_SLICE_CHARS))
+            limit = int(config.COMPACT_SLICE_CHARS)
+            chat, last = compaction.transcript(rows, limit)
+            fragments = (chat,) if last else compaction.transcript_fragments(rows[0], limit)
+            if not last:
+                last = int(rows[0]["id"])
             if last <= through:
                 break
+            selected = [row for row in rows if int(row["id"]) <= last]
+            notes_limit = int(config.COMPACT_NOTES_CHARS)
             fold_started = time.monotonic()
-            new_notes = compaction.clean_notes(self._fold(compaction.fold_messages(name, notes, chat), cancel))
+            new_notes = compaction.retain_verbatim(notes, selected, notes_limit) if len(selected) == 1 else ""
+            if not new_notes:
+                new_notes = notes
+                try:
+                    for fragment in fragments:
+                        if cancel.is_set():
+                            break
+                        evidence = new_notes + "\n" + fragment
+                        new_notes = compaction.clean_notes(self._fold(
+                            compaction.fold_messages(name, new_notes, fragment), cancel, evidence=evidence))
+                        if not new_notes:
+                            break
+                except compaction.UnverifiedNotes:
+                    new_notes = compaction.retain_verbatim(notes, selected, notes_limit)
+            # For one large message, commit only after every fragment was folded.
             if not new_notes or cancel.is_set():
                 break
             with self._history_guard():
@@ -11093,7 +11835,7 @@ class Chat:
                 while self.chat_history_ids and int(self.chat_history_ids[0]) <= last:
                     del self.chat_history[0]
                     del self.chat_history_ids[0]
-            count = sum(1 for row in rows if int(row["id"]) <= last)
+            count = len(selected)
             folded += count
             logger.info("COMPACT {}: folded {} messages into the notes in {:.1f}s", slug, count,
                         time.monotonic() - fold_started)
@@ -11160,10 +11902,21 @@ class Chat:
             name = self._project_name_from(self._hear_answer(getattr(self, "_active_microphone", None)))
         if not name:
             return self._say_local(command, "I didn't catch a name, so this chat stays here for now.")
-        full = self._chat_fullness() >= float(config.COMPACT_AT)
+        full = self._chat_fullness() >= self._compact_warning()
         if not self._move_chat_to_project(name, fold_first=full):
             return self._say_local(command, "I couldn't make that project.")
         return True
+
+    def _restore_task_project(self, slug):
+        """A resumed task brings its project and its corresponding conversation into view."""
+        if slug == self.project_manager.active_slug:
+            self._follow_project()
+            return
+        if not self.project_manager.project_dir(slug).is_dir():
+            raise KeyError(slug)
+        self._compact_before_closing()
+        self.project_manager.activate_slug(slug)
+        self._follow_project()
 
     def _follow_project(self):
         """After anything that may open, close or rename a project: the brain's talk for it, and the screen."""
@@ -11205,6 +11958,489 @@ class Chat:
         from systems.typing_box import Clicked
         self._typed_inbox().append(Clicked(slug))
         self.note_user_activity()
+
+    def submit_project_action(self, action, slug):
+        if self.typing_locked():
+            return
+        picked = ProjectAction(action, slug)
+        if not any(isinstance(item, ProjectAction) and item.action == action and item.slug == slug
+                   for item in list(self._typed_inbox())):
+            self._typed_inbox().append(picked)
+        self.note_user_activity()
+
+    def _project_dialog(self, *args):
+        zenity = shutil.which("zenity")
+        if zenity is None:
+            raise OSError("The desktop dialog program, Zenity, is unavailable.")
+        return self._run_dialog([zenity, *args])
+
+    def _pick_files(self, start, title):
+        """Open file's chooser: BMO's own (tools/pick_files.py, with the desktop's GTK), which starts with nothing
+        picked; Zenity's where that GTK is missing. Live 2026-12-12 Zenity's opened with a folder picked, so
+        Ctrl-clicking two files kept the folder in, and OK silently did nothing."""
+        helper = Path(__file__).resolve().parents[1] / "tools" / "pick_files.py"
+        if getattr(self, "_desktop_gtk", None) is None:
+            try:
+                self._desktop_gtk = helper.is_file() and subprocess.run(
+                    [SYSTEM_PYTHON, "-I", "-c", "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                self._desktop_gtk = False
+        if self._desktop_gtk:
+            return self._run_dialog([SYSTEM_PYTHON, "-I", str(helper), str(start), title])
+        return self._project_dialog("--file-selection", "--multiple", "--separator=\x1f", f"--title={title}",
+                                    f"--filename={start}/")
+
+    def _run_dialog(self, command):
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as dialog:
+            while not self.stop_event.is_set():
+                try:
+                    output, _ = dialog.communicate(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    continue
+                if dialog.returncode == 0 or (dialog.returncode == 1 and output):
+                    return os.fsdecode(output).removesuffix("\n")
+                if dialog.returncode == 1:
+                    return None
+                raise OSError("The desktop dialog could not open.")
+            dialog.terminate()
+        return None
+
+    def _run_project_action(self, picked):
+        view = self.library_view
+        pm = self.project_manager
+        slug = picked.slug
+        if not (slug and view.active and view.kind == "projects" and pm._metadata_path(slug).is_file()):
+            return
+        try:
+            if picked.action == "open_file" and pm.active_slug == slug:
+                # From Downloads, where they usually are; Ctrl-click picks more than one (live 2026-12-12).
+                start = Path.home() / "Downloads"
+                selected = self._pick_files(start if start.is_dir() else pm._workspace(slug),
+                                            "Attach files (Ctrl-click to pick more than one)")
+                if selected and pm.active_slug == slug:
+                    paths = [Path(path) for path in selected.split("\x1f")]
+                    if not all(path.is_absolute() for path in paths):
+                        raise ValueError("The file chooser returned an invalid path.")
+                    self._copy_project_attachments(paths, slug, background=False)
+            elif picked.action == "rename":
+                name = pm._read_metadata(slug).get("name") or slug
+                while True:
+                    name = self._project_dialog("--entry", "--title=Rename project", "--text=Project name",
+                                                f"--entry-text={name}")
+                    if name is None:
+                        return
+                    try:
+                        pm.rename_project(slug, name)
+                    except ValueError as exc:
+                        self._project_dialog("--error", "--title=Rename project", f"--text={exc}")
+                    else:
+                        self._follow_project()
+                        return
+            elif picked.action == "open_folder":
+                self._open_project_path(pm._workspace(slug))
+            elif picked.action == "export_information":
+                from systems.project_information import export_markdown
+                destination = self._project_dialog("--file-selection", "--save", "--confirm-overwrite",
+                                                   "--title=Export project information as Markdown",
+                                                   f"--filename={pm.project_dir(slug) / (slug + '.md')}")
+                if destination:
+                    saved = export_markdown(pm, getattr(self, "memory_store", None), slug, destination)
+                    self._project_dialog("--info", "--no-markup", "--title=Project information exported",
+                                         f"--text={saved}")
+            elif picked.action == "facts":
+                self._browse_project_facts(slug)
+            elif picked.action == "references":
+                self._project_references(slug)
+            elif picked.action == "models":
+                self._project_model_settings()
+            elif picked.action in ("save_fact", "log_test"):
+                self._capture_project_fact(slug, measurement=picked.action == "log_test")
+        except (OSError, ValueError, ollama.ResponseError) as exc:
+            logger.warning("Project control {} failed: {}", picked.action, exc)
+            self.state = State.RESPONDING
+            self.speak(str(exc))
+
+    @staticmethod
+    def _open_project_path(path):
+        from systems.adapters.linux_system import LinuxSystem
+        command = LinuxSystem().open_command()
+        if not command:
+            raise OSError("The desktop file opener, xdg-open, is unavailable.")
+        subprocess.Popen([*command, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+
+    def _capture_project_fact(self, slug, *, measurement=False):
+        from systems.project_information import project_links, source_file
+        store = getattr(self, "memory_store", None)
+        pm = self.project_manager
+        previous = None
+        if store is not None and not measurement:
+            rows = store.load_project_recent(slug, 8, since=pm._read_metadata(slug).get("created_at"))
+            previous = next((row for row in reversed(rows) if row["role"] == "assistant"), None)
+        title = "Log a bench test" if measurement else "Save a project fact"
+        names = ["Name", "Measured value" if measurement else "Value", "Units", "File or reference: TITLE (optional)"]
+        if measurement:
+            names.extend(("Setup", "Conditions"))
+        detail = "Enter the exact value. Leave unknown details blank."
+        if previous:
+            excerpt = " ".join(str(previous["content"]).split())[:260]
+            detail += f"\nWith no file, the source is the most recent reply: {excerpt}"
+        args = ["--forms", "--no-markup", f"--title={title}", f"--text={detail}", "--separator=\x1f"]
+        args.extend(f"--add-entry={name}" for name in names)
+        while True:
+            result = self._project_dialog(*args)
+            if result is None:
+                return
+            fields = result.split("\x1f")
+            if len(fields) != len(names):
+                self._project_dialog("--error", "--text=Could not read the record fields.")
+                continue
+            key, value, units, file_name = fields[:4]
+            setup, conditions = fields[4:] if measurement else ("", "")
+            try:
+                evidence = None
+                if file_name.strip().casefold().startswith("reference:"):
+                    title = file_name.strip().partition(":")[2].strip().casefold()
+                    selected = [item for item in project_links(pm, slug)
+                                if item["kind"] != "search" and item["title"].casefold() == title]
+                    if len(selected) != 1:
+                        raise ValueError("Enter the exact title of one saved reference.")
+                    evidence = {"reference_id": selected[0]["id"]}
+                elif file_name.strip():
+                    path = source_file(pm, slug, file_name.strip())
+                    evidence = {"path": path.relative_to(pm._workspace(slug).resolve()).as_posix()}
+                elif previous:
+                    evidence = {"message_id": int(previous["id"])}
+                pm.set_project_fact(key, value, slug=slug, source="owner", units=units, evidence=evidence,
+                                    category="measurement" if measurement else "decision", setup=setup,
+                                    conditions=conditions)
+            except ValueError as exc:
+                self._project_dialog("--error", "--no-markup", f"--text={exc}")
+            else:
+                self._project_dialog("--info", "--no-markup", "--text=Saved in the project facts.")
+                return
+
+    def _browse_project_facts(self, slug, query=None):
+        from systems.project_information import backlinks, project_links, source_file, source_message
+        pm = self.project_manager
+        # Straight to the table (live 2026-12-12: a search box first looked like nothing was there); typing in the
+        # list searches it.
+        facts = pm.project_facts(slug, include_superseded=True, query=query or "")
+        if not facts:
+            self._project_dialog("--info", "--text=" + ("No matching facts." if query else "No facts yet."))
+            return
+        args = ["--list", "--title=Project facts and history",
+                "--text=All the project's facts, measurements and old values. Select a row to see where it came from.",
+                "--width=740", "--height=440", "--hide-column=1", "--print-column=1"]
+        args.extend(f"--column={name}" for name in ("ID", "Name", "Value", "Units", "Status", "Source"))
+        args.append("--")
+        for fact in reversed(facts):
+            evidence = fact.get("evidence") or {}
+            source = evidence.get("path") or evidence.get("message_id") or fact.get("source", "")
+            args.extend(str(value) for value in (fact.get("id", ""), fact.get("key", ""), fact.get("value", ""),
+                                                 fact.get("units", ""), fact.get("status", ""), source))
+        selected = self._project_dialog(*args)
+        fact = next((item for item in facts if str(item.get("id")) == selected), None)
+        if fact is None:
+            return
+        lines = [f"{fact.get('key')}: {fact.get('value')} {fact.get('units', '')}".rstrip()]
+        for field in ("setup", "conditions", "source"):
+            if fact.get(field):
+                lines.append(f"{field.capitalize()}: {fact[field]}")
+        history = set(fact.get("supersedes") or ()) | {fact.get("superseded_by")}
+        for item in pm.project_facts(slug, include_superseded=True):
+            if item.get("id") in history:
+                lines.append(f"{item['status'].capitalize()} value: {item['value']} {item.get('units', '')}".rstrip())
+        uses = backlinks(pm, slug, fact_id=fact["id"])
+        if uses:
+            lines.append("Where this is used: " + ", ".join(
+                use["project"] + (" / " + use["link"]["mentioned_in"] if use["link"].get("mentioned_in") else "")
+                for use in uses))
+        evidence = fact.get("evidence") or {}
+        if evidence.get("message_id"):
+            row = source_message(pm, getattr(self, "memory_store", None), slug, int(evidence["message_id"]))
+            if row:
+                lines.extend(("", str(row["content"])[:6000]))
+        extra = ["--extra-button=Review suggested links"]
+        if evidence.get("path"):
+            lines.append(f"File: {evidence['path']}")
+            extra.append("--extra-button=Open source file")
+        reference = next((item for item in project_links(pm, slug)
+                          if item["id"] == evidence.get("reference_id")), None)
+        if reference:
+            lines.append(f"Reference: {reference['title']}")
+            extra.append("--extra-button=Open reference")
+        action = self._project_dialog("--info", "--no-markup", "--title=Fact evidence", "--width=680",
+                                      *extra, "--text=" + "\n".join(lines))
+        if action == "Open source file":
+            try:
+                self._open_project_path(source_file(pm, slug, evidence["path"]))
+            except ValueError as exc:
+                self._project_dialog("--error", "--no-markup", f"--text={exc}")
+        elif action == "Open reference" and reference:
+            self._view_project_reference(slug, reference)
+        elif action == "Review suggested links":
+            from systems.project_information import link_fact, suggested_mentions
+            alias = self._project_dialog("--entry", "--title=Find mentions of this fact",
+                                         "--text=Optional alternate part name, or leave blank")
+            if alias is not None:
+                paths = suggested_mentions(pm, slug, fact["key"], alias)
+                found = self._reference_choice("Choose a workspace note to link", [(path, path) for path in paths])
+                if found in paths:
+                    link_fact(pm, slug, slug, fact["id"], mentioned_in=found)
+
+    def _reference_choice(self, title, rows):
+        if not rows:
+            self._project_dialog("--info", "--text=There are no matching records.")
+            return None
+        values = [str(value) for row in rows for value in row]
+        return self._project_dialog("--list", f"--title={title}", "--width=570", "--height=390", "--hide-column=1",
+                                    "--print-column=1", "--column=ID", "--column=Name", "--", *values)
+
+    def _project_references(self, slug):
+        from systems import project_information as info
+        pm = self.project_manager
+        choice = self._reference_choice("Project references and bookmarks", (
+            ("view", "Open a reference or bookmark"), ("file", "Link a project file or passage"),
+            ("fact", "Link or bookmark a project fact"), ("search", "Bookmark a fact search"),
+            ("capture", "Capture an excerpt from a manual or web page"),
+            ("related", "Find related facts and references by meaning"),
+            ("handoff", "Choose a bookmark to include or exclude in handoffs"),
+        ))
+        if choice == "view":
+            records = info.project_links(pm, slug)
+            selected = self._reference_choice("Open a reference", [(row["id"], row["title"]) for row in records])
+            record = next((row for row in records if row["id"] == selected), None)
+            if record is None:
+                return
+            self._view_project_reference(slug, record)
+        elif choice in ("file", "fact"):
+            target = self._reference_choice("Choose the source project", [(item["slug"], item["name"])
+                                                                           for item in pm.list_projects()])
+            if not target:
+                return
+            if choice == "fact":
+                facts = pm.project_facts(target)
+                fact_id = self._reference_choice("Choose the fact to link", [(fact["id"], fact["key"]) for fact in facts])
+                if fact_id:
+                    info.link_fact(pm, slug, target, fact_id)
+            else:
+                filename = self._project_dialog("--file-selection", "--title=Choose the source file",
+                                                f"--filename={pm._workspace(target)}/")
+                if not filename:
+                    return
+                fields = self._project_dialog("--forms", "--title=Reference a specific passage", "--separator=\x1f",
+                                              "--text=Leave both fields blank for a live file link.",
+                                              "--add-entry=Markdown heading (optional)",
+                                              "--add-entry=Type pin to keep this revision")
+                if fields is not None:
+                    heading, _, pin = fields.partition("\x1f")
+                    info.link_file(pm, slug, target, filename, heading=heading, pin=pin.strip().lower() == "pin")
+        elif choice == "search":
+            query = self._project_dialog("--entry", "--title=Bookmark a fact search", "--text=Search terms")
+            if query:
+                info.bookmark_search(pm, slug, query)
+        elif choice == "capture":
+            fields = self._project_dialog("--forms", "--title=Capture evidence", "--separator=\x1f",
+                                          "--add-entry=Source title", "--add-entry=URL or project file",
+                                          "--add-entry=Page or section")
+            if fields is not None:
+                title, location, section = (fields.split("\x1f", 2) + ["", ""])[:3]
+                # Its own big box (2026-12-12): in the form's one-line field only the end of a paste showed.
+                excerpt = self._project_dialog("--text-info", "--editable", "--title=Paste the excerpt",
+                                               "--width=640", "--height=420")
+                if excerpt and excerpt.strip():
+                    info.capture_reference(pm, slug, title, excerpt, location=location, section=section)
+        elif choice == "related":
+            self._search_project_knowledge(slug)
+        elif choice == "handoff":
+            choices = [row for row in info.project_links(pm, slug) if row["kind"] != "search"]
+            selection = self._reference_choice("Toggle handoff bookmark", [
+                (row["id"], row["title"] + (" (included)" if row.get("handoff") else "")) for row in choices])
+            selected = next((row for row in choices if row["id"] == selection), None)
+            if selected:
+                info.set_handoff_bookmark(pm, slug, selected["id"], not selected.get("handoff"))
+
+    def _view_project_reference(self, slug, record):
+        from systems import project_information as info
+        if record["kind"] == "search":
+            self._browse_project_facts(slug, query=record["query"])
+            return
+        try:
+            excerpt = info.reference_content(self.project_manager, record)
+        except (OSError, ValueError):
+            excerpt = "The source is no longer there."
+        details = [record["title"]]
+        if record.get("target") and record["target"] != slug:
+            details.append(f"From project: {info._source_label(self.project_manager, record)}")
+        for key in ("url", "path", "section", "saved_at"):
+            if record.get(key):
+                details.append(f"{key.replace('_', ' ').capitalize()}: {record[key]}")
+        if record.get("revision"):
+            details.append(f"Pinned revision: {record['revision'][:12]}")
+        details.extend(("", excerpt or "No text preview for this source."))
+        try:  # only the file it was linked to: not a later project's under the same name (2026-12-12)
+            openable = bool(record.get("path")) and info._same_source(self.project_manager, record) and bool(
+                info.source_file(self.project_manager, record["target"], record["path"]))
+        except (OSError, ValueError):
+            openable = False
+        buttons = ["--extra-button=Open source file"] if openable else []
+        action = self._project_dialog("--info", "--no-markup", "--width=690", "--title=Project reference", *buttons,
+                                      "--text=" + "\n".join(details))
+        if action == "Open source file":
+            self._open_project_path(info.source_file(self.project_manager, record["target"], record["path"]))
+
+    def _search_project_knowledge(self, slug):
+        from systems import project_information as info, semantic_memory
+        query = self._project_dialog("--entry", "--title=Find related project knowledge",
+                                     "--text=Search current facts and saved references")
+        if not query or not query.strip():
+            return
+        pm = self.project_manager
+        records = [(fact, f"{fact['key']}: {fact['value']} {fact.get('units', '')}")
+                   for fact in pm.project_facts(slug)]
+        for record in info.project_links(pm, slug):
+            if record.get("kind") == "search":
+                continue
+            try:
+                text = info.reference_content(pm, record)
+            except (OSError, ValueError):
+                continue
+            records.append((record, record["title"] + "\n" + text))
+        ordered = semantic_memory.rank(config.DATA_ROOT / "models" / "knowledge-embedding", query,
+                                       [text for _, text in records])
+        selected = self._reference_choice("Related project knowledge", [
+            (index, " ".join(records[index][1].split())[:180]) for index in ordered])
+        if selected is not None:
+            record = records[int(selected)][0]
+            if "kind" in record:
+                self._view_project_reference(slug, record)
+            else:
+                self._browse_project_facts(slug, query=record["key"])
+
+    def _project_model_settings(self):
+        from systems import model_profiles
+        path = config.LOCAL_MODEL_PROFILE_DIR
+        choice = self._reference_choice("Local models", (("add", "Add an installed model"),
+                                         ("bench", "Benchmark a model's context and generation speed"),
+                                         ("settings", "Open the editable model profiles folder")))
+        if choice == "settings":
+            path.mkdir(parents=True, exist_ok=True)
+            self._open_project_path(path)
+            return
+        if choice is None:
+            return
+        for url in (config.OLLAMA_URL, os.environ.get("OLLAMA_HOST") or config.OLLAMA_URL):
+            host = urlparse(url if "://" in url else "http://" + url).hostname
+            if host not in {"127.0.0.1", "::1", "localhost"}:
+                raise ValueError("Model setup and project benchmarks require the local model service.")
+        if choice == "add":
+            names = self._installed_ollama_models()
+            model = self._reference_choice("Choose an installed model", [(name, name) for name in names])
+            if not model or model not in names:
+                return
+            role = self._reference_choice("Choose the model's role", (("normal", "Main"), ("coding", "Coding"),
+                                                                     ("engineering", "Engineering")))
+            if not role:
+                return
+            name = self._project_dialog("--entry", "--title=Name the model profile", "--text=Profile name")
+            if name is None:
+                return
+            base = config.MODEL_PROFILES[role]
+            context = min(int(base.get("num_ctx") or config.OLLAMA_NUM_CTX), 16384)
+            reply = min(context // 3, int(base.get("num_predict") or 1536))
+            key, settings = model_profiles.normalize({"name": name, "model": model, "role": role,
+                                                      "context_tokens": context, "reply_reserve": reply})
+            if key in config.MODEL_PROFILES or (path / f"{key}.json").exists():
+                raise ValueError("There is already a model profile with that name.")
+            try:
+                check = ollama.chat(model=model, messages=[{"role": "user", "content": "Write READY."}],
+                                    stream=False, keep_alive=0,
+                                    options={"num_ctx": context, "num_predict": 32, "temperature": 0})
+                if not int(check.eval_count or 0):
+                    raise ValueError("The selected model loaded but returned no measurable generation.")
+            finally:
+                if model != self.active_model:
+                    self._supervisor_switch_model(self.active_model, preload=True)
+            key, saved, settings = model_profiles.save(path, settings)
+            config.MODEL_PROFILES[key] = model_profiles.profile(settings, config.MODEL_PROFILES)
+            self._brain_choice_cache = self._brain_choices()
+            self._project_dialog("--info", "--no-markup", "--title=Local model ready", f"--text={saved}")
+        elif choice == "bench":
+            key = self._reference_choice("Choose a model to benchmark", [(item["key"], item["name"])
+                                                                          for item in self._brain_choices()])
+            if not key or key not in config.MODEL_PROFILES:
+                return
+            selected = config.MODEL_PROFILES[key]
+            context = int(selected.get("num_ctx") or config.OLLAMA_NUM_CTX)
+            reserve = int(selected.get("reply_reserve") or min(context // 3, config.ANSWER_RESERVE_TOKENS))
+            transcript = "\n\n".join(str(row.get("content") or "") for row in self.chat_history)
+            try:
+                result = model_profiles.benchmark(ollama.chat, selected["model"], selected.get("system_prompt", ""),
+                                                  transcript, context, reserve)
+                saved = model_profiles.save_benchmark(path, key, result)
+            finally:
+                if selected["model"] != self.active_model:
+                    self._supervisor_switch_model(self.active_model, preload=True)
+            samples = [f"{sample['prompt_tokens']:,} prompt tokens, {sample['prefill_seconds']:.2f} s prefill, "
+                       f"{sample['generation_tps']:.2f} generated tokens/s" for sample in result["samples"]]
+            status = ("Answers a third slower from" if result["threshold_observed"]
+                      else f"No one-third slowdown up to {result.get('largest_measured', 0):,} tokens, so the ceiling"
+                           " (the context minus the reply room)")
+            text = "\n".join([*samples, "", f"{status}: {result['suggested_trigger']:,} tokens.", str(saved)])
+            chart = saved.with_suffix(".png")
+            buttons = ["--extra-button=Open chart"] if chart.is_file() else []
+            settings_file = path / f"{key}.json"
+            if key.startswith("local-") and settings_file.is_file():
+                buttons.append("--extra-button=Apply suggested trigger")
+            action = self._project_dialog("--info", "--no-markup", "--width=680", "--title=Model benchmark", *buttons,
+                                          f"--text={text}")
+            if action == "Open chart":
+                self._open_project_path(chart)
+            elif action == "Apply suggested trigger" and settings_file.is_file():
+                settings = json.loads(settings_file.read_text(encoding="utf-8"))
+                settings["trigger_tokens"] = result["suggested_trigger"]
+                _, _, settings = model_profiles.save(path, settings)
+                config.MODEL_PROFILES[key] = model_profiles.profile(settings, config.MODEL_PROFILES)
+
+    def _handle_project_fact_capture(self, command):
+        if not self._project_mode():
+            return False
+        # Said, Whisper writes it with stops and commas: "Log a bench test. Name, intake fan. Value, 23.8." (2026-12-12)
+        structured = re.fullmatch(r"\s*(?:log|record|lock|add)(?: a| an| the)? bench[ -]?tests?\s*[.:,;-]*\s*"
+                                  r"(names?\b.+)", str(command), re.I | re.S)
+        if structured:
+            tail = structured.group(1)
+            labels = list(re.finditer(r"\b(names?|values?|units?|setup|set up(?=\s*[:=,.;-])|conditions?)\b"
+                                      r"\s*[:=,.;-]?\s+", tail, re.I))
+            fields = {}
+            for index, label in enumerate(labels):
+                end = labels[index + 1].start() if index + 1 < len(labels) else len(tail)
+                key = label[1].lower().replace(" ", "")
+                key = {"names": "name", "values": "value", "unit": "units", "condition": "conditions"}.get(key, key)
+                # ".75" keeps its point (review 2026-12-12: it was saved as 75 mm): only trailing stops go, and a
+                # leading one only when no digit follows.
+                value = re.sub(r"^\.(?!\d)", "", tail[label.end():end].strip(" ;,").rstrip("."))
+                fields[key] = re.sub(r"^([-+]?)\.(?=\d)", r"\g<1>0.", value.strip())
+            if fields.get("name") and fields.get("value"):
+                self.project_manager.set_project_fact(fields["name"], fields["value"], category="measurement",
+                                                      source="owner", units=fields.get("units", ""),
+                                                      setup=fields.get("setup", ""), conditions=fields.get("conditions", ""))
+                return self._say_local(command, "Logged the bench measurement.")
+            return self._say_local(command, "Give a measurement name and value, or say log a bench test to use the form.")
+        said = self._normalize_command_text(command).strip(" .?!")
+        # And Whisper's "lock" for "log".
+        said = re.sub(r"\b(?:lock|record|add)( an?| the)? bench(?=(?:-| )?tests?$)", r"log\1 bench", said)
+        said = re.sub(r"\bbench(?:-| )?tests?$", "bench test", re.sub(r"^log (?:an|the) ", "log a ", said))
+        capture = {"save that as a project fact": "save_fact", "save a project fact": "save_fact",
+                   "save that as a fact": "save_fact", "save this as a project fact": "save_fact",
+                   "log a bench test": "log_test", "log bench test": "log_test", "show project facts": "facts",
+                   "show the project facts": "facts", "show project references": "references",
+                   "show the project references": "references"}.get(said)
+        if capture:
+            self._run_project_action(ProjectAction(capture, self.project_manager.active_slug))
+        return bool(capture)
 
     def leave_project_mode(self):
         """Esc on the projects screen, from the window's thread: the plan goes back to the conversation, and the
@@ -11261,7 +12497,7 @@ class Chat:
         view = getattr(self, "library_view", None)
         if view is None or not view.active or view.kind != "projects":
             return False
-        found = self._SWITCH_PROJECT.match(self._normalize_command_text(command).strip(" .?!"))
+        found = self._SWITCH_PROJECT.match(self._heard(command))  # "twitch to the bench fan" too (heard 12-12)
         if not found:
             return False
         if found.group("step"):
@@ -11777,9 +13013,13 @@ class Chat:
             task_project = prior_task.get("project_slug")
             if task_project:
                 try:
-                    self.project_manager.activate_slug(str(task_project))
+                    self._restore_task_project(str(task_project))
                 except Exception:
                     logger.exception("Could not restore project for resumed task")
+                    self.state = State.RESPONDING
+                    self.speak("I couldn't open that project.")
+                    self.state = State.DONE
+                    return
         elif not preserve_project:
             self._apply_project_classification(user_input)
 
@@ -11911,6 +13151,9 @@ class Chat:
                     route_label = None
                 if not route_label:
                     candidate = self._ground_execution_response(user_input, candidate)
+                    role = ((getattr(self, "active_profile", None) or {}).get("role") or self.active_profile_name)
+                    if role == "coding":
+                        candidate = self._strip_coding_self_recommendation(candidate)
                     full_response = candidate
                     if full_response:
                         self.state = State.RESPONDING
@@ -12082,7 +13325,6 @@ class Chat:
                 full_response = f"{full_response}\n\n{offer}"
             if full_response:
                 self._record_message("assistant", full_response)
-                self._condense_newest(full_response)
                 summary_started = time.monotonic()
                 if config.AUTO_LLM_MEMORY_MAINTENANCE:
                     self._summarize_old_history_if_needed()

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 import unittest.mock
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
@@ -206,9 +207,15 @@ class WordsTests(Temp):
         self.assertEqual(hits, [])
 
     def test_space_still_needed(self):
-        self.assertAlmostEqual(dl.still_needed_gb(self.state), sum(m.approx_gb for m in dl.roster()))
+        nothing_here = {alias: (lambda: False) for alias in dl.EXTRA_GB}
+        everything_here = {alias: (lambda: True) for alias in dl.EXTRA_GB}
+        with mock.patch.dict(dl.EXTRA_INSTALLED, nothing_here):
+            # the extras count before the downloader has listed them (review 2026-12-12: 18 GB were left out)
+            self.assertAlmostEqual(dl.still_needed_gb(self.state),
+                                   sum(m.approx_gb for m in dl.roster()) + sum(dl.EXTRA_GB.values()))
         self.state.set("qwen3-main:30b", status=dl.DOWNLOADING, total=19e9, completed=9e9)
-        self.assertAlmostEqual(dl.still_needed_gb(self.state, already=lambda a: a != "qwen3-main:30b"), 10.0)
+        with mock.patch.dict(dl.EXTRA_INSTALLED, everything_here):
+            self.assertAlmostEqual(dl.still_needed_gb(self.state, already=lambda a: a != "qwen3-main:30b"), 10.0)
 
 
 class BackgroundTests(Temp):

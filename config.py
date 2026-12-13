@@ -66,7 +66,7 @@ PERSONAL_NOTES_PATH = DATA_ROOT / "memory" / "notes.json"
 BMO_CREATOR = "Tech Wizard"  # who made him: every brain is told, and he says it himself when asked
 PROJECTS_ROOT = DATA_ROOT / "projects"
 TASKS_ROOT = DATA_ROOT / "tasks"
-APP_VERSION = "supervisor-v1.37.1-workbench-reliability"
+APP_VERSION = "supervisor-v1.38.0-projects-and-vision"
 
 # Raw messages stay indefinitely on disk. New sessions start with an empty
 # live prompt. Historical summary and archive hits are retrieved on recall.
@@ -153,11 +153,6 @@ CHARS_PER_TOKEN_ROOM = 3.4
 PROJECT_CHAT_CHAR_BUDGET = int((COMPACT_TOKENS - COMPACT_FRESH_TOKENS) * CHARS_PER_TOKEN_ROOM / COMPACT_MUST_AT)
 PROJECT_MAX_MESSAGES = 400
 PROJECT_MESSAGE_CHAR_LIMIT = 16000
-# Per-message condensing (systems/compaction.py): in project mode an answer's code saved in the project is a one-line
-# note for the brains at once, and an answer still longer than CONDENSE_AT_CHARS is condensed by the loaded brain while
-# BMO speaks (not by a brain that thinks first: minutes). Anything said or typed stops it.
-CONDENSE_AT_CHARS = 1500
-CONDENSE_NUM_PREDICT = 400
 # Chat mode and project mode (2026-12-10, the owner's call). Project mode (the workbench screen) keeps everything, with
 # running notes and auto-compact. Chat mode (the face) is for one-off questions: nothing said there goes in the
 # long-term history (CHAT_MODE_KEEPS); it lasts until BMO sleeps or shuts down. On ik_llama.cpp it has the same room as
@@ -210,7 +205,7 @@ PROJECT_FILE_MAX_BYTES = 1_000_000
 PROJECT_INDEX_EXTENSIONS = (
     ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".html", ".css", ".scss",
     ".json", ".jsonc", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".md",
-    ".txt", ".rst", ".c", ".h", ".cpp", ".hpp", ".cc", ".cxx", ".java",
+    ".txt", ".rst", ".c", ".h", ".cpp", ".ino", ".hpp", ".cc", ".cxx", ".java",
     ".kt", ".kts", ".rs", ".go", ".sh", ".bash", ".zsh", ".ps1", ".bat",
     ".sql", ".xml", ".csv", ".env",
 )
@@ -620,6 +615,9 @@ PHRASE_TIME_LIMIT = 30.0
 POST_SPEECH_COOLDOWN_SECONDS = 0.35
 
 STT_MODEL = "base.en"
+# Memos only (2026-12-12): a bigger Whisper while dictating, loaded for the memo and let go after it, so commands keep
+# base.en's speed. Used only if it's on this computer already; otherwise memos use STT_MODEL. "" turns it off.
+MEMO_STT_MODEL = os.environ.get("BEMO_MEMO_STT_MODEL", "small.en").strip()
 STT_DEVICE = "cpu"
 STT_COMPUTE_TYPE = "int8"
 STT_CPU_THREADS = _auto_or(
@@ -1139,7 +1137,9 @@ if ENGINE_READY:
         MAIN_LENGTH_RULE, "Answer as fully as the question needs: a sentence or two for a quick one, a complete answer "
                           "for a real one; no padding or rambling.")
     if all(path.exists() for path in GEMMA_VISION_FILES) and not os.environ.get("BEMO_DEEP_VISION_MODEL"):
-        MODEL_PROFILES["deep-vision"]["model"] = "gemma4-vision:26b"
+        from systems.vision_upgrade import gemma_failed_its_check
+        if not gemma_failed_its_check(DATA_ROOT):  # it read the test picture wrong: InternVL stays
+            MODEL_PROFILES["deep-vision"]["model"] = "gemma4-vision:26b"
 ENGINE_MODELS = {
     MODEL_PROFILES["normal"]["model"]: {"ctx": 16384},
     MODEL_PROFILES["emergency"]["model"]: {"ctx": 16384},
@@ -1150,6 +1150,11 @@ ENGINE_MODELS = {
                           "sampling": {"top_k": 64, "top_p": 0.95},
                           "request": {"chat_template_kwargs": {"enable_thinking": False}}},
 }
+
+from systems.model_profiles import configure as _configure_local_profiles
+
+LOCAL_MODEL_PROFILE_DIR = DATA_ROOT / "settings" / "model-profiles"
+_configure_local_profiles(LOCAL_MODEL_PROFILE_DIR, MODEL_PROFILES)
 
 # Compatibility aliases for older code/config references.
 CHAT_MODEL = MODEL_PROFILES[DEFAULT_MODEL_PROFILE]["model"]

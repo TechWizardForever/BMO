@@ -28,13 +28,18 @@ WAITING, DOWNLOADING, DONE, FAILED = "waiting", "downloading", "done", "failed"
 SPOKEN_ROLES = {"qwen3-main:30b": "main brain", "qwen3-emergency:4b": "emergency brain",
                 "internvl3.5-deep:30b": "deep vision brain", "qwen3-engineering:30b": "engineering brain",
                 "qwen3-coder:30b": "coding brain", "game-player": "game player",
-                "screensavers": "screensavers"}
+                "screensavers": "screensavers", "memo-hearing": "memo hearing", "vision-brain": "new vision brain",
+                "engine": "brain engine"}
 
 # Extras fetched on the owner's PC right after the main brain, never shipped in the disk image (2026-10-24): the
 # game player (Dolphin, from Flathub, for this account only, so no password) and the Windows 95/98 screensaver pack
 # (Microsoft's files; the image used to carry them). No games or videos are ever downloaded or shipped.
 GAME_PLAYER, SCREENSAVERS = "game-player", "screensavers"
-EXTRA_GB = {GAME_PLAYER: 1.6, SCREENSAVERS: 0.02}  # Dolphin 55 MB + the KDE and graphics runtimes (2026-10-24)
+# And since 2026-12-12 (systems/vision_upgrade.py): small.en for memos, the Gemma 4 vision brain, and BMO's own engine,
+# built last: it needs the build tools, which may come after the rest.
+MEMO_HEARING, VISION_BRAIN, ENGINE = "memo-hearing", "vision-brain", "engine"
+EXTRA_GB = {GAME_PLAYER: 1.6, SCREENSAVERS: 0.02,  # Dolphin 55 MB + the KDE and graphics runtimes (2026-10-24)
+            MEMO_HEARING: 0.48, VISION_BRAIN: 15.6, ENGINE: 0.4}
 
 
 def data_dir() -> Path:
@@ -76,11 +81,23 @@ def install_screensavers() -> None:
         raise RuntimeError(str(result.get("error") or "the screensaver pack did not download"))
 
 
-EXTRA_INSTALLED = {GAME_PLAYER: game_player_installed, SCREENSAVERS: screensavers_installed}
-EXTRAS = {GAME_PLAYER: install_game_player, SCREENSAVERS: install_screensavers}
+def _vision_upgrade():
+    from systems import vision_upgrade
+    return vision_upgrade
+
+
+EXTRA_INSTALLED = {GAME_PLAYER: game_player_installed, SCREENSAVERS: screensavers_installed,
+                   MEMO_HEARING: lambda: _vision_upgrade().memo_hearing_installed(),
+                   VISION_BRAIN: lambda: _vision_upgrade().gemma_installed(),
+                   ENGINE: lambda: _vision_upgrade().engine_installed()}
+EXTRAS = {GAME_PLAYER: install_game_player, SCREENSAVERS: install_screensavers,
+          MEMO_HEARING: lambda: _vision_upgrade().install_memo_hearing(),
+          VISION_BRAIN: lambda: _vision_upgrade().install_gemma(),
+          ENGINE: lambda: _vision_upgrade().build_engine()}
 # Flatpak shows no progress BMO can read, so the game player's bar follows the space it takes up on disk
 # (up to 99 % until it's really done).
-EXTRA_DISK = {GAME_PLAYER: Path.home() / ".local" / "share" / "flatpak"}
+EXTRA_DISK = {GAME_PLAYER: Path.home() / ".local" / "share" / "flatpak", MEMO_HEARING: Path.home() / ".cache",
+              VISION_BRAIN: Path.home(), ENGINE: Path.home()}
 
 
 def queue(state=None):
@@ -373,9 +390,38 @@ def start_in_background(popen=subprocess.Popen) -> bool:
     return True
 
 
+def reopen_for_new_extras(state: DownloadState | None = None) -> list[str]:
+    """A PC that finished its downloads under an older version: the extras this version added and that aren't here
+    yet go on the list, and the downloads count as unfinished again (2026-12-12: the vision brain, its engine and
+    memo hearing came with an update). Before the first start's downloads, nothing: that start lists them all."""
+    state = state or DownloadState()
+    if not state.data:
+        import model_installer
+        installed = [a for a, record in model_installer._load_state().get("models", {}).items() if record.get("complete")]
+        if not installed:
+            return []
+        # Installed by the shell installer before the downloader kept a list (review 2026-12-12): its brains are
+        # here, and its speed test was run then.
+        state.data.update(started_at=time.time(), announced=True, benchmark={"ok": True, "earlier_install": True})
+        state.save()
+    new = [alias for alias in EXTRAS if alias not in state.models() and not EXTRA_INSTALLED[alias]()]
+    if new:
+        state.data.pop("finished_at", None)
+        for alias in new:
+            state.set(alias, status=WAITING)
+    return new
+
+
 def resume_if_unfinished(popen=subprocess.Popen) -> bool:
-    """After a reboot: carry on with downloads that were started and not finished."""
+    """After a reboot or an update: carry on with downloads that were started and not finished, and the ones this
+    version added."""
     state = DownloadState()
+    try:
+        reopen_for_new_extras(state)
+        if state.data and not state.finished() and space_short_gb(state) > 0:
+            return False  # no room: the update said so once; tried again at the next start
+    except Exception:
+        pass  # a check that couldn't run is tried again at the next start
     return bool(state.data) and not state.finished() and start_in_background(popen)
 
 
@@ -393,18 +439,57 @@ def free_gb(path: Path) -> float:
     return usage.free / GB
 
 
-def still_needed_gb(state: DownloadState, already=None) -> float:
+def _still_needed(state: DownloadState, already=None) -> list[tuple[object, float]]:
+    """(spec, GB still to come) for everything not here yet, the extras included before the downloader has listed
+    them (review 2026-12-12: an empty list left out 18 GB of them)."""
     already = already or (lambda alias: False)
-    total = 0.0
-    for spec in queue(state):
-        if state.done(spec.alias) or already(spec.alias):
+    specs = list(queue(state))
+    specs += [_extra_spec(alias) for alias in EXTRA_GB if alias not in state.models() and alias not in
+              {spec.alias for spec in specs}]
+    left = []
+    for spec in specs:
+        extra = spec.alias in EXTRA_GB
+        if state.done(spec.alias) or (EXTRA_INSTALLED[spec.alias]() if extra else already(spec.alias)):
             continue
         record = state.model(spec.alias)
         if record.get("total"):
-            total += max(0, record["total"] - record.get("completed", 0)) / GB
+            left.append((spec, max(0, record["total"] - record.get("completed", 0)) / GB))
         else:
-            total += spec.approx_gb
-    return total
+            left.append((spec, spec.approx_gb))
+    return left
+
+
+def still_needed_gb(state: DownloadState, already=None) -> float:
+    return sum(gb for _, gb in _still_needed(state, already))
+
+
+def _device(path: Path) -> int:
+    path = Path(path)
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return os.stat(path).st_dev
+
+
+def _where(alias: str) -> Path:
+    """The folder a download fills: Ollama's for the brains, the engine's for Gemma and its build (BEMO_ENGINE_ROOT can
+    move it), Hugging Face's cache for memo hearing."""
+    import config
+    if alias in (VISION_BRAIN, ENGINE):
+        return Path(config.ENGINE_ROOT)
+    if alias == MEMO_HEARING:
+        return Path(os.environ.get("HF_HOME") or Path.home() / ".cache")
+    return EXTRA_DISK.get(alias, model_dir()) if alias in EXTRA_GB else model_dir()
+
+
+def space_short_gb(state: DownloadState, already=None) -> float:
+    """How many more GB the disks need for what's still to come, each disk on its own (the brains go to Ollama's,
+    Gemma and the engine to the home folder, which may be another), with HEADROOM_GB spare on each. 0 when it fits."""
+    disks: dict[int, list] = {}
+    for spec, gb in _still_needed(state, already):
+        where = _where(spec.alias)
+        disk = disks.setdefault(_device(where), [where, 0.0])
+        disk[1] += gb
+    return sum(max(0.0, need + HEADROOM_GB - free_gb(where)) for where, need in disks.values() if need > 0)
 
 
 def _minutes(seconds: float) -> str:

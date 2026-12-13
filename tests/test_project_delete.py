@@ -231,13 +231,22 @@ class TheList(unittest.TestCase):
         self.assertFalse(self.chat._bare_library_command("delete number 1"))
         self.chat._library_action.assert_not_called()
 
-    def test_with_the_list_closed_a_project_opens_the_list(self):
+    def test_with_the_list_closed_a_named_project_is_asked_about_straight_away(self):
+        # Live 2026-12-12: it only opened the list, so it was said twice, and it stayed in project mode after.
+        for answer, left in ((False, ["garden", "robot-arm", "shed"]), (True, ["robot-arm", "shed"])):
+            self.answer = answer
+            self.chat.library_view.close()
+            self.assertTrue(self.delete("delete project garden"))
+            self.assertIn("Delete the project Garden?", self.asked[-1][0])
+            self.assertEqual(self.slugs(), left)
+            self.assertFalse(self.chat.library_view.active)  # back to his face, yes or no
         self.chat.library_view.close()
-        self.assertTrue(self.delete("delete project garden"))
-        self.assertEqual(self.said[-1], "Here are your projects. Say delete and its number.")
+        self.assertTrue(self.delete("delete project treehouse"))  # not there: the list stays up to pick from
+        self.assertEqual(self.said[-1], "I don't see a project called treehouse. Say delete and its number.")
         self.assertEqual(self.chat.library_view.kind, "projects")
-        self.assertEqual(self.asked, [])
-        self.assertIn("garden", self.slugs())
+        self.chat.library_view.close()
+        self.assertTrue(self.delete("delete this project"))
+        self.assertEqual(self.said[-1], "Here are your projects. Say delete and its number.")
 
     def test_with_the_list_closed_the_rest_isnt_ours(self):
         self.chat.library_view.close()
@@ -278,6 +287,8 @@ class TheConfirmation(unittest.TestCase):
 
         def clipped_wake(text):
             lowered = text.lower()
+            if lowered.strip(" .,!") == "hey bmo":
+                return True, ""
             for wake in ("hey bmo, ", "hey bmo "):
                 if lowered.startswith(wake):
                     return True, text[len(wake):]
@@ -293,6 +304,11 @@ class TheConfirmation(unittest.TestCase):
     def test_only_hey_bmo_yes_counts(self):
         self.assertTrue(self.run_with("Hey BMO, yes")[0])
         self.assertTrue(self.run_with("Hey BMO, delete it")[0])
+
+    def test_hey_bmo_then_yes_counts(self):
+        # Live 2026-12-12: "Hey BMO" came through on its own and the "yes" after it was lost.
+        self.assertTrue(self.run_with("Hey BMO.", "yes")[0])
+        self.assertFalse(self.run_with("Hey BMO.", "something else", "yes")[0])
 
     def test_a_plain_yes_isnt_enough(self):
         approved, spoken = self.run_with("yes")

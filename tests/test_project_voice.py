@@ -54,7 +54,18 @@ class CreateProjectTests(unittest.TestCase):
         self.assertEqual(self.spoken, ["Created and opened Garden.", "Garden is already a project, so I opened it."])
         self.assertEqual(self.pm.active_slug, "garden")
 
-    def handler(self, start_marker='        create_match = re.match(r"^(?:create|new|make) project'):
+    def test_called_isnt_part_of_the_name(self):
+        # Live 2026-12-10 and 12-12: "new project called Bench Scratch" made "called Bench Scratch".
+        handler = self.handler()
+        self.chat._compact_before_closing = self.chat._follow_project = lambda: None
+        for said, name in (("new project called Bench Scratch", "Bench Scratch"),
+                           ("Create a new project named Bird House.", "Bird House"),
+                           ("make a project, called Shed Solar", "Shed Solar"), ("start a project titled Kiln", "Kiln"),
+                           ("New project, Robot Arm.", "Robot Arm")):
+            self.assertTrue(handler(said), said)
+            self.assertEqual(self.pm._read_metadata(self.pm.active_slug)["name"], name, said)
+
+    def handler(self, start_marker='        create_match = re.match(r"^(?:create|new|make|start)'):
         """One branch of _handle_local_command, run on its own."""
         return branch(self.chat, start_marker)
 

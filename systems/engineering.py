@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import csv
+from importlib.util import find_spec
 import io
 import json
 import math
@@ -698,13 +699,35 @@ class EngineeringToolkit:
             raise EngineeringToolError(f"File exceeds {self.max_file_bytes} byte engineering-tool limit")
         return path
 
+    def capabilities(self) -> dict[str, Any]:
+        """Tell the brain which local backends it can use without installing anything."""
+        packages = {
+            "numerical": ("numpy", "scipy"),
+            "symbolic": ("sympy",),
+            "plots": ("matplotlib",),
+            "PDF": ("pypdf",),
+            "spreadsheets": ("openpyxl",),
+            "mesh": ("trimesh", "numpy"),
+            "STEP": ("cadquery", "OCP"),
+            "web references": ("requests", "bs4"),
+            "serial": ("serial",),
+            "VISA": ("pyvisa",),
+        }
+        backends = {tool: {"missing": [name for name in names if find_spec(name) is None]}
+                    for tool, names in packages.items()}
+        return {"backends": backends, "openscad": bool(shutil.which(self.openscad_binary)),
+                "note": "These are local backends. Instrument reads still require a configured device. "
+                        "Use the named engineering tools for calculations and inspection."}
+
     def inspect_file(self, arguments: dict[str, Any]) -> dict[str, Any]:
         path = self._path(str(arguments.get("path", "")))
         suffix = path.suffix.lower()
         max_rows = max(1, min(200, int(arguments.get("max_rows", 30))))
         result: dict[str, Any] = {"path": str(path), "size_bytes": path.stat().st_size, "type": suffix}
-        if suffix in {".txt", ".md", ".log", ".ini", ".cfg", ".yaml", ".yml", ".scad"}:
-            text = path.read_text(encoding="utf-8", errors="replace")
+        if suffix in {".txt", ".md", ".log", ".ini", ".cfg", ".yaml", ".yml", ".scad", ".ino", ".c", ".cpp", ".h", ".hpp",
+                      ".py", ".toml", ".rs", ".go"}:
+            with path.open(encoding="utf-8", errors="replace") as stream:
+                text = stream.read(self.max_text_chars + 1)
             result.update({"text": text[:self.max_text_chars], "truncated": len(text) > self.max_text_chars})
             return result
         if suffix == ".json":
@@ -727,17 +750,19 @@ class EngineeringToolkit:
         if suffix in {".xlsx", ".xlsm"}:
             from openpyxl import load_workbook
             wb = load_workbook(path, read_only=True, data_only=True)
-            sheet_name = str(arguments.get("sheet") or wb.sheetnames[0])
-            if sheet_name not in wb.sheetnames:
-                raise EngineeringToolError(f"Sheet not found. Available: {wb.sheetnames}")
-            ws = wb[sheet_name]
-            rows = []
-            for idx, row in enumerate(ws.iter_rows(values_only=True)):
-                if idx >= max_rows:
-                    break
-                rows.append([_jsonable(v) for v in row[:100]])
-            result.update({"sheets": wb.sheetnames, "sheet": sheet_name, "rows": rows, "max_row": ws.max_row, "max_column": ws.max_column})
-            wb.close()
+            try:
+                sheet_name = str(arguments.get("sheet") or wb.sheetnames[0])
+                if sheet_name not in wb.sheetnames:
+                    raise EngineeringToolError(f"Sheet not found. Available: {wb.sheetnames}")
+                ws = wb[sheet_name]
+                rows = []
+                for idx, row in enumerate(ws.iter_rows(values_only=True)):
+                    if idx >= max_rows:
+                        break
+                    rows.append([_jsonable(v) for v in row[:100]])
+                result.update({"sheets": wb.sheetnames, "sheet": sheet_name, "rows": rows, "max_row": ws.max_row, "max_column": ws.max_column})
+            finally:
+                wb.close()
             return result
         if suffix == ".pdf":
             from pypdf import PdfReader
@@ -986,6 +1011,19 @@ class EngineeringToolkit:
     def _through_holes(cls, path: Path) -> int | None:
         return cls._solid_pieces(path)[2]
 
+    @staticmethod
+    def _load_native_mesh(path: Path):
+        import trimesh
+
+        loaded = trimesh.load(path, force="scene")
+        if not isinstance(loaded, trimesh.Scene):
+            return loaded, 1
+        # Each scene node can instance and transform the same geometry.
+        meshes = [geometry for geometry in loaded.dump() if isinstance(geometry, trimesh.Trimesh)]
+        if not meshes:
+            raise EngineeringToolError("No mesh geometry found")
+        return trimesh.util.concatenate(meshes), len(meshes)
+
     def _load_mesh_any(self, path: Path, tolerance: float = 0.15):
         """Return a trimesh representation for analysis-only operations.
 
@@ -995,13 +1033,8 @@ class EngineeringToolkit:
         import numpy as np
         import trimesh
         if path.suffix.lower() in {".stl", ".obj", ".ply", ".off", ".3mf"}:
-            loaded = trimesh.load(path, force="scene")
-            if isinstance(loaded, trimesh.Scene):
-                geoms = [g for g in loaded.geometry.values() if hasattr(g, "vertices")]
-                if not geoms:
-                    raise EngineeringToolError("No mesh geometry found")
-                return trimesh.util.concatenate(tuple(geoms)), "mesh-native"
-            return loaded, "mesh-native"
+            mesh, _ = self._load_native_mesh(path)
+            return mesh, "mesh-native"
         if path.suffix.lower() not in {".step", ".stp"}:
             raise EngineeringToolError("Unsupported CAD format")
         import cadquery as cq
@@ -1194,17 +1227,7 @@ class EngineeringToolkit:
         return {"path_a": str(a), "path_b": str(b), "mode": "compare", "backend_a": backend_a, "backend_b": backend_b, "extents_a": ia.get("extents_native_units"), "extents_b": ib.get("extents_native_units"), "extent_delta_native_units": [float(y-x) for x,y in zip(ia.get("extents_native_units", [0,0,0]), ib.get("extents_native_units", [0,0,0]))], "volume_a_native_units_cubed": va, "volume_b_native_units_cubed": vb, "volume_delta_native_units_cubed": (float(vb-va) if va is not None and vb is not None else None), "sampled_surface_distance_mean_native_units": float(np.mean(np.concatenate([da, db]))), "sampled_surface_distance_p95_native_units": float(np.percentile(np.concatenate([da, db]),95)), "sampled_surface_distance_max_native_units": float(max(da.max(), db.max())), "sample_count_each": count, "warning": "Surface distances are sampled approximations; use exact dimensions/interference for release-critical decisions."}
 
     def _inspect_mesh(self, path: Path) -> dict[str, Any]:
-        import trimesh
-        loaded = trimesh.load(path, force="scene")
-        if isinstance(loaded, trimesh.Scene):
-            geometries = [g for g in loaded.geometry.values() if hasattr(g, "vertices")]
-            if not geometries:
-                raise EngineeringToolError("No mesh geometry found")
-            mesh = trimesh.util.concatenate(tuple(geometries))
-            components = len(geometries)
-        else:
-            mesh = loaded
-            components = 1
+        mesh, components = self._load_native_mesh(path)
         bounds = mesh.bounds.tolist()
         result = {
             "path": str(path), "backend": "trimesh", "components": components,
@@ -1405,6 +1428,8 @@ class EngineeringToolkit:
 
     def execute(self, name: str, arguments: dict[str, Any]) -> str:
         try:
+            if name == "engineering_capabilities":
+                return _dumps(self.capabilities())
             if name == "calculate_python":
                 return _dumps(calculate_python(arguments))
             if name == "solve_math":
@@ -1435,7 +1460,7 @@ class EngineeringToolkit:
 
 
 ENGINEERING_TOOL_NAMES = {
-    "calculate_python", "solve_math", "convert_units", "mechanical_calculator",
+    "engineering_capabilities", "calculate_python", "solve_math", "convert_units", "mechanical_calculator",
     "electrical_calculator", "thermal_calculator", "inspect_engineering_file",
     "plot_engineering_data", "inspect_cad", "make_cad_model", "make_cad_part", "lookup_technical_reference",
 }
@@ -1454,6 +1479,9 @@ def _cad_kinds() -> list[str]:
 def engineering_tool_schemas() -> list[dict[str, Any]]:
     """Compact Ollama tool schemas; detailed operation keys live in descriptions."""
     return [
+        {"type": "function", "function": {"name": "engineering_capabilities",
+            "description": "Check installed Engineering backends for math, CAD, plots, file readers and instruments.",
+            "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "calculate_python", "description": "Safe deterministic numerical sandbox; no imports/files/network. operation: expression {expression,variables}; linear_solve {matrix,vector}; polyfit {x,y,degree}; interpolate {x,y,x_new}; integrate/root/minimize {expression,variable,x_min,x_max,variables}.", "parameters": {"type": "object", "required": ["operation"], "properties": {"operation": {"type": "string", "enum": ["expression","linear_solve","polyfit","interpolate","integrate","root","minimize"]}, "expression": {"type": "string"}, "variables": {"type": "object"}, "matrix": {"type": "array"}, "vector": {"type": "array"}, "x": {"type": "array"}, "y": {"type": "array"}, "x_new": {"type": "array"}, "degree": {"type": "integer"}, "variable": {"type": "string"}, "x_min": {"type": "number"}, "x_max": {"type": "number"}}}}},
         {"type": "function", "function": {"name": "solve_math", "description": "Symbolic algebra with SymPy. operation solve/simplify/differentiate/integrate/roots uses expression; system uses equations. Provide variable/symbols when useful.", "parameters": {"type": "object", "required": ["operation"], "properties": {"operation": {"type": "string", "enum": ["solve","simplify","differentiate","integrate","roots","system"]}, "expression": {"type": "string"}, "equations": {"type": "array", "items": {"type": "string"}}, "variable": {"type": "string"}, "symbols": {"type": "array", "items": {"type": "string"}}, "order": {"type": "integer"}}}}},
         {"type": "function", "function": {"name": "convert_units", "description": "Unit-aware converter for common engineering length/area/volume/mass/force/torque/pressure/energy/power/speed/time/electrical/frequency/temperature units.", "parameters": {"type": "object", "required": ["value","from_unit","to_unit"], "properties": {"value": {"type": "number"}, "from_unit": {"type": "string"}, "to_unit": {"type": "string"}}}}},

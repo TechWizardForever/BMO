@@ -160,10 +160,35 @@ class Copying(unittest.TestCase):
         told = pf.brief(paths, workspace, sees_pictures=False)
         self.assertEqual(told.splitlines()[0], "The owner attached these files to this message; each is saved in the "
                                                "project:")
-        self.assertIn("- cut.py (13 bytes):\n```\nprint('cut')\n\n```", told)
+        self.assertIn("- cut.py (13 bytes; its words):\n```\nprint('cut')\n\n```", told)
         self.assertIn("- wall.jpg (3 bytes, a picture you can't see; the Vision brain can look at it)", told)
         self.assertIn("- bracket.stl (6 bytes; not text, so not shown here)", told)
         self.assertIn("given to you with this message", pf.brief(paths, workspace, sees_pictures=True))
+        # Live 2026-12-12: a text file with no ending, and a PDF, were "not text" and Main couldn't answer.
+        (workspace / "Pickles").write_text("We love pickles.\n")
+        (workspace / "spec.pdf").write_bytes(b"%PDF-1.4 \x00 binary")
+        page = mock.Mock(extract_text=lambda: "Fan spec: 23.8 V")
+        with mock.patch("pypdf.PdfReader", return_value=mock.Mock(pages=[page])):
+            told = pf.brief([workspace / "Pickles", workspace / "spec.pdf"], workspace, sees_pictures=False)
+        self.assertIn("- Pickles (17 bytes; its words):\n```\nWe love pickles.\n\n```", told)
+        self.assertIn("- spec.pdf (17 bytes; its words, already read for you):\n```\nFan spec: 23.8 V\n```", told)
+        # A scanned PDF is only a picture (live 2026-12-12, upside down): read off it, the right way up
+        # (systems/ocr_cache.py, which has its own tests for turning pages).
+        picture = mock.Mock(image=mock.Mock(width=1400, height=800))
+        scanned = mock.Mock(extract_text=lambda: "", images=[picture])
+        with mock.patch("pypdf.PdfReader", return_value=mock.Mock(pages=[scanned])), \
+                mock.patch("shutil.which", return_value="/usr/bin/tesseract"), \
+                mock.patch("systems.ocr_cache.upright_words", return_value="SHIP TO: 2 LBS") as read:
+            told = pf.brief([workspace / "spec.pdf"], workspace, sees_pictures=False)
+        self.assertIs(read.call_args.args[0], picture.image)
+        self.assertIn("(read off a picture of the page, so a word may be wrong)\nSHIP TO: 2 LBS", told)
+        with mock.patch("pypdf.PdfReader", return_value=mock.Mock(pages=[scanned])), \
+                mock.patch("shutil.which", return_value=None):  # no Tesseract: told it isn't text
+            self.assertIn("not text, so not shown here", pf.brief([workspace / "spec.pdf"], workspace,
+                                                                  sees_pictures=False))
+        with mock.patch("pypdf.PdfReader", side_effect=ValueError("broken")):
+            self.assertIn("- spec.pdf (17 bytes; not text, so not shown here)",
+                          pf.brief([workspace / "spec.pdf"], workspace, sees_pictures=False))
         (workspace / "long.txt").write_text("x" * 9000)
         self.assertIn("[... the rest is in the project's copy]", pf.brief([workspace / "long.txt"], workspace,
                                                                           sees_pictures=False))
@@ -259,6 +284,43 @@ class InProjectMode(unittest.TestCase):
         self.assertEqual(self.attached(), [])
         self.assertTrue((self.workspace / "notes.txt").exists())  # taken off the message, still in the project
 
+    def test_open_file_button_copies_selected_files_to_the_next_message(self):
+        from systems.typing_box import ProjectAction
+        c = self.c
+        picks = [self.home / "Downloads" / name for name in ("notes.txt", "wall.jpg")]
+        c._project_dialog = mock.Mock(return_value="\x1f".join(map(str, picks)))
+        c._desktop_gtk = False  # Zenity's chooser (no desktop GTK); never a real window in a test
+        c._run_project_action(ProjectAction("open_file", c.project_manager.active_slug))
+        deadline = time.monotonic() + 5
+        while len(self.attached()) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.attached(), ["notes.txt", "wall.jpg"])
+        self.assertEqual([(self.workspace / path.name).read_bytes() for path in picks],
+                         [path.read_bytes() for path in picks])
+        self.assertIn("--multiple", c._project_dialog.call_args.args)
+
+    def test_open_file_uses_bmos_own_chooser_when_the_desktop_has_gtk(self):
+        # Live 2026-12-12: Zenity's opened with a folder picked; with two files Ctrl-clicked too, OK did nothing.
+        c = self.c
+        c._run_dialog = mock.Mock(return_value=str(self.home / "Downloads" / "notes.txt"))
+        c._project_dialog = mock.Mock()
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as probe:
+            c._desktop_gtk = None
+            self.assertEqual(c._pick_files(self.home / "Downloads", "Attach files"),
+                             str(self.home / "Downloads" / "notes.txt"))
+            c._pick_files(self.home / "Downloads", "Attach files")
+        probe.assert_called_once()  # checked once
+        command = c._run_dialog.call_args.args[0]
+        self.assertEqual(command[0], "/usr/bin/python3")
+        self.assertTrue(command[2].endswith("tools/pick_files.py"))
+        self.assertEqual(command[3:], [str(self.home / "Downloads"), "Attach files"])
+        c._project_dialog.assert_not_called()
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=1)):
+            c._desktop_gtk = None
+            c._pick_files(self.home / "Downloads", "Attach files")
+        self.assertIn("--multiple", c._project_dialog.call_args.args)  # no desktop GTK: Zenity's
+        self.assertTrue((ROOT / "tools" / "pick_files.py").is_file())
+
     def test_dropped_outside_project_mode(self):
         c = self.c
         c.library_view.close()
@@ -276,7 +338,7 @@ class InProjectMode(unittest.TestCase):
         self.assertEqual(said, "what do you think\n[Attached: notes.txt, wall.jpg]")
         self.assertEqual(c._selected_image_paths, [str(self.workspace / "wall.jpg")])
         self.assertEqual(self.attached(), [])
-        self.assertIn("- notes.txt (11 bytes):\n```\nshelf notes\n```", c._files_brief())
+        self.assertIn("- notes.txt (11 bytes; its words):\n```\nshelf notes\n```", c._files_brief())
         (self.workspace / "notes.txt").write_text("words " * 3000)
         squeezed = c._files_brief(room=1200)
         self.assertIn("[... the rest is in the project's copy]", squeezed)  # marked, not cut off silently
@@ -343,6 +405,30 @@ class OnTheScreen(unittest.TestCase):
             self.assertEqual(off, ["notes.txt"])
         finally:
             pygame.quit()
+
+
+
+class TheReadTool(unittest.TestCase):
+    """read_project_file, the brains' own way to read a project file."""
+
+    def test_a_pdf_and_a_path_from_the_project_folder(self):
+        # Live 2026-12-12: Main called it on an attached PDF ("not UTF-8 text"), then as "workspace/DoraLabel.pdf".
+        root = Path(tempfile.mkdtemp())
+        pm = ProjectManager(data_root=root, projects_root=root / "projects", index_extensions=(".txt",),
+                            exclude_dirs=(".git",), max_file_bytes=100000, context_char_budget=1000,
+                            retrieval_chunks=2, reindex_interval_seconds=0, auto_git=False)
+        pm.create_project("Pickle King")
+        (pm.active_workspace / "label.pdf").write_bytes(b"%PDF-1.4 \xa1\x00 binary")
+        (pm.active_workspace / "notes.txt").write_text("first line\n")
+        with mock.patch("systems.project_files._attached_words", return_value="SHIP TO: 2 LBS\nUPS STANDARD"):
+            self.assertEqual(pm.read_workspace_file("label.pdf"), "1: SHIP TO: 2 LBS\n2: UPS STANDARD")
+            self.assertEqual(pm.read_workspace_file("workspace/label.pdf", 2, 2), "2: UPS STANDARD")
+        self.assertEqual(pm.read_workspace_file("workspace/notes.txt"), "1: first line")
+        (pm.active_workspace / "blob.bin").write_bytes(b"\xa1\x00")
+        with self.assertRaisesRegex(ValueError, "not UTF-8 text"):
+            pm.read_workspace_file("blob.bin")
+        with self.assertRaises(ValueError):
+            pm.read_workspace_file("workspace/../../outside.txt")
 
 
 if __name__ == "__main__":

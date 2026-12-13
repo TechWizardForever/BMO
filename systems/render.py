@@ -1733,6 +1733,8 @@ class FaceRenderer:
         pygame.draw.rect(screen, self.TYPING_EDGE, rect, max(2, h // 300), border_radius=radius)
         pad, line_h = layout["pad"], font.get_linesize()
         x, top = rect.left + pad, rect.top + pad
+        clip = screen.get_clip()
+        screen.set_clip(clip.clip(rect.inflate(-4, -4)))
         screen.blit(font.render(">", True, self.TYPING_EDGE), (x, top))
         x += layout["prompt_w"]
         if not box.text:
@@ -1742,6 +1744,16 @@ class FaceRenderer:
         for i, (start, end) in enumerate(layout["rows"]):
             if end > start:
                 screen.blit(font.render(box.text[start:end], True, self.TYPING_TEXT), (x, top + i * line_h))
+        more = box.suggestion() if hasattr(box, "suggestion") else ""
+        if more and layout["rows"]:  # a completion, grey, after the last word; Tab takes it (2026-12-12)
+            start, end = layout["rows"][-1]
+            after = x + font.size(box.text[start:end])[0]
+            room = rect.right - pad - after
+            shown = more
+            while shown and font.size(shown)[0] > room:
+                shown = shown[:-1]
+            if shown:
+                screen.blit(font.render(shown, True, self.TYPING_HINT), (after, top + (len(layout["rows"]) - 1) * line_h))
         if now - box.last_key < 0.5 or int(now * 2) % 2 == 0:  # steady while typing, then blinking
             start = layout["rows"][layout["cursor_row"]][0]
             edge = int(getattr(font, "outline_width", 0))
@@ -1749,6 +1761,7 @@ class FaceRenderer:
             cx = x + (font.size(before)[0] - edge if before else edge)
             cy = top + layout["cursor_row"] * line_h
             pygame.draw.rect(screen, self.TYPING_EDGE, (cx, cy + edge, max(2, h // 250), line_h - 2 * edge))
+        screen.set_clip(clip)
 
     # ----------------------------------------------------------------------
     # Falling asleep (2026-11-24): "go to sleep" closes his eyes slowly and Zzz's float up before standby.

@@ -42,7 +42,7 @@ _CODE_REFERENT = re.compile(r"\b(it|that|this|program|script|code|clock|app|wind
 
 def requires_verified_computer_action(query: str) -> bool:
     q = str(query or "")
-    if _CAPABILITY_ONLY.search(q):
+    if _CAPABILITY_ONLY.search(q) or firmware_authoring_only(q):
         return False
     return bool(_EXECUTION_VERB.search(q) and _EXECUTION_OBJECT.search(q))
 
@@ -101,11 +101,15 @@ def tool_names_for_request(query: str, profile: str, project_active: bool = Fals
         names.update({"computer_control", "find_files"})
         names.update({"list_project_files", "read_project_file", "search_project", "write_project_file", "replace_project_text", "show_project_diff", "run_project_check"})
     if profile == "engineering":
-        names.update({"calculate_python", "solve_math", "convert_units"})
+        names.update({"calculate_python", "solve_math", "convert_units", "engineering_capabilities"})
         if TECHNICAL.search(q):
             names.update({"mechanical_calculator", "electrical_calculator", "thermal_calculator"})
         if FILE_DISCOVERY.search(q) or re.search(r"\b(?:cad|stl|mesh|step file|pdf|spreadsheet)\b|\.(?:step|stp|stl|obj|csv|xlsx|pdf)\b", q, re.I):
             names.update({"inspect_cad", "inspect_engineering_file"})
+        if re.search(r"\b(?:csv|tsv|xlsm|arduino sketch|data table)\b|\.(?:txt|json|log|scad|ino|cpp|hpp|md)\b", q, re.I):
+            names.add("inspect_engineering_file")
+        if re.search(r"\b(?:ply|off|3mf)\s+(?:mesh|file)\b|\.(?:ply|off|3mf)\b", q, re.I):
+            names.add("inspect_cad")
         if MAKE_3D.search(q):
             names.update({"make_cad_part", "make_cad_model", "inspect_engineering_file"})
         if re.search(r"\b(plot|graph|chart)\b", q, re.I):
@@ -222,6 +226,23 @@ def coding_work_request(query: str) -> bool:
     )
 
 
+FIRMWARE_HOST_TOOLS = frozenset({"computer_control", "gui", "find_files", "request_local_tools", "run_project_check"})
+_FIRMWARE_TARGET = re.compile(
+    r"\b(?:for|on|using|targeting|to run on)\s+(?:(?:my|our|an?|the)\s+)?"
+    r"(?:esp[ -]?32(?:[ -]?[a-z][0-9])?|arduino(?:\s+uno)?|rp2040|rp2350|raspberry pi pico|stm32\w*)\b", re.I)
+_FIRMWARE_EXECUTION = re.compile(
+    r"\b(?:compile|verify|flash|upload|install|download|launch|execute|deploy|test|open|find|locate)\b"
+    r"|\brun\s+(?:it|this|the|a)\b"
+    r"|(?:^|[.!?;]\s+|\band\s+|\bthen\s+|\bplease\s+)(?:run|check)\b", re.I)
+
+
+def firmware_authoring_only(query: str) -> bool:
+    """Writing code for a microcontroller does not require probing BMO's desktop."""
+    q = str(query or "").strip()
+    return bool(_FIRMWARE_TARGET.search(q) and (coding_work_request(q) or PROGRAM_REQUEST.search(q))
+                and not _FIRMWARE_EXECUTION.search(q))
+
+
 def handoff_potential(query: str) -> bool:
     q = str(query or '')
     return bool(needs_engineering(q) or needs_coding(q) or any(regex.search(q) for regex in _EXPLICIT_SPECIALIST.values()) or (IMAGE.search(q) and re.search(r"\b(analy[sz]e|inspect|describe|read|examine)\b", q, re.I)))
@@ -236,6 +257,14 @@ def authorize_route(query: str, route: str, *, current_profile: str = 'normal', 
     """
     q = str(query or '')
     label = str(route or '').strip().upper()
+    self_route = {
+        "normal": {"MAIN"},
+        "coding": {"HEAVY_CODING"},
+        "engineering": {"ENGINEERING"},
+        "deep-vision": {"FAST_VISION", "DEEP_TECHNICAL_VISION"},
+    }
+    if label in self_route.get(current_profile, ()):
+        return False, "The requested brain is already active."
     if hops >= 1 or (current_profile != 'normal' and not project_auto):
         return False, 'Specialists may not chain additional model switches during the same user turn.'
     if label == 'MAIN':

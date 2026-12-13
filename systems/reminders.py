@@ -112,6 +112,9 @@ def spoken_clock(when: datetime, now: datetime) -> str:
         return clock if clock in ("noon", "midnight") else f"{clock}"
     if when.date() == (now + timedelta(days=1)).date():
         return f"{clock} tomorrow"
+    if (when.date() - now.date()).days >= 7:  # "on Friday" a week out is ambiguous (2026-12-12)
+        from systems.spoken_dates import ordinal
+        return f"{clock} on {when.strftime('%A, %B')} {ordinal(when.day)}"
     return f"{clock} on {when.strftime('%A')}"
 
 
@@ -159,6 +162,104 @@ def clock_time(text: str, now: datetime, *, tomorrow: bool = False) -> datetime 
     return None
 
 
+# A day and a time, in either order and anywhere in a reminder (2026-12-12):
+# "on Friday at 3", "next Tuesday morning", "December 15th at noon", "a week from Friday", "in
+# 2 days". Before, "remind me to order filament on Friday at 3" was set for today at 3 pm.
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_PARTS = {"morning": 9, "afternoon": 15, "evening": 19, "night": 20}  # a part of the day with no time said
+_MONTHS = r"(?:january|february|march|april|may|june|july|august|september|october|november|december)"
+_ORDINAL = r"(?:\d{1,2}(?:st|nd|rd|th)?|[a-z]+(?:st|nd|rd|th|first|second|third))"
+_DAY_PATTERNS = (
+    rf" (?P<from>(?:a|one|1|2|two|3|three) weeks? from (?:today|tomorrow|{'|'.join(_WEEKDAYS)}))(?= )",
+    rf" (?:on )?(?:(?P<rel>next|this|coming) )?(?P<weekday>{'|'.join(_WEEKDAYS)})(?: (?P<part>morning|afternoon|evening|night))?(?= )",
+    r" (?P<word>today|tonight|tomorrow)(?: (?P<part>morning|afternoon|evening|night))?(?= )",
+    r" this (?P<part>morning|afternoon|evening)(?= )",
+    rf" (?:on )?(?:the )?(?P<date>{_MONTHS} (?:the )?{_ORDINAL}|{_ORDINAL} of {_MONTHS}|\d{{1,2}}(?:st|nd|rd|th))(?= )",
+    r" in (?P<days>\d+|a|an) (?P<unit>days?|weeks?)(?= )",
+)
+
+
+def _hour_on(clock: str, day, now: datetime, part: str = "") -> datetime | None:
+    """`clock` ("3", "10 am", "noon") on `day`; an hour without am or pm is the afternoon from 1 to 6, as said."""
+    found = re.fullmatch(r"(\d{1,2})(?: (\d{2}))?(?: ?(am|pm|a m|p m|in the morning|in the afternoon|in the evening|"
+                         r"at night|tonight))?", clock)
+    if clock in ("noon", "midday"):
+        hour, minute = 12, 0
+    elif clock == "midnight":
+        hour, minute = 0, 0
+    elif found:
+        hour, minute, tag = int(found.group(1)), int(found.group(2) or 0), found.group(3) or ""
+        if hour > 23 or minute > 59:
+            return None
+        pm = tag in ("pm", "p m", "in the afternoon", "in the evening", "at night", "tonight") or part in (
+            "afternoon", "evening", "night")
+        am = tag in ("am", "a m", "in the morning") or part == "morning"
+        if hour <= 12 and pm:
+            hour = hour % 12 + 12
+        elif hour <= 12 and am:
+            hour = hour % 12
+        elif 1 <= hour <= 6:
+            hour += 12
+    else:
+        return None
+    return datetime.combine(day, datetime.min.time()).replace(hour=hour, minute=minute)
+
+
+def _day_and_time(rest: str, now: datetime):
+    """(due, spans) for a reminder's day and time, or (None, [])."""
+    from systems import spoken_dates
+    today = now.date()
+    day, part, spans = None, "", []
+    for pattern in _DAY_PATTERNS:
+        found = re.search(pattern, rest)
+        if not found:
+            continue
+        groups = found.groupdict()
+        if groups.get("weekday"):
+            ahead = (_WEEKDAYS.index(groups["weekday"]) - today.weekday()) % 7
+            day = today + timedelta(days=ahead)
+            if ahead == 0 and groups.get("rel") == "next":
+                day += timedelta(days=7)
+        elif groups.get("word"):
+            day = today + timedelta(days=1 if groups["word"] == "tomorrow" else 0)
+            part = "night" if groups["word"] == "tonight" else ""
+        elif groups.get("date") or groups.get("from"):
+            said = spoken_dates.read(found.group(0).strip(), today)
+            if not said or not said.dates:
+                continue
+            day = said.dates[0]
+        elif groups.get("days"):
+            count = 1 if groups["days"] in ("a", "an") else int(groups["days"])
+            day = today + timedelta(days=count * (7 if groups["unit"].startswith("week") else 1))
+        else:
+            day = today
+        part = groups.get("part") or part
+        spans.append(found.span())
+        break
+    clock = re.search(rf" at (?P<clock>{_CLOCK})(?= )", rest)
+    if clock:
+        spans.append(clock.span())
+        if day is None:
+            when = clock_time(clock.group("clock"), now)
+            return (when, spans) if when else (None, [])
+        when = _hour_on(clock.group("clock"), day, now, part)
+    elif day is not None and (part or day != today):
+        when = datetime.combine(day, datetime.min.time()).replace(hour=_PARTS.get(part, 9))
+        if groups.get("days"):  # "in 2 days": this time of day, then
+            when = datetime.combine(day, now.time().replace(second=0, microsecond=0))
+    else:
+        return None, []  # "today" with no time, or nothing at all: not something he can set
+    if when is None or when <= now:
+        return None, []
+    merged = []  # "at 8 tonight": the time and the day overlap; cut once (review 2026-12-12: both cuts broke the task)
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return when, merged
+
+
 def second_person(task: str) -> str:
     """'call my mom' -> 'call your mom' (what BMO says back)."""
     swaps = {"my": "your", "me": "you", "myself": "yourself", "mine": "yours", "im": "youre", "i": "you",
@@ -178,6 +279,10 @@ def parse(request: str, now: datetime | None = None) -> dict | None:
     now = now or datetime.now()
     text = re.sub(_POLITE, "", plain(request))
     text = re.sub(r" please$", "", text)
+    # "Remind the next Tuesday morning to call the supplier", "reminding the next…" (BMO's own voice through base.en,
+    # 2026-12-12): only when a time or "to" follows, so "remind the team about it" isn't taken.
+    text = re.sub(r"^(?:reminding(?: the| me)?|remind the|remind a|remained|remain me) (?=(?:to|next|on|at|in|tomorrow|"
+                  r"tonight|this|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b)", "remind me ", text)
 
     # Timers
     for pattern in (rf"^(?:set|start|make)(?: me)? (?:a |an )?(?:(?P<name>[a-z]+) )?timer (?:for |of )?(?P<dur>.+)$",
@@ -203,16 +308,7 @@ def parse(request: str, now: datetime | None = None) -> dict | None:
             if seconds:
                 due, spans, relative = now + timedelta(seconds=seconds), [match.span()], seconds
         if due is None:
-            for match in re.finditer(rf"(?: (?P<pre>tomorrow|today|tonight))? at (?P<clock>{_CLOCK})"
-                                     rf"(?: (?P<post>tomorrow|today|tonight))?(?= )", rest):
-                tomorrow = "tomorrow" in ((match.group("pre") or ""), (match.group("post") or ""))
-                clock = match.group("clock")
-                if "tonight" in ((match.group("pre") or ""), (match.group("post") or "")) and not re.search(
-                        r"\b(?:am|pm|a m|p m|morning|afternoon|evening|night|tonight|midnight)\b", clock):
-                    clock += " pm"
-                when = clock_time(clock, now, tomorrow=tomorrow)
-                if when:
-                    due, spans = when, [match.span()]
+            due, spans = _day_and_time(rest, now)
         if due is None:
             return None
         for start, end in reversed(spans):

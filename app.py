@@ -1,4 +1,5 @@
 import os
+import time
 
 # SDL keeps the PC "awake" by resetting X's idle timer when the window opens and every 30 s after, so with
 # BMO awake the 4-minute screensaver could never start (seen on the CRT, 2026-10-22). BMO runs his own saver.
@@ -14,6 +15,8 @@ from systems.pointer import PointerHider
 from systems.render import FaceRenderer
 from systems.typing_box import TypingBox
 
+
+DOUBLE_CLICK_SECONDS = 0.45  # two clicks on a project this close together rename it
 
 # The install screen's keys (systems/first_boot.py). Space works as Enter for a one-handed setup.
 SETUP_KEYS = {pygame.K_RETURN: "enter", pygame.K_KP_ENTER: "enter", pygame.K_SPACE: "enter", pygame.K_s: "skip",
@@ -125,6 +128,7 @@ class App:
         self.chat = Chat(display_manager=self.display_manager)
         self.typing_box = TypingBox(self.chat.submit_typed, hide_after=config.TYPING_BOX_HIDE_SECONDS,
                                     paste=_clipboard_text)
+        self.typing_box.suggester = self.chat.typing_suggestion  # completions (2026-12-12)
         self._running = True
         return True
 
@@ -164,14 +168,30 @@ class App:
             self.chat.set_project_voice(action[1])
         elif action[0] == "unattach":
             self.chat.unattach(action[1])
+        elif action[0] == "project_action":
+            self.chat.submit_project_action(action[1], action[2])
         elif action[0] == "notes":
             self.chat.show_notes()
+        elif action[0] == "side_bar":
+            from systems import project_screen
+            self._dragging_side = True  # the project list follows the mouse until it's let go (2026-12-12)
+            project_screen.drag_side(self.face_renderer, pos[1])
+        elif action[0] == "sidebar":
+            from systems import project_screen
+            project_screen.set_folded(action[1])  # the project list folded away, or back (2026-12-12)
         elif action[0] == "talk_bar":
             from systems import project_screen
             self._dragging_talk = True  # held down: the chat follows the mouse until it's let go
             project_screen.drag_talk(self.face_renderer, pos[1])
         elif action[0] == "open":
-            self.chat.submit_click(action[1])
+            # Twice quickly on the same project renames it (the owner's call 2026-12-12).
+            now, last = time.monotonic(), getattr(self, "_last_open_click", (None, 0.0))
+            if last[0] == action[1] and now - last[1] <= DOUBLE_CLICK_SECONDS:
+                self._last_open_click = (None, 0.0)
+                self.chat.submit_project_action("rename", action[1])
+            else:
+                self._last_open_click = (action[1], now)
+                self.chat.submit_click(action[1])
         elif self.typing_box is not None:
             if action[0] == "new":
                 self.typing_box.start_with("create project ")
@@ -187,15 +207,24 @@ class App:
             self._dragging_talk = False
             return False
         from systems import project_screen
+        viewport = getattr(self, "viewport_rect", None)
+        top_left = (viewport.left, viewport.top) if viewport is not None else (0, 0)
         if event.type == pygame.MOUSEWHEEL:
+            x, y = pygame.mouse.get_pos()
+            size = (getattr(self, "SCREEN_WIDTH", 0), getattr(self, "SCREEN_HEIGHT", 0))  # what BMO draws on
+            if all(size) and project_screen.over_side(*size, (x - top_left[0], y - top_left[1])):
+                return project_screen.scroll_side(self.face_renderer, notches=event.y)  # the project list (2026-12-12)
             return project_screen.scroll_talk(self.face_renderer, notches=event.y)
         if event.type == pygame.KEYDOWN and event.key in (pygame.K_PAGEUP, pygame.K_PAGEDOWN):
             return project_screen.scroll_talk(self.face_renderer, pages=1 if event.key == pygame.K_PAGEUP else -1)
         if event.type == pygame.MOUSEMOTION and getattr(self, "_dragging_talk", False):
             y = event.pos[1] - (self.viewport_rect.top if getattr(self, "viewport_rect", None) is not None else 0)
             return project_screen.drag_talk(self.face_renderer, y)
-        if event.type == pygame.MOUSEBUTTONUP and getattr(self, "_dragging_talk", False):
-            self._dragging_talk = False
+        if event.type == pygame.MOUSEMOTION and getattr(self, "_dragging_side", False):
+            return project_screen.drag_side(self.face_renderer, event.pos[1] - top_left[1])
+        if event.type == pygame.MOUSEBUTTONUP and (getattr(self, "_dragging_talk", False)
+                                                   or getattr(self, "_dragging_side", False)):
+            self._dragging_talk = self._dragging_side = False
             return True
         return False
 

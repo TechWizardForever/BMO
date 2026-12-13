@@ -3,6 +3,7 @@ word, the rest as the project's running notes; a cheap tidy-up first, then a fol
 70%; at 80%, or "compact the chat" any time, BMO says so and tidies up with typing, brain switching and talking to him
 waiting until he's done (the owner's call that evening)."""
 import collections
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -43,7 +44,10 @@ class Pieces(unittest.TestCase):
             "and say what it replaced. Write short lines with the numbers, not full sentences, and leave out general "
             "explanation, greetings and small talk. Don't add anything that isn't in the notes or the chat, and leave a "
             "heading empty rather than guess. Keep the notes as short as the project allows: about 300 words while it's "
-            "young, growing to at most about 600 as conclusions pile up."))
+            "young, growing to at most about 600 as conclusions pile up. Copy the facts explicitly stated in the "
+            "source. Preserve the stated unit, or keep the value without a unit if the source did not give one. "
+            "Leave a heading empty when there is no evidence for it, including prior values, tests, root causes, "
+            "materials, or dimensions."))
         asked = compaction.fold_messages("Garden", "", "You: hi")[0]["content"]
         self.assertTrue(asked.endswith("\n\nNotes so far:\n(none yet)\n\nOldest part of the chat:\nYou: hi"))
 
@@ -79,13 +83,26 @@ class Pieces(unittest.TestCase):
         self.assertLessEqual(len(text), 300)
         whole, last = compaction.transcript(rows, 100000)
         self.assertEqual((whole.count("\n"), last), (9, 10))
-        huge, _ = compaction.transcript([{"id": 1, "role": "user", "content": "y" * 9000}], 500)
-        self.assertLess(len(huge), 520)  # one very long message still fits
+        huge = {"id": 1, "role": "user", "content": "y" * 9000}
+        self.assertEqual(compaction.transcript([huge], 500), ("", 0))
+        parts = list(compaction.transcript_fragments(huge, 500))
+        self.assertTrue(all(len(part) <= 500 for part in parts))
+        self.assertEqual("".join(part.removeprefix("You: ") for part in parts), huge["content"])
         # Its end too, where a long answer usually gives its conclusion (2026-12-10: only the start was kept).
         answer = "Background. " * 800 + "So the fix is 2/0 cable and a 21 volt cutoff."
-        slice_, _ = compaction.transcript([{"id": 1, "role": "assistant", "content": answer}], 4000)
-        self.assertTrue(slice_.startswith("BMO: Background."))
-        self.assertTrue(slice_.endswith("So the fix is 2/0 cable and a 21 volt cutoff."))
+        slices = list(compaction.transcript_fragments({"id": 1, "role": "assistant", "content": answer}, 4000))
+        self.assertTrue(slices[0].startswith("BMO: Background."))
+        self.assertTrue(slices[-1].endswith("So the fix is 2/0 cable and a 21 volt cutoff."))
+
+    def test_notes_must_keep_the_temperature_scale_and_reported_values(self):
+        source = "Setpoint 58.4 degrees. Target water temperature 29.0 °F. Final count 47."
+        self.assertTrue(compaction.grounded_numbers("58.40 degrees, 29 °F, 47.", source))
+        self.assertFalse(compaction.grounded_numbers("58.4 °C and 47.", source))
+        self.assertFalse(compaction.grounded_numbers("29 °C and 47.", source))
+        self.assertFalse(compaction.grounded_numbers("47 plus a previous setpoint of 55.", source))
+        self.assertFalse(compaction.grounded_numbers("Changed the aperture to 25mm.", source))
+        self.assertTrue(compaction.grounded_numbers("Final count 047.", source))
+        self.assertTrue(compaction.grounded_numbers("1. Final count 47.", source))
 
     def test_the_walls_short_summary(self):
         self.assertEqual(compaction.short_summary("Goal and where it stands\nA garage shelf. Cut list written.\n\n"
@@ -154,7 +171,7 @@ def chat():
     c._installed_ollama_models = lambda: []
     c.chat_history, c.chat_history_ids = [], []
     c.warmed = []
-    c._warm_runtime_prompt = lambda background=False: c.warmed.append(background)
+    c._warm_runtime_prompt = lambda background=False, **kwargs: c.warmed.append(background)
     c.folds, c.fold_requests = [], []
 
     def fold(messages, cancel, **kw):
@@ -190,6 +207,88 @@ class InProjectMode(unittest.TestCase):
             self.c._record_message("user", f"question {n} " + "q" * size)
             self.c._record_message("assistant", f"answer {n} " + "a" * size)
 
+    def test_long_archived_message_is_folded_only_after_every_fragment(self):
+        c = self.c
+        c._record_message("user", "alpha " * 120 + "retain middle fact 9187 " + "omega " * 120)
+        message_id = c.chat_history_ids[-1]
+        requests = []
+
+        def fold(messages, cancel, **kwargs):
+            requests.append(messages[-1]["content"])
+            return "" if len(requests) == 2 else "Goal and where it stands\nKeep the facts."
+
+        c._fold = fold
+        with mock.patch.multiple(config, COMPACT_SLICE_CHARS=200, COMPACT_NOTES_CHARS=200):
+            self.assertEqual(c._fold_slices("garage-shelf", threading.Event(), message_id, "Garage Shelf", None), 0)
+            self.assertEqual(c._notes_through(), 0)
+            self.assertEqual(c.chat_history_ids, [message_id])
+            c._fold = lambda messages, cancel, **kwargs: requests.append(messages[-1]["content"]) or "Goal and where it stands\nKeep the facts."
+            self.assertEqual(c._fold_slices("garage-shelf", threading.Event(), message_id, "Garage Shelf", None), 1)
+        self.assertTrue(any("retain middle fact 9187" in request for request in requests))
+        self.assertEqual(c._notes_through(), message_id)
+        self.assertFalse(c.chat_history_ids)
+
+    def test_single_message_fold_keeps_the_source_verbatim_and_restores_it_on_reopen(self):
+        c = self.c
+        slug = c.project_manager.active_slug
+        folder = c.project_manager.project_dir(slug)
+        source = "Final label: Amber Finch.\n\n" + "Background detail. " * 100 + "\n\nSetpoint: 58.4 degrees."
+        c._record_message("user", source)
+        original_id = c.chat_history_ids[-1]
+        c._record_message("user", "The shipping box is on order.")
+        with mock.patch.object(config, "COMPACT_SLICE_CHARS", 200):
+            self.assertTrue(c._fold_oldest(slug, threading.Event(), 1000, 1, 0.40))
+        self.assertEqual(c.folds, [])
+        expected = "Archived messages (verbatim):\nYou: " + source
+        self.assertEqual(compaction.load_notes(folder), (expected, original_id))
+        self.assertEqual(compaction.load_wall(folder)["through"], original_id)
+        c.project_manager.close_project()
+        c._project_changed()
+        c.project_manager.open_project(slug)
+        c._project_changed()
+        self.assertEqual(c._running_notes(), expected)
+        self.assertEqual(c.chat_history, [{"role": "user", "content": "The shipping box is on order."}])
+        stored = c.memory_store.messages_after(0, limit=1, before_id=original_id, project_slug=slug)
+        self.assertEqual(stored[0]["content"], source)
+
+    def test_rejected_fold_falls_back_to_whole_messages_when_they_fit(self):
+        for method in ("_fold_after_chat", "_fold_slices"):
+            with self.subTest(method=method):
+                c = chat()
+                slug = c.project_manager.create_project("Garage Shelf")["slug"]
+                c._open_project_list("project mode")
+                folder = c.project_manager.project_dir(slug)
+                compaction.save_notes(folder, "Original project goal.", 0)
+                c._project_changed()
+                c._record_message("user", "Setpoint 58.4 degrees.")
+                c._record_message("assistant", "Recorded as given.")
+                cut_id = c.chat_history_ids[-1]
+                c._fold = mock.Mock(side_effect=compaction.UnverifiedNotes)
+                args = ("Garage Shelf", None) if method == "_fold_slices" else (None,)
+                self.assertEqual(getattr(c, method)(slug, threading.Event(), cut_id, *args), 2)
+                c._fold.assert_called_once()
+                self.assertEqual(compaction.load_notes(folder), (
+                    "Original project goal.\n\nArchived messages (verbatim):\nYou: Setpoint 58.4 degrees."
+                    "\n\nBMO: Recorded as given.", cut_id,
+                ))
+
+    def test_rejected_fold_over_the_notes_budget_keeps_the_prior_checkpoint(self):
+        c = self.c
+        slug = c.project_manager.active_slug
+        folder = c.project_manager.project_dir(slug)
+        c._record_message("user", "Original project goal.")
+        through = c.chat_history_ids[-1]
+        compaction.save_notes(folder, "Original project goal.", through)
+        c._project_changed()
+        c._record_message("user", "Setpoint 58.4 degrees.")
+        c._record_message("assistant", "Recorded as given.")
+        pending_ids = list(c.chat_history_ids)
+        c._fold = mock.Mock(side_effect=compaction.UnverifiedNotes)
+        with mock.patch.object(config, "COMPACT_NOTES_CHARS", 60):
+            self.assertEqual(c._fold_slices(slug, threading.Event(), pending_ids[-1], "Garage Shelf", None), 0)
+        self.assertEqual(compaction.load_notes(folder), ("Original project goal.", through))
+        self.assertEqual(c.chat_history_ids, pending_ids)
+
     def test_partial_fold_stream_cannot_replace_notes(self):
         c = self.c
         del c._fold
@@ -201,6 +300,19 @@ class InProjectMode(unittest.TestCase):
             self.assertEqual(c._fold([], threading.Event()), "")
             response.__iter__.side_effect = lambda: iter([partial, b'{"done":true,"done_reason":"stop"}'])
             self.assertEqual(c._fold([], threading.Event()), "partial notes")
+
+    def test_completed_fold_with_unverified_values_is_rejected(self):
+        c = self.c
+        del c._fold
+        response = mock.MagicMock(status=200)
+        response.__iter__.side_effect = lambda: iter([
+            rb'{"message":{"content":"Setpoint 58.4 \u00b0C, previously 55."}}',
+            b'{"done":true,"done_reason":"stop"}',
+        ])
+        with mock.patch("systems.chat.http.client.HTTPConnection") as connection:
+            connection.return_value.getresponse.return_value = response
+            with self.assertRaises(compaction.UnverifiedNotes):
+                c._fold([], threading.Event(), evidence="Setpoint 58.4 degrees")
 
     def test_cached_fold_checks_for_a_gap_after_row_200(self):
         c = self.c
@@ -258,6 +370,22 @@ class InProjectMode(unittest.TestCase):
         self.assertLess(build.index("piece = self._project_mode_brief(brains)"),
                         build.index("piece = NOTES_LABEL + fitted_notes(notes, int(config.COMPACT_NOTES_CHARS))"))
         self.assertLess(build.index("piece = NOTES_LABEL + fitted_notes"), build.index("prior_history = list(self.chat_history)"))
+
+    def test_main_measurement_guidance_goes_next_to_the_live_question(self):
+        c = self.c
+        del c._ollama_messages
+        c.conversation_summary = ""
+        c.task_ledger = mock.Mock(prompt_context=lambda **kw: "")
+        question = "What are the sensor setpoint and opening diameter?"
+        guidance = {"role": "system", "content": compaction.MEASUREMENT_RECALL}
+        self.assertNotIn(guidance, c._ollama_messages(question, recorded=False))
+
+        folder = c.project_manager.project_dir(c.project_manager.active_slug)
+        compaction.save_notes(folder, "Setpoint 58.4 degrees. Opening diameter 19.25 mm.", 0)
+        c._project_changed()
+        messages = c._ollama_messages(question, recorded=False)
+        self.assertEqual(messages[-2:], [guidance, {"role": "user", "content": question}])
+        self.assertEqual(c._ollama_messages(prefix_only=True), messages[:-2])
 
     def test_old_code_is_tidied_first_without_a_brain(self):
         c = self.c
@@ -807,114 +935,45 @@ class TokenLimit(unittest.TestCase):
         self.assertLess(c._chat_fullness(), config.COMPACT_AT)
 
 
-class Condensing(unittest.TestCase):
-    """Per-message condensing (2026-12-10, the owner's idea): the screen keeps every word; the brains read long answers
-    shorter."""
-
+class ProjectReplyHistory(unittest.TestCase):
     def setUp(self):
         self.c = chat()
         self.c.project_manager.create_project("Garage Shelf")
         self.c._open_project_list("project mode")
         self.folder = self.c.project_manager.project_dir("garage-shelf")
 
-    def last_round(self, reply):
-        self.c._last_round = {"messages": [{"role": "system", "content": "You are BMO."},
-                                           {"role": "user", "content": "write it"}], "tools": None, "reply": reply}
+    def reopen(self):
+        self.c.project_manager.close_project()
+        self.c._project_changed()
+        self.c.project_manager.open_project("garage-shelf")
+        self.c._project_changed()
 
-    def test_saved_code_is_a_note_at_once(self):
+    def test_saved_code_becomes_a_pointer_immediately_and_after_reopen(self):
         c = self.c
         answer = "Here it is.\n" + CODE + "\nAnd an unnamed one:\n```python\n" + "x = 1\n" * 20 + "```"
         c._record_message("user", "write the cut list")
         c._record_message("assistant", answer)
-        c._condense_newest()
         brain = c.chat_history[-1]["content"]
         self.assertIn("[the code for cutlist.py was shown here; it's saved in the project]", brain)
-        self.assertIn("x = 1", brain)  # code that wasn't saved stays for the next question about it
-        self.assertEqual(compaction.load_condensed(self.folder)[c.chat_history_ids[-1]], brain)
-        self.assertEqual(c.memory_store.load_project_recent("garage-shelf", 1)[-1]["content"], answer)  # all kept
-        self.assertEqual(c.folds, [])  # short enough now: no brain
+        self.assertIn("x = 1", brain)
+        self.assertEqual(c.memory_store.load_project_recent("garage-shelf", 1)[-1]["content"], answer)
+        self.reopen()
+        self.assertEqual(c.chat_history[-1]["content"], brain)
 
-    def test_a_long_answer_is_condensed_by_the_brain_after_the_chat(self):
+    def test_long_reply_stays_in_context_and_legacy_summary_is_ignored(self):
         c = self.c
-        answer = "Step one: measure the wall. " * 80
-        self.last_round(answer)
-        c._record_message("user", "write it")
-        c._record_message("assistant", answer)
-        c._fold = lambda messages, cancel, **kw: c.fold_requests.append((messages, kw)) or "Measure the wall (80 times)."
-        c._condense_newest()
-        c._condense_thread.join(5)
-        messages, kw = c.fold_requests[-1]
-        self.assertEqual(messages[-2], {"role": "assistant", "content": answer})  # after the chat as it was read
-        self.assertEqual(messages[-1]["content"], compaction.CONDENSE_INSTRUCTION)
-        self.assertEqual(kw["num_predict"], config.CONDENSE_NUM_PREDICT)
-        self.assertEqual(c.chat_history[-1]["content"], "Measure the wall (80 times).")
-        # Opened again later: the brains get the condensed answer back.
-        c._project_changed()
-        self.assertIn("Measure the wall (80 times).", [m["content"] for m in c.chat_history])
-
-    def test_corrected_answer_is_never_condensed_from_an_earlier_draft(self):
-        c = self.c
-        shared = "The original plan used the following measurements. " * 35
-        self.last_round(shared + "Use 21 mm.")
-        final = shared + "Use 42 mm."
-        c._record_message("user", "What spacer do we use?")
-        c._record_message("assistant", final)
-        c._condense_newest(final)
-        self.assertFalse(c.fold_requests)
-        self.assertEqual(c.chat_history[-1]["content"], final)
-
-    def test_very_long_verified_answer_can_still_be_condensed(self):
-        c = self.c
-        answer = "Check the spacer. " * 1100 + "The final dimension is 42 mm."
-        self.last_round(answer)
-        c._record_message("user", "What spacer do we use?")
-        c._record_message("assistant", answer)
-        self.assertNotEqual(c.chat_history[-1]["content"], answer)
-        c._fold = lambda *args, **kwargs: "<think>scratch text</think>42 mm spacer."
-        c._condense_newest(answer)
-        c._condense_thread.join(5)
-        self.assertEqual(c.chat_history[-1]["content"], "42 mm spacer.")
-
-    def test_the_owner_stops_it(self):
-        c = self.c
-        answer = "Step one: measure the wall. " * 80
-        self.last_round(answer)
-        c._record_message("user", "write it")
-        c._record_message("assistant", answer)
-        started = threading.Event()
-
-        def slow(messages, cancel, **kw):
-            started.set()
-            cancel.wait(5)
-            return "too late"
-        c._fold = slow
-        c._condense_newest()
-        self.assertTrue(started.wait(5))
-        c._stop_condense()
-        self.assertFalse(c._condense_thread.is_alive())
+        answer = "Step one: measure the wall. " * 80 + "The final opening is 42 mm."
+        c._record_message("user", "What opening do we use?")
+        reply_id = c._record_message("assistant", answer)
         self.assertEqual(c.chat_history[-1]["content"], answer)
 
-    def test_not_for_another_answer_short_ones_or_a_thinking_brain(self):
-        c = self.c
-        self.last_round("an older answer entirely " * 80)
-        c._record_message("user", "hi")
-        c._record_message("assistant", "Something else. " * 120)
-        c._condense_newest()
-        self.assertIsNone(getattr(c, "_condense_thread", None))
-        self.last_round("Hi there.")
-        c._record_message("assistant", "Hi there.")
-        c._condense_newest()
-        self.assertIsNone(getattr(c, "_condense_thread", None))
-        c.active_profile_name = "engineering"
-        self.last_round("Long thinking answer. " * 100)
-        c._record_message("assistant", "Long thinking answer. " * 100)
-        c._condense_newest()
-        self.assertIsNone(getattr(c, "_condense_thread", None))
-
-    def test_the_loop_stops_it_when_the_owner_speaks(self):
-        loop = (ROOT / "systems" / "chat.py").read_text()
-        loop = loop[loop.index("prompt = self.listen(source, take_typed=True)"):]
-        self.assertLess(loop.index("self._stop_condense()"), loop.index("isinstance(prompt, (Clicked"))
+        legacy = self.folder / "chat-condensed.json"
+        previous_summary = {"messages": {str(reply_id): "The final opening is 21 mm."}}
+        legacy.write_text(json.dumps(previous_summary), encoding="utf-8")
+        self.reopen()
+        self.assertEqual(c.chat_history[-1]["content"], answer)
+        self.assertEqual(json.loads(legacy.read_text(encoding="utf-8")), previous_summary)
+        self.assertFalse(c.folds)
 
 
 if __name__ == "__main__":

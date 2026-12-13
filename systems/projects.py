@@ -26,14 +26,32 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Written whole or not at all, like _atomic_write_text: a picture put back from a project's history."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".bemo-write-{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("xb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    tmp = path.with_name(f".bemo-write-{uuid.uuid4().hex}.tmp")
+    handle = tmp.open("x", encoding="utf-8", newline="\n")
+    try:
+        with handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
     # On POSIX, fsync the directory entry too so a sudden power loss is less
     # likely to lose the rename after the file contents themselves were synced.
     try:
@@ -118,6 +136,11 @@ def _slugify(value: str) -> str:
     return value[:64] or "project"
 
 
+CHUNK_LINES, CHUNK_OVERLAP = 30, 5
+CHUNK_VERSION = 2  # the index is built again when this changes (2026-12-12: heading sections, 30-line windows)
+_HEADING = re.compile(r"^#{1,6}[ \t]+\S")
+
+
 def _fts_query(text: str) -> str:
     tokens = []
     seen = set()
@@ -131,6 +154,56 @@ def _fts_query(text: str) -> str:
     return " OR ".join(tokens)
 
 
+def _search_words(query: str) -> list[str]:
+    """The words of a question worth searching for (2026-12-12): not "the", "what" or
+    "how", which every chunk has."""
+    words = []
+    for word in re.findall(r"[a-z0-9][a-z0-9_\-]*", query.lower()):
+        if len(word) > 1 and word not in _COMMON_WORDS and word not in _QUESTION_WORDS and word not in words:
+            words.append(word)
+    return words[:10]
+
+
+def _near(a: str, b: str) -> bool:
+    """One letter off (two for long words): a typo, or Whisper's spelling."""
+    if abs(len(a) - len(b)) > (2 if len(a) >= 8 else 1):
+        return False
+    from difflib import SequenceMatcher
+    return SequenceMatcher(None, a, b).ratio() >= (0.8 if len(a) >= 8 else 0.85)
+
+
+def _search_match(conn, words: list[str]) -> str:
+    """An FTS5 query: each word, the words that start with it ("rebate" finds "rebates"), and the index's own words
+    one letter off ("breakr" finds "breaker"). Prefixes from 4 letters on, typos from 5."""
+    try:
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.chunk_words USING fts5vocab(main, chunks, row)")
+        known = {row[0] for row in conn.execute("SELECT term FROM temp.chunk_words")}
+    except sqlite3.OperationalError:
+        known = set()
+    terms = []
+    for word in words:
+        quoted = '"' + word.replace('"', '""') + '"'
+        terms.append(quoted + "*" if len(word) >= 4 else quoted)
+        if len(word) >= 5 and word not in known:
+            terms.extend('"' + other + '"' for other in sorted(known) if other[:1] == word[:1] and _near(word, other))
+        if word.endswith("s") and len(word) > 4:
+            terms.append('"' + word[:-1] + '"*')
+        if len(word) >= 6 and word not in known:  # "lineset" for "line set"
+            for cut in range(3, len(word) - 2):
+                if word[:cut] in known and word[cut:] in known:
+                    terms.append('"' + word[:cut] + " " + word[cut:] + '"')
+    return " OR ".join(dict.fromkeys(terms))
+
+
+def _ranked(rows, words: list[str]):
+    """Best first: BM25, then a lift for a word in the file's name or the piece's heading."""
+    def score(row):
+        head = (row["path"] + " " + row["content"].split("\n", 1)[0]).lower()
+        lift = sum(1 for word in words if word[:5] in head)
+        return row["score"] - 2.0 * lift
+    return sorted(rows, key=score)
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -139,6 +212,8 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+_QUESTION_WORDS = frozenset("what whats which where when how much many does did do is are was were can could should "
+                             "would get got give tell show list find we us it its our my i me you".split())
 # Words every request and every file share: they say nothing about whether a request is about the project.
 _COMMON_WORDS = frozenset("""
 the and for are but not you your yours all any can could would should will shall may might must had has have was were
@@ -281,6 +356,11 @@ class ProjectManager:
         name = " ".join(str(name).split()).strip(" .")
         if not name:
             raise ValueError("A project needs a name.")
+        if not self._metadata_path(slug).is_file():
+            raise FileNotFoundError("This project no longer exists.")
+        other = self.resolve_project(name)
+        if other and other != slug:
+            raise ValueError(f"There's already a project called {name}.")
         metadata = self._read_metadata(slug)
         metadata["name"] = name
         metadata["updated_at"] = _utc_now()
@@ -331,6 +411,15 @@ class ProjectManager:
                 return str(project["slug"])
         return None
 
+    def find_project(self, said: str) -> str | None:
+        """A project named aloud: exactly, or the one name Whisper's version clearly means ("pickle kings", "green
+        house controller", "the kiln one"; systems/name_match.py). Never for making one."""
+        slug = self.resolve_project(said)
+        if slug:
+            return slug
+        from systems import name_match
+        return name_match.best(said, {str(p["slug"]): str(p.get("name") or p["slug"]) for p in self.list_projects()})
+
     def create_project(self, name: str, import_from: str | Path | None = None) -> dict:
         base = _slugify(name)
         slug = base
@@ -354,6 +443,7 @@ class ProjectManager:
         metadata = {
             "name": name.strip() or slug,
             "slug": slug,
+            "project_id": uuid.uuid4().hex,  # which project, even one remade under the same name in the same second
             "created_at": _utc_now(),
             "updated_at": _utc_now(),
             "last_opened_at": _utc_now(),
@@ -523,6 +613,10 @@ class ProjectManager:
         category: str = "decision",
         slug: str | None = None,
         source: str = "model",
+        units: str = "",
+        evidence: dict | None = None,
+        setup: str = "",
+        conditions: str = "",
     ) -> dict:
         """Set one authoritative current project fact, superseding same-key facts."""
         slug = slug or self._active_slug
@@ -534,12 +628,16 @@ class ProjectManager:
         value = str(value).strip()
         if not value:
             raise ValueError("Fact value is empty")
+        if not self._metadata_path(slug).is_file():
+            raise FileNotFoundError("This project no longer exists.")
+        category = str(category or "decision").strip().lower()
         data = self._read_facts(slug)
         facts = data.setdefault("facts", [])
         now = _utc_now()
         previous_ids = []
         for fact in facts:
-            if self._fact_key(fact.get("key", "")) == norm and fact.get("status") == "current":
+            if (category != "measurement" and fact.get("status") == "current"
+                    and self._fact_key(fact.get("key", "")) == norm):
                 fact["status"] = "superseded"
                 fact["superseded_at"] = now
                 previous_ids.append(str(fact.get("id", "")))
@@ -548,13 +646,18 @@ class ProjectManager:
             "id": fact_id,
             "key": str(key).strip(),
             "value": value,
-            "category": str(category or "decision").strip(),
-            "status": "current",
+            "category": category,
+            "status": "recorded" if category == "measurement" else "current",
             "source": str(source or "model"),
             "created_at": now,
             "updated_at": now,
             "supersedes": previous_ids,
         }
+        for field, supplied in (("units", units), ("setup", setup), ("conditions", conditions)):
+            if str(supplied or "").strip():
+                new_fact[field] = str(supplied).strip()
+        if evidence:
+            new_fact["evidence"] = dict(evidence)
         for fact in facts:
             if str(fact.get("id")) in previous_ids:
                 fact["superseded_by"] = fact_id
@@ -583,13 +686,22 @@ class ProjectManager:
             self._write_facts(slug, data)
         return {"ok": bool(changed), "superseded": changed}
 
-    def project_facts(self, slug: str | None = None, *, include_superseded: bool = False) -> list[dict]:
+    def project_facts(self, slug: str | None = None, *, include_superseded: bool = False,
+                      query: str = "") -> list[dict]:
         slug = slug or self._active_slug
         if not slug:
             return []
         facts = list(self._read_facts(slug).get("facts", []))
         if not include_superseded:
             facts = [fact for fact in facts if fact.get("status") == "current"]
+        terms = str(query or "").casefold().split()
+        if terms:
+            matches = []
+            for fact in facts:
+                text = json.dumps(fact, ensure_ascii=False).casefold()
+                if all(term in text for term in terms):
+                    matches.append(fact)
+            return matches
         return facts
 
     def current_facts_text(self, slug: str | None = None) -> str:
@@ -598,9 +710,8 @@ class ProjectManager:
             return ""
         lines = ["Authoritative current project facts (newer same-key facts supersede older ones):"]
         for fact in facts[-100:]:
-            lines.append(
-                f"- [{fact.get('category', 'fact')}] {fact.get('key')}: {fact.get('value')}"
-            )
+            value = f"{fact.get('value', '')} {fact.get('units', '')}".rstrip()
+            lines.append(f"- [{fact.get('category', 'fact')}] {fact.get('key')}: {value}")
         return "\n".join(lines)
 
     def project_memory_for_context(self, slug: str | None = None) -> str:
@@ -714,19 +825,41 @@ class ProjectManager:
                     yield path
 
     @staticmethod
-    def _chunk_text(text: str, lines_per_chunk: int = 100, overlap: int = 15):
+    def _chunk_text(text: str, lines_per_chunk: int = CHUNK_LINES, overlap: int = CHUNK_OVERLAP):
+        """Pieces of a file for searching (2026-12-12): a Markdown file by its
+        headings, each piece starting with its heading; a long section, or any other file, in windows of
+        `lines_per_chunk`. 100-line windows were cut to the prompt's budget, and a third of the answers never reached
+        the brain (measured that day)."""
         lines = text.splitlines()
         if not lines:
             return []
+        sections, start = [], 0
+        for number, line in enumerate(lines):
+            if number and _HEADING.match(line):
+                sections.append((start, number))
+                start = number
+        sections.append((start, len(lines)))
+        merged = []
+        for first, last in sections:  # a heading with next to nothing under it goes with the next section
+            if merged and sum(1 for line in lines[merged[-1][0] + 1:merged[-1][1]] if line.strip()) < 2:
+                merged[-1] = (merged[-1][0], last)
+            else:
+                merged.append((first, last))
+        sections = merged
         chunks = []
         step = max(1, lines_per_chunk - overlap)
-        for start in range(0, len(lines), step):
-            end = min(len(lines), start + lines_per_chunk)
-            content = "\n".join(lines[start:end]).strip()
-            if content:
-                chunks.append((start + 1, end, content))
-            if end >= len(lines):
-                break
+        for first, last in sections:
+            heading = lines[first] if _HEADING.match(lines[first]) else ""
+            for begin in range(first, last, step):
+                end = min(last, begin + lines_per_chunk)
+                body = lines[begin:end]
+                if heading and begin != first:
+                    body = [heading + " (continued)"] + body
+                content = "\n".join(body).strip()
+                if content:
+                    chunks.append((begin + 1, end, content))
+                if end >= last:
+                    break
         return chunks
 
     def _open_index(self, slug: str):
@@ -783,6 +916,11 @@ class ProjectManager:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_chunks_plain_path ON chunks_plain(path)"
             )
+        if int(conn.execute("PRAGMA user_version").fetchone()[0]) < CHUNK_VERSION:
+            # Cut differently now: every file is read again on the next indexing.
+            conn.execute("DELETE FROM files")
+            conn.execute("DELETE FROM chunks" if fts else "DELETE FROM chunks_plain")
+            conn.execute(f"PRAGMA user_version = {CHUNK_VERSION}")
         conn.commit()
         return conn, fts
 
@@ -919,7 +1057,8 @@ class ProjectManager:
         try:
             rows = []
             if fts:
-                match = _fts_query(query)
+                words = _search_words(query)
+                match = _search_match(conn, words) if words else _fts_query(query)
                 if match:
                     try:
                         rows = conn.execute(
@@ -928,10 +1067,11 @@ class ProjectManager:
                             FROM chunks WHERE chunks MATCH ?
                             ORDER BY score ASC LIMIT ?
                             """,
-                            (match, limit),
+                            (match, limit * 4),
                         ).fetchall()
                     except sqlite3.OperationalError:
                         rows = []
+                    rows = _ranked(rows, words)[:limit]
             if not rows:
                 terms = re.findall(r"[A-Za-z0-9_\-]{3,}", query.lower())[:5]
                 if terms:
@@ -1071,6 +1211,12 @@ class ProjectManager:
             pieces.append(memory_piece)
             used += len(memory_piece)
 
+        from systems.project_information import linked_context
+        linked = linked_context(self, slug, query, limit=min(1100, budget - used - 200))
+        if linked:
+            pieces.append(linked)
+            used += len(linked)
+
         matching_assets = self.search_assets(query, slug=slug, limit=6)
         if matching_assets:
             asset_lines = ["Relevant project assets:"]
@@ -1109,6 +1255,12 @@ class ProjectManager:
             raise ValueError("Absolute paths are not allowed")
         workspace = self._workspace(slug).resolve()
         candidate = (workspace / relative).resolve()
+        if (not candidate.exists() and relative.parts[:1] == ("workspace",) and len(relative.parts) > 1
+                and not (workspace / "workspace").is_dir()):
+            # Brains name it from the project folder (live 2026-12-12: "workspace/DoraLabel.pdf"). Not when the
+            # project has a workspace folder of its own: a new "workspace/config.py" once overwrote the project's
+            # config.py (review 2026-12-12).
+            candidate = (workspace / Path(*relative.parts[1:])).resolve()
         try:
             candidate.relative_to(workspace)
         except ValueError as exc:
@@ -1148,7 +1300,18 @@ class ProjectManager:
         try:
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError as exc:
-            raise ValueError("File is not UTF-8 text") from exc
+            # A PDF's words, a scanned one's read off its pictures (live 2026-12-12: Main called this on a PDF
+            # that came with the message, and it said "not UTF-8 text").
+            from systems import ocr_cache
+            from systems.project_files import _attached_words
+            if path.suffix.lower() == ".pdf":
+                text = _attached_words(path, 400000, self.project_dir(self._active_slug))
+            elif path.suffix.lower() in ocr_cache.IMAGE_TYPES:  # a picture's words (2026-12-12)
+                text = ocr_cache.cached(path, self.project_dir(self._active_slug), ocr_cache.image_words)
+            else:
+                text = ""
+            if not text:
+                raise ValueError("File is not UTF-8 text") from exc
         lines = text.splitlines()
         start = max(1, int(start_line))
         end = max(start, min(int(end_line), start + 399))
@@ -1498,6 +1661,7 @@ class ProjectManager:
         metadata = {
             "name": name.strip() or slug,
             "slug": slug,
+            "project_id": uuid.uuid4().hex,
             "created_at": _utc_now(),
             "updated_at": _utc_now(),
             "last_opened_at": _utc_now(),
@@ -1515,6 +1679,28 @@ class ProjectManager:
         )
         _atomic_write_json(project_dir / "facts.json", {"facts": [], "updated_at": _utc_now()})
         return metadata
+
+    def _pin_links_for_export(self, slug: str, path: Path) -> None:
+        """Each link into another project gets the passage it shows now, as a pinned copy."""
+        from systems import project_information as info
+        try:
+            records = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        changed = False
+        for record in records if isinstance(records, list) else []:
+            if not isinstance(record, dict) or "excerpt" in record or record.get("target") in (None, "", slug):
+                continue
+            try:
+                excerpt = info.reference_content(self, record)
+            except Exception:
+                continue  # already gone here: nothing to keep
+            if excerpt:
+                record.update(excerpt=excerpt, revision=hashlib.sha256(excerpt.encode()).hexdigest(),
+                              pinned_for_export=True)
+                changed = True
+        if changed:
+            path.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
 
     def import_project_from_removable(
         self,
@@ -2098,7 +2284,11 @@ class ProjectManager:
     def _verify_hashes(root: Path, hashes: dict[str, str]) -> bool:
         return all((root / rel).is_file() and _sha256(root / rel) == digest for rel, digest in hashes.items())
 
-    def export_active_project(self) -> dict:
+    def export_active_project(self, conversation: list[dict] | None = None) -> dict:
+        """The open project to a removable drive, verified. `conversation`: the project's talk not yet in its running
+        notes, which lives in BMO's own database, so it goes along as conversation.jsonl; and a link into another
+        project keeps the passage it showed, since that project doesn't go along (review 2026-12-12: both were lost
+        in another BMO)."""
         slug = self._active_slug
         if not slug:
             return {"ok": False, "reason": "no-active-project"}
@@ -2128,6 +2318,11 @@ class ProjectManager:
             symlinks=False,
             ignore=self._export_ignore(self.export_include_git),
         )
+        if conversation:
+            lines = [json.dumps({"role": m.get("role"), "content": m.get("content"), "created_at": m.get("created_at")},
+                                ensure_ascii=False) for m in conversation if m.get("role") in ("user", "assistant")]
+            (partial / "conversation.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self._pin_links_for_export(slug, partial / "links.json")
         _, hashes = self._write_manifest(partial)
         if not self._verify_hashes(partial, hashes):
             shutil.rmtree(partial, ignore_errors=True)

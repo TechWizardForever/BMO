@@ -16,7 +16,7 @@ EXTENSIONS = {
     "python": ".py", "py": ".py", "javascript": ".js", "js": ".js", "typescript": ".ts", "ts": ".ts",
     "html": ".html", "css": ".css", "bash": ".sh", "sh": ".sh", "shell": ".sh", "c": ".c", "cpp": ".cpp",
     "c++": ".cpp", "java": ".java", "rust": ".rs", "go": ".go", "json": ".json", "yaml": ".yaml", "yml": ".yaml",
-    "toml": ".toml", "sql": ".sql", "lua": ".lua", "ruby": ".rb", "php": ".php", "markdown": ".md", "md": ".md",
+    "arduino": ".ino", "ino": ".ino", "ini": ".ini", "toml": ".toml", "sql": ".sql", "lua": ".lua", "ruby": ".rb", "php": ".php", "markdown": ".md", "md": ".md",
 }
 MAX_BYTES = 400_000
 _NAME = r"[\w.\-/]+\.[A-Za-z0-9]{1,8}"
@@ -121,7 +121,7 @@ def extract_files(text: str, request: str = "") -> list[CodeFile]:
             found.append(CodeFile(path, language, body if body.endswith("\n") else body + "\n"))
         elif not name and body.count("\n") >= 4:
             unnamed.append(CodeFile("", language, body if body.endswith("\n") else body + "\n"))
-    asked_for_program = re.search(r"\b(write|make|build|create|generate)\b.*\b(program|script|game|app|tool|code)\b",
+    asked_for_program = re.search(r"\b(write|make|build|create|generate|code)\b.*\b(program|script|game|app|tool|code)\b",
                                   request or "", re.I)
     if not found and len(unnamed) == 1 and asked_for_program:
         block = unnamed[0]
@@ -131,6 +131,49 @@ def extract_files(text: str, request: str = "") -> list[CodeFile]:
     for item in found:
         latest[item.path] = item
     return list(latest.values())
+
+
+def same_file_content(path, content: str) -> bool:
+    payload = content.encode("utf-8")
+    try:
+        return path.is_file() and path.stat().st_size == len(payload) and path.read_bytes() == payload
+    except OSError:
+        return False
+
+
+def platformio_bundle_paths(files: list[CodeFile], target) -> list[CodeFile]:
+    """Keep a new PlatformIO revision in one directory, with its manifest name intact."""
+    if len(files) < 2 or not any(item.path == "platformio.ini" for item in files):
+        return files
+
+    def matches(bundle):
+        try:
+            return all(same_file_content(target(item.path), item.content) for item in bundle)
+        except ValueError:
+            return False
+
+    if matches(files):
+        return files
+
+    def in_folder(folder):
+        return [CodeFile(f"{folder}/{item.path}", item.language, item.content) for item in files]
+
+    try:
+        revisions = {entry.name for entry in target(".").iterdir() if re.fullmatch(r"firmware_[0-9]+", entry.name)}
+    except FileNotFoundError:
+        return files
+    for folder in sorted(revisions):
+        bundle = in_folder(folder)
+        if matches(bundle):
+            return bundle
+
+    # A pre-existing source can conflict even if the project has no manifest yet.
+    if not any(target(item.path).exists() for item in files):
+        return files
+    number = 2
+    while f"firmware_{number}" in revisions:
+        number += 1
+    return in_folder(f"firmware_{number}")
 
 
 def alternative_name(path: str, exists) -> str:
@@ -147,23 +190,22 @@ def alternative_name(path: str, exists) -> str:
 def versioned_destination(relative, content, target):
     """Return (name, already_saved) for a new file or a retry of any numbered revision."""
     original = target(relative)
-    if not original.exists():
-        return relative, False
-    requested = PurePosixPath(relative)
-    payload = content.encode("utf-8")
-
-    def same(path):
-        return path.is_file() and path.stat().st_size == len(payload) and path.read_bytes() == payload
-
-    if same(original):
+    if same_file_content(original, content):
         return relative, True
+    requested = PurePosixPath(relative)
     numbered = re.compile(re.escape(requested.stem) + r"_[0-9]+" + re.escape(requested.suffix))
-    siblings = {entry.name for entry in target(requested.parent.as_posix()).iterdir() if numbered.fullmatch(entry.name)}
+    try:
+        siblings = {entry.name for entry in target(requested.parent.as_posix()).iterdir()
+                    if numbered.fullmatch(entry.name)}
+    except FileNotFoundError:
+        return relative, False
     for name in sorted(siblings):
         candidate = requested.with_name(name).as_posix()
         try:
-            if same(target(candidate)):
+            if same_file_content(target(candidate), content):
                 return candidate, True
-        except (OSError, ValueError):
-            continue  # an unreadable revision still occupies its name
+        except ValueError:
+            continue
+    if not original.exists():
+        return relative, False
     return alternative_name(relative, lambda rel: PurePosixPath(rel).name in siblings), False

@@ -10,6 +10,7 @@ import tempfile
 import threading
 import types
 import unittest
+from unittest import mock
 
 os.environ["SDL_VIDEODRIVER"] = "dummy"
 os.environ["SDL_AUDIODRIVER"] = "dummy"
@@ -241,18 +242,25 @@ class Phrases(unittest.TestCase):
         for said in ("Hey BMO, project mode.", "open workbench", "Open the workbench.", "enter project mode",
                      "project area", "open the project area", "go to project mode", "work bench", "project mood",
                      "switch to project mode", "productivity mode", "put me in work mode", "go to the workbench please",
-                     "show my projects", "projects mode", "take me to my workbench", "workbench mode"):
+                     "show my projects", "projects mode", "take me to my workbench", "workbench mode",
+                     # Whisper's (live 2026-12-12: "Project Mound." went to the brain as a question).
+                     "Project Mound.", "project mold", "project mould", "Project mo.", "projector mode", "project node",
+                     "project mowed", "open project moat"):
             self.assertEqual(library.open_request(said), "projects", said)
 
     def test_not_ways_in(self):
         for said in ("show me the project", "what mode are you in", "work on the next step", "I made a workbench",
-                     "switch to coding", "what's the mood"):
+                     "switch to coding", "what's the mood", "what is a project mode", "project management",
+                     "the project made me happy"):
             self.assertIsNone(library.open_request(said), said)
 
     def test_ways_out(self):
         for said in ("chat mode", "back to chat mode", "switch to chat mode", "close project mode", "exit the workbench",
-                     "leave project mode", "go back to chat", "turn off project mode", "close the workbench"):
+                     "leave project mode", "go back to chat", "turn off project mode", "close the workbench",
+                     "chat mound", "Chat mold.", "chap mode", "back to chat mood", "close project mound"):
             self.assertEqual(library.command(said), ("close", 0), said)
+        for said in ("chat model", "what is chat mode for"):
+            self.assertIsNone(library.command(said), said)
 
 
 class Handoffs(unittest.TestCase):
@@ -448,6 +456,19 @@ class Drawn(unittest.TestCase):
         self.assertFalse(a._dragging_talk)
         a.on_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(5, 5)))
         self.assertEqual(notes, [1])  # a click on the wall shows the notes
+        # Over the project list the wheel scrolls the list, not the chat (2026-12-12).
+        a.SCREEN_WIDTH, a.SCREEN_HEIGHT = 1000, 800
+        a.face_renderer.side_scroll = 0
+        a.face_renderer._side_view = {"most": 500, "line": 20, "page": 300, "track": pygame.Rect(300, 80, 6, 600),
+                                      "thumb_h": 60}
+        talk = a.face_renderer.talk_scroll
+        with mock.patch("pygame.mouse.get_pos", return_value=(100, 300)):
+            a.on_event(pygame.event.Event(pygame.MOUSEWHEEL, x=0, y=-1))
+        self.assertEqual((a.face_renderer.side_scroll, a.face_renderer.talk_scroll), (60, talk))
+        with mock.patch("pygame.mouse.get_pos", return_value=(700, 300)):
+            a.on_event(pygame.event.Event(pygame.MOUSEWHEEL, x=0, y=1))
+        self.assertEqual(a.face_renderer.side_scroll, 60)
+        self.assertGreater(a.face_renderer.talk_scroll, talk)
 
     def test_little_bmos_eyes_match(self):
         # 2026-12-09: the right eye was thinner when his pixels didn't come out a whole number of screen pixels.

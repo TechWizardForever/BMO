@@ -338,8 +338,10 @@ class LibraryView:
 # "open games" / "open the game library" stay the ES-DE game frontend (its app names), and "list games" stays the
 # spoken count, so those two verbs need "my" / "the movies".
 # Project mode's names (2026-12-09), with Whisper's "mood", "mod" and "work bench".
-_WORKBENCH = (r"(?:(?:projects?|productivity|work) (?:mode|mood|mod|modes)|(?:workbench|work bench|work bunch|word bench)"
-              r"(?: mode)?|projects? (?:area|screen|page|view|workspace))")
+# What Whisper writes for "mode" (live 2026-12-12: "Project Mound." went to the brain as a question).
+_MODE = r"(?:mode|mood|mod|modes|mound|mold|molds|mould|mowed|moat|mote|moe|mo|node|made|mud|moade|mall|mole)"
+_WORKBENCH = (r"(?:(?:projects?|project s|projector|prodject|productivity|work) " + _MODE + r"|"
+              r"(?:workbench|work bench|work bunch|word bench)(?: mode)?|projects? (?:area|screen|page|view|workspace))")
 _WHAT = (r"(?P<what>movies?|films?|shows?|tv shows?|videos?|movie library|movies and shows|shows and movies|cartoons|"
          r"movie list|games?|game library|gamecube games|video games|game list|projects|project list|project folders?|"
          r"music|music library|songs|song list|my songs|tunes|playlist)")
@@ -471,7 +473,8 @@ _CLOSE = re.compile(
     r"project folders|screen|menu|thing|window|weather alerts?|weather warnings?|alerts?|warnings?|help|help center|help menu|"
     r"commands|command list|subjects|" + _WORKBENCH + r"|" + _ON_SCREEN + r"))?(?: away)?$|"
     # Back to his face from project mode (2026-12-09): the owner calls the face "chat mode".
-    r"^(?:(?:go |switch |change |get )?(?:back )?(?:to )?(?:the )?chat mode|(?:go )?back to (?:chatting|chat)|"
+    r"^(?:(?:go |switch |change |get )?(?:back )?(?:to )?(?:the )?(?:chat|chats|chad|chap|shat) " + _MODE + r"|"
+    r"(?:go )?back to (?:chatting|chat)|"
     r"(?:turn off|end|stop) " + _WORKBENCH + r")$|"
     # "Turn off the weather alerts" means stop them, so turning off isn't a way to close their screen.
     r"^(?:get rid of|take away) (?:the |my )?(?:weather )?(?:alerts?|warnings?)$|"

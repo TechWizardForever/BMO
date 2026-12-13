@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
@@ -94,6 +95,52 @@ class MakeModelTests(unittest.TestCase):
         self.kit.make_cad_model({"source": CUBE_WITH_HOLE, "name": "block"})
         read = self.kit.inspect_file({"path": str(self.out / "block.scad")})
         self.assertIn("cylinder(h=30", read["text"])
+
+
+class EngineeringBackendTests(unittest.TestCase):
+    def test_mesh_measurement_includes_scene_instances_and_transforms(self):
+        import numpy as np
+        import trimesh
+
+        box = trimesh.creation.box()
+        scene = trimesh.Scene()
+        scene.add_geometry(box, node_name="original", geom_name="box")
+        transform = np.eye(4)
+        transform[0, 3] = 4
+        scene.graph.update(frame_to="offset", matrix=transform, geometry="box")
+        with tempfile.TemporaryDirectory() as folder, mock.patch("trimesh.load", return_value=scene):
+            kit = EngineeringToolkit(Path(folder))
+            result = kit._inspect_mesh(Path(folder) / "assembly.3mf")
+            mesh, _ = kit._load_mesh_any(Path(folder) / "assembly.3mf")
+        self.assertEqual(result["components"], 2)
+        self.assertEqual(result["extents_native_units"], [5.0, 1.0, 1.0])
+        self.assertAlmostEqual(mesh.volume, 2.0)
+
+    def test_reference_search_locations_can_be_read_without_reparsing(self):
+        from systems.reference_library import TechnicalReferenceLibrary
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "bench-notes.txt"
+            source.write_text("intro word\n" * 70 + "verifiable torque value 417")
+            library = TechnicalReferenceLibrary(root / "references", chunk_chars=150)
+            library.add(str(source))
+            hit = library.search("verifiable")["results"][0]
+            self.assertIn("chunk", hit["locator"])
+            with mock.patch.object(library, "_extract_sections", side_effect=AssertionError("unexpected reparse")):
+                excerpt = library.read(hit["path"], hit["locator"])
+            self.assertIn("verifiable torque value 417", excerpt["text"])
+
+    def test_engineering_reports_unavailable_backends(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as folder:
+            kit = EngineeringToolkit(Path(folder), openscad_binary="bmo-absent-openscad")
+            with mock.patch("systems.engineering.find_spec", side_effect=lambda name: None if name == "pypdf" else True):
+                answer = json.loads(kit.execute("engineering_capabilities", {}))
+        self.assertEqual(answer["backends"]["PDF"]["missing"], ["pypdf"])
+        self.assertEqual(answer["backends"]["STEP"]["missing"], [])
+        self.assertFalse(answer["openscad"])
 
 
 class WiringTests(unittest.TestCase):

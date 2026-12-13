@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import re
 
-_NAME = r"(?:bemo|beemo|bmo|be mo|bima|beema|beemow)"
+# "Nemo open Live Test" (live 2026-12-12: it went to Main, which made a folder) and "Yemo" (2026-10-18): a clipped
+# "Hey BMO", only at the start and with words after it.
+_NAME = r"(?:bemo|beemo|bmo|be mo|bima|beema|beemow|nemo|yemo)"
 # Wake leftovers before the command: "he bemo switched to coding", "hit bemo, switch to main",
 # "bemo switched to maine" (live 2026-10-19).
 # Fillers count only before the name: "a little quieter" keeps its "a" (V3 bench, 2026-10-19).

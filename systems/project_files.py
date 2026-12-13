@@ -11,6 +11,8 @@ import difflib
 import hashlib
 import os
 from pathlib import Path
+
+from systems import ocr_cache
 import re
 import shutil
 import threading
@@ -23,7 +25,7 @@ FOLDERS = {"downloads": "Downloads", "download": "Downloads", "download folder":
            "docs": "Documents", "pictures": "Pictures", "photos": "Pictures", "videos": "Videos", "music": "Music",
            "home": "", "home folder": ""}
 IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff"}
-TEXT_TYPES = {".txt", ".md", ".py", ".js", ".ts", ".json", ".csv", ".html", ".css", ".c", ".h", ".cpp", ".rs", ".go",
+TEXT_TYPES = {".txt", ".md", ".py", ".js", ".ts", ".json", ".csv", ".html", ".css", ".c", ".h", ".cpp", ".ino", ".hpp", ".rs", ".go",
               ".java", ".sh", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".xml", ".scad", ".log", ".sql", ".tsv"}
 _COPY_LOCK = threading.Lock()
 MANY_FILES, MANY_BYTES = 20, 1 << 30  # more than this asks first
@@ -238,6 +240,85 @@ def _size(n: int) -> str:
     return f"{n} bytes" if n < 1024 else f"{n / 1024:.0f} KB" if n < 1 << 20 else f"{n / (1 << 20):.1f} MB"
 
 
+def _cache_root(workspace: Path) -> Path | None:
+    """The project's folder, where read-off words are kept (systems/ocr_cache.py)."""
+    workspace = Path(workspace)
+    return workspace.parent if workspace.name == "workspace" else None
+
+
+def _attached_words(path: Path, limit: int, cache_root: Path | None = None) -> str:
+    """Up to `limit` characters of a file's words: a text file whatever its name ends in, and a PDF's text. Live
+    2026-12-12, Main was told "Pickles" (plain text with no ending) and a PDF weren't text, and couldn't answer."""
+    if path.suffix.lower() == ".pdf":
+        try:
+            from pypdf import PdfReader
+            pages = PdfReader(str(path)).pages
+            texts, scanned = [], []
+            for number, page in enumerate(pages[:20]):
+                text = (page.extract_text() or "").strip()
+                # A page that's only a picture is read off it, even when other pages have text (review 2026-12-12:
+                # a typed cover page hid the scanned pages behind it).
+                if len(text) < 10 and len(scanned) < PDF_SCANNED_PAGES and _has_pictures(page):
+                    scanned.append(number)
+                texts.append(text)
+                if sum(map(len, texts)) >= limit and not scanned:
+                    break
+            if scanned:
+                read = ocr_cache.cached(path, cache_root, lambda _path: _pages_read(pages, texts, scanned))
+                return read[:limit]
+            return "\n".join(text for text in texts if text)[:limit]
+        except Exception:  # pypdf missing, or a broken or locked PDF: told it isn't text
+            return ""
+    try:
+        with path.open(encoding="utf-8") as handle:
+            words = handle.read(limit)
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return "" if "\x00" in words else words
+
+
+PDF_SCANNED_PAGES = 5  # the most pages of a scanned PDF read off their pictures (about 2 s a page)
+SCANNED_NOTE = "(read off a picture of the page, so a word may be wrong)\n"
+
+
+def _has_pictures(page) -> bool:
+    try:
+        return bool(page.images)
+    except Exception:
+        return False
+
+
+def _pages_read(pages, texts: list[str], scanned: list[int]) -> str:
+    """Every page in order: its text, or for a scanned one its words read off its picture, noted once at the top."""
+    out = []
+    for number, text in enumerate(texts):
+        if number in scanned:
+            read = _scanned_words([pages[number]])
+            text = read[len(SCANNED_NOTE):] if read.startswith(SCANNED_NOTE) else read
+        if text:
+            out.append(text)
+    words = "\n".join(out).strip()
+    return SCANNED_NOTE + words if words else ""
+
+
+def _scanned_words(pages) -> str:
+    """A scanned PDF's words, read off its page pictures by Tesseract (part of BMO's install), each turned the right
+    way up first. Live 2026-12-12: a shipping label PDF was only a picture, upside down."""
+    import re
+    import shutil
+    if shutil.which("tesseract") is None:
+        return ""
+    import pytesseract
+    words = []
+    for page in pages:
+        for picture in sorted(page.images, key=lambda item: -item.image.width * item.image.height)[:1]:
+            image = picture.image
+            from systems.ocr_cache import upright_words
+            words.append(upright_words(image))
+    text = "\n".join(word for word in words if word)
+    return SCANNED_NOTE + text if text else ""
+
+
 def brief(paths: list[Path], workspace: Path, *, sees_pictures: bool, room: int = SHOWN_CHARS) -> str:
     """What the brain is told about the files that came with this message: each by its place in the project, a text
     file's words (up to `room` in all), a picture as given to it, or for the Vision brain."""
@@ -257,22 +338,27 @@ def brief(paths: list[Path], workspace: Path, *, sees_pictures: bool, room: int 
             continue
         kind = path.suffix.lower()
         if kind in IMAGE_TYPES:
+            # Its words for a brain that can't see it (2026-12-12): a screenshot or
+            # a label needn't wait for the Vision brain.
+            seen = "" if sees_pictures or room <= 200 else ocr_cache.cached(path, _cache_root(workspace),
+                                                                             ocr_cache.image_words)[:room]
+            if seen:
+                room -= len(seen)
+                lines.append(f"- {where} ({_size(size)}, a picture you can't see; the Vision brain can look at it. "
+                             f"Text read from it by OCR; a word may be wrong):\n```\n{seen}\n```")
+                continue
             lines.append(f"- {where} ({_size(size)}, a picture" + (", given to you with this message)" if sees_pictures
                                                                     else " you can't see; the Vision brain can look "
                                                                          "at it)"))
             continue
-        words = ""
-        if kind in TEXT_TYPES and room > 200:
-            try:
-                with path.open(encoding="utf-8") as handle:
-                    words = handle.read(room + 1)  # one extra character tells us whether to mark a cut
-            except (OSError, UnicodeDecodeError):
-                words = ""
+        words = _attached_words(path, room + 1, _cache_root(workspace)) if room > 200 else ""  # +1 marks a cut
         if not words:
             lines.append(f"- {where} ({_size(size)}; not text, so not shown here)")
             continue
         shown = words[:room]
         room -= len(shown)
         cut = "" if len(shown) == len(words) else "\n[... the rest is in the project's copy]"
-        lines.append(f"- {where} ({_size(size)}):\n```\n{shown}{cut}\n```")
+        # Live 2026-12-12 Main had a PDF's words here and still said it couldn't read a PDF.
+        what = "its words, already read for you" if kind == ".pdf" else "its words"
+        lines.append(f"- {where} ({_size(size)}; {what}):\n```\n{shown}{cut}\n```")
     return "\n".join(lines)

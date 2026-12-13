@@ -17,6 +17,7 @@ import config
 from systems.context_policy import (
     needs_archive_memory, direct_specialist_route, tool_names_for_request, needs_engineering,
     compact_history, authorize_route, requires_verified_computer_action, PROJECT, PROJECT_FILE_QUESTION,
+    firmware_authoring_only, FIRMWARE_HOST_TOOLS,
 )
 from systems.routing import parse_route_signal
 
@@ -32,8 +33,8 @@ source=(BASE/'systems/chat.py').read_text()
 tree=ast.parse(source)
 original_chat=next(c for c in tree.body if isinstance(c,ast.ClassDef) and c.name=='Chat')
 # Extract the actual production functions to test without GPU/ALSA/Whisper.
-method_names={'_project_context_wanted','_shared_tool_schemas','_tool_schemas_for_active_profile','_ollama_messages','_execute_shared_tool','_recent_routing_context','_ground_execution_response','_main_response_token_budget','respond','_turn_cancelled','_save_code_blocks'}
-method_names|={'_offer_just_accepted', 'history_char_budget', '_chat_room'}
+method_names={'_project_context_wanted','_shared_tool_schemas','_tool_schemas_for_active_profile','_ollama_messages','_reply_reserve_tokens','_execute_shared_tool','_recent_routing_context','_ground_execution_response','_main_response_token_budget','respond','_turn_cancelled','_save_code_blocks'}
+method_names|={'_offer_just_accepted', 'history_char_budget', '_chat_room', '_strip_coding_self_recommendation'}
 method_names|={'_answer_budget', '_counted_by_tokens'}  # answer room and the counted chat (2026-12-10)
 method_names|={'_start_work_log', '_note_tool_for_work_log', '_finish_work_log', '_work_log_for_brain', '_plan_for_brain'}  # workbench W1-W2 (2026-12-06)  # v1.28.58: _save_code_blocks asks it (review 2026-10-19)
 methods=[m for m in original_chat.body if isinstance(m,ast.FunctionDef) and m.name in method_names
@@ -43,6 +44,7 @@ exec(compile(ast.fix_missing_locations(ast.Module(body=[classnode],type_ignores=
     'config':config,'logger':logger,'time':time,'json':json,'re':re,'os':os,'Path':Path,
     'PROJECT':PROJECT,'PROJECT_FILE_QUESTION':PROJECT_FILE_QUESTION,
     'tool_names_for_request':tool_names_for_request,'needs_archive_memory':needs_archive_memory,
+    'firmware_authoring_only':firmware_authoring_only,'FIRMWARE_HOST_TOOLS':FIRMWARE_HOST_TOOLS,
     'direct_specialist_route':direct_specialist_route,'needs_engineering':needs_engineering,'parse_route_signal':parse_route_signal,'authorize_route':authorize_route,'requires_verified_computer_action':requires_verified_computer_action,
     'engineering_tool_schemas':lambda:[{'function':{'name':n}} for n in ['calculate_python','solve_math','convert_units','mechanical_calculator','inspect_cad','thermal_calculator','electrical_calculator']],
     'vision_tool_schemas':lambda:[{'function':{'name':n}} for n in ['crop_zoom_image','ocr_image']],
@@ -92,7 +94,6 @@ class BaseHarness(ChatUnderTest):
     def _project_tool_schemas(self):return []
     def _apply_project_classification(self,q):return None
     def _record_message(self,role,content):pass
-    def _condense_newest(self, final_reply=None):pass  # per-message condensing (2026-12-10), tested in test_compaction
     def _set_live_assistant_text(self,content):pass
     def speak(self,*args,**kw):pass
     def _coding_spoken_text(self,text):return 'Coding done.'

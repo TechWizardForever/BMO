@@ -321,8 +321,12 @@ class Drawn(unittest.TestCase):
                 r.render()
                 actions = [action for _rect, action in r._click_targets]
                 self.assertIn(("open", "p1"), actions, (size, extra["mode"]))
+                # The open project's name renames it; in the sidebar a double-click does (app.py).
+                self.assertEqual(("project_action", "rename", "p1") in actions, extra["slug"] == "p1")
                 self.assertIn(("new",), actions)
                 self.assertEqual(("type",) in actions, extra["mode"] == "talk" and extra["page"] is not None)
+                self.assertEqual(("project_action", "open_file", "p1") in actions,
+                                 extra["mode"] == "talk" and extra["page"] is not None)
                 for rect, _action in r._click_targets:
                     self.assertTrue(app._screen.get_rect().contains(rect), (size, rect))
             r, app = self.renderer(size, {"slug": "p1", "mode": "talk", "page": shown})
@@ -330,8 +334,10 @@ class Drawn(unittest.TestCase):
             app.typing_box.show()
             r.render()
             typing = r._typing_frame["rect"]
-            side, right = project_screen.sides(*size)
-            self.assertEqual((typing.left, typing.right), (right.left, right.right))  # under the conversation
+            attach = next(rect for rect, action in r._click_targets
+                          if action == ("project_action", "open_file", "p1"))
+            self.assertEqual((typing.left, typing.right), project_screen.typing_span(*size))
+            self.assertLess(typing.right, attach.left)
             self.assertNotIn(("type",), [a for _r, a in r._click_targets])
         r, app = self.renderer((1024, 768), {"slug": None, "mode": "talk", "page": None}, projects=0)
         r.render()  # no projects at all
@@ -348,13 +354,15 @@ class Drawn(unittest.TestCase):
         a = app_module.App.__new__(app_module.App)
         a._pointer, a._running, a._key_repeat_on, a.fullscreen = None, True, False, False
         a.viewport_rect = pygame.Rect(10, 20, 1000, 700)
-        clicked, seen = [], []
-        targets = {(90, 80): ("open", "bike-rack"), (90, 680): ("new",), (500, 680): ("type",)}
+        clicked, seen, actions = [], [], []
+        targets = {(90, 80): ("open", "bike-rack"), (90, 680): ("new",), (500, 680): ("type",),
+                   (600, 680): ("project_action", "open_file", "bike-rack")}
         a.face_renderer = types.SimpleNamespace(click_target=lambda pos: targets.get(pos), game_keys=lambda: (),
                                                 handle_event=seen.append)
         a.chat = types.SimpleNamespace(state=State.READY, note_user_activity=lambda: None, setup_view=None,
                                        typing_locked=lambda: False,
-                                       library_view=None, submit_click=clicked.append)
+                                       library_view=None, submit_click=clicked.append,
+                                       submit_project_action=lambda *action: actions.append(action))
         a.typing_box = TypingBox(len)
         pygame.display.set_mode((64, 48))
         click = lambda x, y: a.on_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(x, y)))
@@ -365,9 +373,99 @@ class Drawn(unittest.TestCase):
         a.typing_box.hide()
         click(510, 700)
         self.assertTrue(a.typing_box.visible)
+        click(610, 700)
+        self.assertEqual(actions, [("open_file", "bike-rack")])
         self.assertEqual(seen, [])  # the brain-swap game didn't jump
         click(300, 300)  # nothing there
         self.assertEqual(len(seen), 1)
+        # A double-click on a project renames it (the owner's call 2026-12-12); two slow clicks just open it.
+        a._last_open_click = (None, 0.0)
+        with mock.patch.object(app_module.time, "monotonic", side_effect=[50.0, 50.3, 60.0, 61.0]):
+            click(100, 100)
+            click(100, 100)
+            self.assertEqual(actions[-1], ("rename", "bike-rack"))
+            click(100, 100)
+            click(100, 100)
+        self.assertEqual(actions.count(("rename", "bike-rack")), 1)
+        self.assertEqual(clicked, ["bike-rack"] * 4)
+        targets[(40, 40)] = ("sidebar", True)
+        with mock.patch.object(project_screen, "set_folded") as fold:
+            click(50, 60)
+        fold.assert_called_once_with(True)
+
+    def test_long_names_wrap_and_the_list_scrolls(self):
+        # The owner's call 2026-12-12: names wrap to three lines, and a list that doesn't fit scrolls (pages of ten
+        # cut them short). Only the rows in sight take a click.
+        r, app = self.renderer((640, 480), {"slug": "p1", "mode": "talk", "page": self.page()}, projects=10)
+        r.render()
+        rows = [(rect, action[1]) for rect, action in r._click_targets if action[0] == "open"]
+        area = r._side_view["area"]
+        self.assertGreater(r._side_view["most"], 0)  # more than fits
+        self.assertIn(("side_bar",), [action for _rect, action in r._click_targets])
+        self.assertTrue(all(area.contains(rect) for rect, _key in rows))
+        line = r._side_view["line"]
+        self.assertEqual(rows[0][1], "p0")
+        self.assertGreaterEqual(rows[0][0].height, 3 * line)  # "Project With A Long Name 0" on three lines here
+        self.assertLess(rows[0][0].height, 4 * line + line)  # never a fourth
+        self.assertTrue(project_screen.scroll_side(r, notches=-100))  # the wheel, down
+        r.render()
+        keys = [action[1] for _rect, action in r._click_targets if action[0] == "open"]
+        self.assertEqual(keys[-1], "p9")
+        self.assertNotIn("p0", keys)
+        project_screen.drag_side(r, area.top)  # the bar, to the top
+        r.render()
+        self.assertEqual([action[1] for _rect, action in r._click_targets if action[0] == "open"][0], "p0")
+        project_screen.request_side_scroll(1)  # "Hey BMO, scroll down"
+        r.render()
+        self.assertGreater(r.side_scroll, 0)
+        project_screen.request_side_scroll(-10**6)
+        r.render()
+        self.assertEqual(r.side_scroll, 0)
+        r, app = self.renderer((1920, 1080), {"slug": "p1", "mode": "talk", "page": self.page()}, projects=2)
+        r.render()
+        self.assertEqual(r._side_view["most"], 0)  # all in sight: no bar
+        self.assertNotIn(("side_bar",), [action for _rect, action in r._click_targets])
+
+    def test_the_project_list_folds_away_for_more_chat_room(self):
+        # The owner's call 2026-12-12: on a CRT the chat needs the room; the choice is kept from one run to the next.
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(setattr, project_screen, "_folded", False)
+        with mock.patch.object(project_screen, "_fold_file", lambda: folder / "display" / "workbench.json"):
+            project_screen._folded = None
+            self.assertFalse(project_screen.folded())  # nothing saved yet: open
+            for size in ((640, 480), (1920, 1080)):
+                open_side, open_right = project_screen.sides(*size)
+                r, app = self.renderer(size, {"slug": "p1", "mode": "talk", "page": self.page()})
+                r.render()
+                fold = next(rect for rect, action in r._click_targets if action == ("sidebar", True))
+                self.assertTrue(open_side.contains(fold))
+                project_screen.set_folded(True)
+                side, right = project_screen.sides(*size)
+                self.assertLess(side.width, open_side.width // 3)
+                self.assertGreater(right.width, open_right.width)
+                self.assertGreater(project_screen.typing_span(*size)[1] - project_screen.typing_span(*size)[0],
+                                   open_right.width - 200)
+                r.render()
+                actions = [action for _rect, action in r._click_targets]
+                self.assertIn(("sidebar", False), actions)
+                self.assertFalse(any(action[0] == "open" for action in actions))  # no rows under the strip
+                self.assertIn(("project_action", "rename", "p1"), actions)  # the rest is all there
+                for rect, _action in r._click_targets:
+                    self.assertTrue(app._screen.get_rect().contains(rect), (size, rect))
+                project_screen._folded = None
+                self.assertTrue(project_screen.folded())  # read back from the file
+                project_screen.set_folded(False)
+
+    def test_rename_is_the_name_not_a_button(self):
+        # 2026-12-12: "Rename…" on every sidebar row crowded the names, and the pixel font drew "…" as "_".
+        r, app = self.renderer((1024, 768), {"slug": "p1", "mode": "talk", "page": self.page()}, projects=3)
+        r.render()
+        renames = [rect for rect, action in r._click_targets if action == ("project_action", "rename", "p1")]
+        self.assertEqual(len(renames), 1)  # the name at the top
+        self.assertLess(renames[0].top, 80)
+        source = (ROOT / "systems" / "project_screen.py").read_text()
+        self.assertNotIn('"Rename…"', source)
+        self.assertNotIn('…", "', source)
 
 
 if __name__ == "__main__":

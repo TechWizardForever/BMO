@@ -26,9 +26,10 @@ name and look belong to them.
 |---|---|---|
 | Main, Engineering, Coding brains (Qwen3 30B-A3B, Qwen3-Coder 30B-A3B) | Alibaba Qwen, via Ollama | Apache-2.0 |
 | Emergency brain (Qwen3 4B) | Alibaba Qwen, via Ollama | Apache-2.0 |
-| Deep Vision brain (InternVL3.5 30B-A3B, GGUF by bartowski) | OpenGVLab, via Hugging Face | to confirm from the model card before release |
+| Vision brain (Gemma 4 26B-A4B, Google's 4-bit build) | Google, via Hugging Face (`google/gemma-4-26B-A4B-it-qat-q4_0-gguf`) | Apache-2.0 |
+| BMO's engine (ik_llama.cpp, built on each PC) | ikawrakow/ik_llama.cpp on GitHub | MIT |
 | Ollama 0.40.5 | ollama/ollama on GitHub | MIT |
-| Whisper base.en / tiny.en (faster-whisper conversions) | OpenAI; Systran | MIT |
+| Whisper base.en / tiny.en / small.en (faster-whisper conversions; small.en for memos) | OpenAI; Systran | MIT |
 | Silero VAD (shipped inside faster-whisper) | Silero | MIT |
 | Piper 1.8 (`piper-tts`) | OHF-Voice/piper1-gpl | GPL-3.0; source: https://github.com/OHF-Voice/piper1-gpl |
 | BMO's Piper voice (`en_US-bemo-best-v3`, release voice-1) | fan-made by BMO's maker for this non-commercial project | see the note above about the character |

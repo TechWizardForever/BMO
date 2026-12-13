@@ -1240,6 +1240,7 @@ def run_supervised(command: list[str], *, standby: bool = False) -> int:
     _start_engine()
     service = SupervisorService()
     service.start()
+    threading.Thread(target=_switch_vision, args=(service,), name="bemo-vision-switch", daemon=True).start()
     shutdown = threading.Event()
 
     def request_shutdown(signum, frame):  # noqa: ARG001
@@ -1480,6 +1481,27 @@ def _start_engine() -> None:
         LOG.exception("Could not start BMO's engine layer")
 
 
+def _switch_vision(service, wait=time.sleep) -> None:
+    """With the engine running and Gemma 4 here, InternVL is removed once Gemma has read a test picture, done while
+    BMO's asleep (systems/vision_upgrade.py, 2026-12-12). Checked every two minutes until there's nothing to wait for."""
+    if not getattr(config, "ENGINE_READY", False):
+        return
+    from systems import vision_upgrade
+    while True:
+        try:
+            result = vision_upgrade.switch_vision(service.bemo_is_running)
+        except Exception:
+            LOG.exception("Could not check the vision brain")
+            return
+        if result == "done":
+            LOG.info("Gemma 4 read the test picture; the old vision brain (InternVL) is removed.")
+        elif result == "failed":
+            LOG.warning("Gemma 4 didn't read the test picture right; the old vision brain stays.")
+        if result != "waiting":
+            return
+        wait(120)
+
+
 def _stop_engine() -> None:
     """The loaded brain's read chat is saved and its server stopped."""
     try:
@@ -1521,6 +1543,8 @@ def _next_crash_count(restarts: int, ran_seconds: float) -> int:
 
 
 def main() -> int:
+    import faulthandler
+    faulthandler.enable()  # a native crash (SIGSEGV on 2026-12-11, nothing in the log) writes where it happened
     parser = argparse.ArgumentParser(description="Bemo lifecycle supervisor")
     sub = parser.add_subparsers(dest="cmd", required=True)
     run = sub.add_parser("run", help="run Bemo lifecycle supervisor")

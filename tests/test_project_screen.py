@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
@@ -26,6 +27,22 @@ def manager(root):
 def log(pm, slug, at):
     worklog.WorkLog(pm.project_dir(slug)).add(worklog.entry(at=at, brains=["normal"], asked="x", answer="y", tools=[],
                                                             files=[], checks=[], outcome="done"))
+
+
+class FitTests(unittest.TestCase):
+    def test_long_labels_take_logarithmic_width_checks(self):
+        from systems.project_screen import _fitted
+
+        class Font:
+            checks = 0
+
+            def size(self, text):
+                self.checks += 1
+                return len(text), 1
+
+        font = Font()
+        self.assertEqual(_fitted(font, "a" * 4000, 30), "a" * 27 + "...")
+        self.assertLess(font.checks, 15)
 
 
 class TheList(unittest.TestCase):
@@ -63,6 +80,15 @@ class TheList(unittest.TestCase):
         self.assertEqual(pm.resolve_project("bike rack"), "garage-shelf")
         self.assertTrue(pm.project_dir("garage-shelf").exists())
 
+    def test_blank_and_duplicate_names_leave_metadata_intact(self):
+        pm = manager(Path(tempfile.mkdtemp()))
+        pm.create_project("Garage Shelf")
+        pm.create_project("Bike Rack")
+        for name in ("  ... ", "bIkE   RaCk"):
+            with self.assertRaises(ValueError):
+                pm.rename_project("garage-shelf", name)
+        self.assertEqual(pm._read_metadata("garage-shelf")["name"], "Garage Shelf")
+
 
 class Saying(unittest.TestCase):
     def chat(self):
@@ -77,6 +103,19 @@ class Saying(unittest.TestCase):
 
     def status(self, c, slug="garage-shelf"):
         return c.project_manager._read_metadata(slug).get("status", "active")
+
+    def test_rename_from_sidebar_prefills_name_and_retries_duplicate(self):
+        from systems.typing_box import ProjectAction
+        c = self.chat()
+        c.library_view.open("projects", library.project_items(c.project_manager.list_projects()), grid=False)
+        c._project_dialog = mock.Mock(side_effect=["Garage Shelf", "", "Cycle Stand"])
+        c._follow_project = mock.Mock()
+        c._run_project_action(ProjectAction("rename", "bike-rack"))
+        self.assertIn("--entry-text=Bike Rack", c._project_dialog.call_args_list[0].args)
+        self.assertIn("--error", c._project_dialog.call_args_list[1].args)
+        self.assertEqual(c.project_manager.resolve_project("Cycle Stand"), "bike-rack")
+        self.assertEqual(c.project_manager.active_slug, "garage-shelf")
+        c._follow_project.assert_called_once_with()
 
     def test_hold_done_and_back(self):
         c = self.chat()

@@ -52,12 +52,8 @@ MODELS: tuple[ModelSpec, ...] = (
         "qwen3-coder:30b",
         19.0,
     ),
-    ModelSpec(
-        "Deep Technical Vision",
-        "hf.co/bartowski/OpenGVLab_InternVL3_5-30B-A3B-GGUF:Q4_K_M",
-        "internvl3.5-deep:30b",
-        18.6,
-    ),
+    # The vision brain is Gemma 4 on BMO's engine since 2026-12-12 (systems/vision_upgrade.py, a download of its own):
+    # InternVL3.5 isn't downloaded any more, and an update removes it once Gemma has read a test picture.
     ModelSpec(
         "Emergency / Recovery",
         "qwen3:4b-instruct-2507-q4_K_M",

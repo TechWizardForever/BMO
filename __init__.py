@@ -1,6 +1,11 @@
+import faulthandler
 import os
 import sys
 import traceback
+
+# A crash in native code (the Supervisor died of SIGSEGV on 2026-12-11 with nothing to say where) writes its Python
+# stack to the log.
+faulthandler.enable()
 
 import config
 from app import App

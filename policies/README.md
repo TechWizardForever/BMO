@@ -12,11 +12,13 @@ The longer benchmark-derived policies used during qualification are preserved un
 | Engineering / Deep Reasoning | `engineering` | Qwen3-30B-A3B-Thinking-2507 | locked | `engineering.md` + `engineering_tools.md` | `benchmark_notes/engineering_detailed.md` |
 | Fast / General Vision | none | Qwen3-VL-30B-A3B-Instruct | dropped 2026-10-24 | none | `benchmark_notes/fast_vision_detailed.md` |
 | Fast Coding | none | Qwen2.5-Coder-3B | dropped | none | none |
-| Deep Technical Vision | `deep-vision` | InternVL3.5-30B-A3B | locked | `deep_technical_vision.md` | `benchmark_notes/deep_technical_vision_detailed.md` |
+| Deep Technical Vision | `deep-vision` | Gemma 4 26B-A4B on BMO's engine (InternVL3.5-30B-A3B before 1.37) | locked | `deep_technical_vision.md` | `benchmark_notes/deep_technical_vision_detailed.md` |
 
 Fast Vision was dropped on 2026-10-24 (19 GB, unused in a week; InternVL was better on dense technical images), so Deep Technical Vision now takes every image. Before that, Fast Vision passed its final ordinary-UI validation on a normal Amazon homepage screenshot. It accurately grounded the visible page structure, labels, products and prices without a material hallucination; measured CPU-only speed was 9.8 tok/s prompt processing and 5.4 tok/s generation.
 
-Deep Technical Vision is now locked to InternVL3.5-30B-A3B. Its compact profile specifically guards against the two observed failure classes: shifted/misread dense labels and confusing live sensor readings with specifications or limits.
+Deep Technical Vision ran on InternVL3.5-30B-A3B until 1.37, when Gemma 4 26B-A4B on BMO's engine took over (InternVL
+read pictures wrongly on ik_llama.cpp; Gemma 4 read all 7 labels of the test diagram); updates since 1.38 remove InternVL
+once Gemma has read a test picture. Its compact profile specifically guards against the two observed failure classes: shifted/misread dense labels and confusing live sensor readings with specifications or limits.
 
 Engineering also receives `engineering_tools.md`, a short tool-use policy layered beside the compact role profile. It directs exact math, unit conversion, deeper CAD inspection, live hardware diagnostics, local manuals/datasheets, read-only bench telemetry, experiment logging/plots, and published specifications through deterministic tools rather than mental arithmetic or invented values. Deep Vision gets no tools (Ollama refuses them for InternVL), but must cross-check OCR against the actual pixels.
 

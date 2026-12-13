@@ -23,6 +23,20 @@ class InTheWorkbench(unittest.TestCase):
         self.c.project_manager.open_project("heat-pump")
         self.c._open_project_list("project mode")
 
+    def test_engineering_can_read_relative_project_paths(self):
+        import json
+        from systems.engineering import EngineeringToolkit
+
+        c = self.c
+        c.active_profile_name = "engineering"
+        c.engineering_toolkit = EngineeringToolkit(c.project_manager.active_workspace / "output")
+        c.project_manager.write_workspace_file("readings.tsv", "time\tvalue\n10\t24")
+        self.assertIn("inspect_engineering_file", {
+            tool["function"]["name"] for tool in c._tool_schemas_for_active_profile("Read readings.tsv")})
+        result = json.loads(c._execute_tool("inspect_engineering_file", {"path": "readings.tsv"}))
+        self.assertEqual(result["rows"][-1], ["10", "24"])
+        self.assertIn("Tool error", c._execute_tool("inspect_engineering_file", {"path": "../readings.tsv"}))
+
     def test_speech_always_needs_hey_bmo(self):
         c = self.c
         self.assertFalse(c._bare_library_command("switch to bike rack"))
@@ -44,6 +58,58 @@ class InTheWorkbench(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in workspace.glob("heat_pump_sizing*")), ["heat_pump_sizing.py"])
         changed = c._write_into_project("heat_pump_sizing.py", "print('resized')\n")
         self.assertIn("heat_pump_sizing_2.py", changed)  # different content is still kept beside it
+
+    def test_saving_code_does_not_replace_a_user_temp_file(self):
+        c = self.c
+        c._write_into_project("weather.ino.tmp", "Owner's temporary file")
+        c._write_into_project("weather.ino", "// Arduino sketch")
+        workspace = c.project_manager.active_workspace
+        self.assertEqual((workspace / "weather.ino.tmp").read_text(), "Owner's temporary file")
+        self.assertEqual((workspace / "weather.ino").read_text(), "// Arduino sketch")
+
+    def test_new_platformio_revision_keeps_its_source_and_manifest_together(self):
+        c = self.c
+        c._write_into_project("platformio.ini", "[env:existing]\n")
+        c._write_into_project("src/main.cpp", "// existing")
+        answer = ("File: platformio.ini\n```ini\n[env:new]\n```\n"
+                  "File: src/main.cpp\n```cpp\n// new program\n```")
+        request = "Write a PlatformIO program for an ESP32"
+        self.assertIn("firmware_2/platformio.ini", c._save_code_blocks(request, answer))
+        self.assertIn("firmware_2/src/main.cpp", c._save_code_blocks(request, answer))
+        workspace = c.project_manager.active_workspace
+        self.assertEqual((workspace / "platformio.ini").read_text(), "[env:existing]\n")
+        self.assertEqual((workspace / "firmware_2/platformio.ini").read_text(), "[env:new]\n")
+        self.assertEqual((workspace / "firmware_2/src/main.cpp").read_text(), "// new program\n")
+        self.assertFalse((workspace / "firmware_3").exists())
+
+    def test_platformio_bundles_reuse_a_revision_past_a_gap(self):
+        c = self.c
+        c._write_into_project("src/main.cpp", "// unrelated source")
+        c._write_into_project("firmware_3/platformio.ini", "[env:new]\n")
+        c._write_into_project("firmware_3/src/main.cpp", "// new firmware\n")
+        answer = ("File: platformio.ini\n```ini\n[env:new]\n```\n"
+                  "File: src/main.cpp\n```cpp\n// new firmware\n```")
+        request = "Write a PlatformIO program for an ESP32"
+        self.assertIn("firmware_3/platformio.ini", c._save_code_blocks(request, answer))
+        workspace = c.project_manager.active_workspace
+        self.assertFalse((workspace / "firmware_2").exists())
+        self.assertFalse((workspace / "platformio.ini").exists())
+        self.assertIn("firmware_2/platformio.ini", c._save_code_blocks(request, answer.replace("[env:new]", "[env:next]")))
+        self.assertFalse((workspace / "src/main_2.cpp").exists())
+
+    def test_numbered_file_is_reused_after_the_original_is_deleted(self):
+        c = self.c
+        c._write_into_project("weather_2.ino", "// same firmware")
+        self.assertIn("weather_2.ino is already saved", c._write_into_project("weather.ino", "// same firmware"))
+        self.assertFalse((c.project_manager.active_workspace / "weather.ino").exists())
+
+    def test_an_identical_edit_does_not_ask_to_overwrite(self):
+        c = self.c
+        c._write_into_project("weather.ino", "// same firmware\n")
+        c._confirm_by_voice = mock.Mock()
+        answer = "File: weather.ino\n```arduino\n// same firmware\n```"
+        c._save_code_blocks("fix the existing program", answer)
+        c._confirm_by_voice.assert_not_called()
 
     def test_a_retry_finds_the_previous_revision(self):
         c = self.c
@@ -81,6 +147,81 @@ class InTheWorkbench(unittest.TestCase):
         self.assertEqual(c._execute_tool.call_args_list, [
             mock.call("search_project_assets", {"query": "a"}), mock.call("search_project_assets", {"query": "b"})])
         self.assertEqual([m["tool_calls"] for m in history if m.get("tool_calls")], [[a], [b]])
+
+    def test_a_truncated_round_cannot_execute_a_tool_call(self):
+        c = self.c
+        c._ollama_messages = lambda q, **kw: [{"role": "user", "content": q}]
+        c._gui_preobserve = mock.Mock(return_value=[])
+        c._fit_tool_rounds = mock.Mock()
+        c._execute_tool = mock.Mock()
+
+        def stream(*args, **kwargs):
+            c._last_done_reason = "length"
+            call = {"function": {"name": "computer_control", "arguments": {}}}
+            reply = "Text received before the incomplete call."
+            return {"role": "assistant", "content": reply, "tool_calls": [call]}, reply, [call]
+
+        c._stream_chat_round = stream
+        self.assertEqual(c._run_model_agent("summarize"), "Text received before the incomplete call.")
+        c._execute_tool.assert_not_called()
+
+    def test_coding_does_not_recommend_itself(self):
+        from systems.context_policy import authorize_route
+
+        c = self.c
+        c.active_profile_name = "coding"
+        self.assertNotIn("The Coding brain would do this better.", c._project_mode_brief("manual"))
+        self.assertFalse(authorize_route("Write a Python program", "HEAVY_CODING",
+                                         current_profile="coding", project_auto=True)[0])
+        for ending in ("The Coding brain would do this better.", "The Coding brain would be best at this."):
+            self.assertEqual(c._strip_coding_self_recommendation(f"Here's the program.\n\n{ending}"),
+                             "Here's the program.")
+        legitimate = "The Engineering brain would do this better."
+        self.assertEqual(c._strip_coding_self_recommendation(legitimate), legitimate)
+        code = '```text\nThe Coding brain would do this better.\n```'
+        self.assertEqual(c._strip_coding_self_recommendation(code), code)
+
+    def test_firmware_authoring_excludes_desktop_tools_even_after_use(self):
+        from systems.context_policy import requires_verified_computer_action
+
+        c = self.c
+        c.active_profile_name = "coding"
+        question = "Can you code a weather monitoring program for an ESP32"
+        self.assertFalse(requires_verified_computer_action("Write a program to run on an ESP32"))
+        self.assertTrue(requires_verified_computer_action("Can you run the program on an ESP32"))
+
+        def names(request):
+            return {schema["function"]["name"] for schema in c._tool_schemas_for_active_profile(request)}
+
+        self.assertIn("computer_control", names("Compile the ESP32 program"))
+        self.assertNotIn("list_project_files", names(question))
+        self.assertNotIn("search_project_assets", names(question))
+        self.assertNotIn("computer_control", names(question))
+        c.project_manager.write_workspace_file("weather.ino", "// Existing sketch")
+        self.assertIn("list_project_files", names(question))
+        self.assertIn("search_project_assets", names(question))
+        self.assertIn("computer_control", names(question + " and test it"))
+        self.assertIn("computer_control", names("Can you run the program on an ESP32"))
+
+    def test_unoffered_host_probe_for_firmware_never_runs(self):
+        c = self.c
+        c.active_profile_name = "coding"
+        c._selected_image_paths = []
+        c._ollama_messages = lambda q, **kw: [{"role": "user", "content": q}]
+        c._gui_preobserve = mock.Mock(return_value=[])
+        c._ensure_selected_images_on_messages = mock.Mock()
+        c._note_tool_for_work_log = mock.Mock()
+        c._fit_tool_rounds = mock.Mock()
+        c._tracer = mock.Mock()
+        c._execute_tool = mock.Mock()
+        call = {"function": {"name": "computer_control", "arguments": {"action": "run"}}}
+        c._stream_chat_round = mock.Mock(side_effect=[
+            ({"role": "assistant", "content": "", "tool_calls": [call]}, "", [call]),
+            ({"role": "assistant", "content": "Firmware ready."}, "Firmware ready.", []),
+        ])
+        result = c._run_model_agent("Code a weather program for my ESP32")
+        self.assertEqual(result, "Firmware ready.")
+        c._execute_tool.assert_not_called()
 
     def test_code_blocks_reuse_the_revision_created_by_a_tool(self):
         c = self.c
@@ -138,6 +279,33 @@ class InTheWorkbench(unittest.TestCase):
         self.assertTrue(c.library_view.active)
         self.assertEqual(c.project_manager.active_slug, "heat-pump")
         self.assertIn("load failed", c.said)
+
+    def test_resume_command_keeps_the_old_project_open_until_history_can_follow(self):
+        c = self.c
+        c.task_ledger = mock.Mock()
+        c.task_ledger.active_task.return_value = {
+            "id": "t1", "project_slug": "bike-rack", "original_request": "Continue the bracket",
+        }
+
+        def respond(request, *, resume_task_id):
+            self.assertEqual((request, resume_task_id), ("Continue the bracket", "t1"))
+            self.assertEqual(c.project_manager.active_slug, "heat-pump")
+            c._restore_task_project("bike-rack")
+
+        c.respond = respond
+        self.assertTrue(c._handle_maintenance_command("resume task"))
+        self.assertEqual(c.project_manager.active_slug, "bike-rack")
+        self.assertEqual(c.library_view.extra["slug"], "bike-rack")
+
+    def test_resuming_a_task_reloads_the_correct_project_conversation(self):
+        c = self.c
+        c._record_message("user", "Heat Pump reference.")
+        c._restore_task_project("bike-rack")
+        c._record_message("user", "Bike Rack reference.")
+        c._restore_task_project("heat-pump")
+        self.assertEqual(c.project_manager.active_slug, "heat-pump")
+        self.assertEqual(c.library_view.extra["slug"], "heat-pump")
+        self.assertEqual([m["content"] for m in c.chat_history], ["Heat Pump reference."])
 
     def test_a_brains_tools_stay_offered_in_a_project(self):
         c = self.c

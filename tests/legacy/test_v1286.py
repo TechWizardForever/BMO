@@ -26,7 +26,7 @@ MiniChat = ns['MiniChat']
 
 class V1286Tests(unittest.TestCase):
     def test_version(self):
-        self.assertRegex(config.APP_VERSION, r'v1\.(?:28|29|30|31|32|33|34|35|36|37)\.\d')
+        self.assertRegex(config.APP_VERSION, r'v1\.(?:28|29|30|31|32|33|34|35|36|37|38)\.\d')
 
     def test_main_identity_and_model_awareness_are_compact(self):
         prompt = config.MODEL_PROFILES['normal']['system_prompt']
@@ -66,7 +66,8 @@ class V1286Tests(unittest.TestCase):
         self.assertEqual(config.MODEL_PROFILES['deep-vision']['num_predict'], 4096)
         self.assertNotIn('fast-vision', config.MODEL_PROFILES)
         # Runtime cap application is explicitly restricted to Main.
-        self.assertIn('if not summary and self.active_profile_name == "normal":', CHAT_TEXT)
+        # By the brain's role since 2026-12-12, so a local Main-role brain is capped the same way.
+        self.assertIn('if not summary and role == "normal":', CHAT_TEXT)
 
     def test_bare_name_wakes_and_can_prefix_a_command(self):
         gate = VoiceSessionGate(

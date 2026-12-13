@@ -278,6 +278,7 @@ class ChatTests(unittest.TestCase):
             return {"name": target.title()}
         manager.open_project.side_effect = open_project
         manager.close_project.side_effect = lambda: setattr(manager, "active_slug", None)
+        manager.find_project.side_effect = lambda said: next((s for s in slugs if s == said.strip().lower()), None)
         self.chat.speak = lambda text, **kw: self.said.append(text)
         self.chat._archive_local_exchange = lambda *a: None
 
@@ -292,13 +293,17 @@ class ChatTests(unittest.TestCase):
     def test_a_long_project_list_scrolls_up_and_down_without_hey_bmo(self):
         self.projects([f"P{n:02}" for n in range(14)])
         self.chat._handle_library_command("show my projects")
-        self.assertIn("scroll down", self.said[-1])
+        self.assertEqual(len(self.chat.library_view.snapshot()["tiles"]), 14)  # one list the sidebar scrolls (2026-12-12)
         # 2026-12-10, the owner's call: in the workbench speech always needs "Hey BMO" (a phone was taken as a request).
         for said in ("down", "up", "never mind", "close"):
             self.assertFalse(self.chat._bare_library_command(said), said)
         self.assertTrue(self.chat.library_view.active)
+        from systems import project_screen
+        self.addCleanup(setattr, project_screen, "_side_pages", 0)
         self.assertTrue(self.chat._handle_library_command("scroll down"))  # with "Hey BMO" (the gate takes it off)
-        self.assertEqual(self.chat.library_view.snapshot()["first"], 11)
+        self.assertEqual(project_screen._side_pages, 1)  # the screen scrolls on its next frame
+        self.assertTrue(self.chat._handle_library_command("scroll up"))
+        self.assertEqual(project_screen._side_pages, 0)
 
     def test_a_project_opens_by_number_beside_the_list(self):
         # The list is the projects screen's sidebar (2026-12-08): it stays, with the opened one picked.
