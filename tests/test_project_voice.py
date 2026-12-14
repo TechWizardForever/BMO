@@ -44,6 +44,8 @@ class CreateProjectTests(unittest.TestCase):
         self.spoken = []
         self.chat.speak = self.spoken.append
         self.chat._archive_local_exchange = lambda command, response: None
+        self.shown = []
+        self.chat._show_projects = lambda *a, **k: self.shown.append(self.pm.active_slug)  # project mode (2026-12-13)
 
     def test_said_twice_opens_the_first(self):
         handler = self.handler()
@@ -53,6 +55,7 @@ class CreateProjectTests(unittest.TestCase):
         self.assertEqual(self.pm.list_projects()[0]["name"], "Garden")
         self.assertEqual(self.spoken, ["Created and opened Garden.", "Garden is already a project, so I opened it."])
         self.assertEqual(self.pm.active_slug, "garden")
+        self.assertEqual(self.shown, ["garden", "garden"])  # project mode both times
 
     def test_called_isnt_part_of_the_name(self):
         # Live 2026-12-10 and 12-12: "new project called Bench Scratch" made "called Bench Scratch".
@@ -135,7 +138,11 @@ class OpenProjectTests(unittest.TestCase):
         self.assertEqual((self.workspace / "parts.txt").read_text(), "cup")
 
     def test_a_place_the_owner_named_is_left_alone(self):
+        # One rule since 2026-12-13: outside the project only where the owner's request names the place.
+        self.chat._agent_request = "Save my garden notes to Documents."
         self.assertIsNone(self.chat._project_write_path(str(Path.home() / "Documents" / "notes.txt")))
+        self.chat._agent_request = "Write up my garden notes."
+        self.assertEqual(self.chat._project_write_path(str(Path.home() / "Documents" / "notes.txt")), "notes.txt")
         self.assertEqual(self.chat._project_write_path("/tmp/notes.txt"), "notes.txt")
 
     def test_the_saved_line_names_the_project(self):

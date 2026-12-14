@@ -110,7 +110,12 @@ class PromptTests(unittest.TestCase):
     def test_specialists_always_get_them(self):
         for profile in config.MODEL_PROFILES:
             if profile != config.MAIN_MODEL_PROFILE:
-                self.assertTrue(self.has_notes(chat(self.pm, profile), "why is the sky blue?"), profile)
+                c = chat(self.pm, profile)
+                # Its real room: each brain keeps its whole answer free (2026-12-13), Engineering's 12,288 more than
+                # the helper's 8,192.
+                room = int(config.MODEL_PROFILES[profile].get("num_ctx") or config.OLLAMA_NUM_CTX)
+                c._effective_context = lambda room=room: room
+                self.assertTrue(self.has_notes(c, "why is the sky blue?"), profile)
 
 
 class ClosedProjectTests(unittest.TestCase):

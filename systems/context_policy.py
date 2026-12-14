@@ -260,6 +260,7 @@ def authorize_route(query: str, route: str, *, current_profile: str = 'normal', 
     self_route = {
         "normal": {"MAIN"},
         "coding": {"HEAVY_CODING"},
+        "heavy-coding": {"HEAVY_CODING"},
         "engineering": {"ENGINEERING"},
         "deep-vision": {"FAST_VISION", "DEEP_TECHNICAL_VISION"},
     }

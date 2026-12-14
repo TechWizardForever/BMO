@@ -329,6 +329,18 @@ class ChatTests(unittest.TestCase):
         self.chat._handle_project_command("close project")
         self.assertTrue(self.chat.library_view.active)  # a movie list stays up
 
+    def test_opening_or_making_one_from_the_face_goes_to_project_mode(self):
+        # Voice test 2026-12-13: "open project coding test" opened it and left his face up.
+        self.projects(["Arch", "Garden"])
+        self.chat.library_view.close()  # his face
+        self.chat._handle_project_command("open project garden")
+        self.assertEqual((self.chat.library_view.kind, self.chat.library_view.snapshot()["extra"]["slug"]),
+                         ("projects", "garden"))
+        self.chat.library_view.close()
+        self.chat._handle_project_command("create project shed")
+        self.assertTrue(self.chat.library_view.active)
+        self.assertEqual(self.chat.library_view.snapshot()["extra"]["slug"], "shed")
+
     def test_how_many_projects_is_said_right(self):
         self.projects([])
         self.chat._handle_library_command("show my projects")

@@ -91,7 +91,7 @@ class OrderAndDownloadTests(Temp):
         self.assertTrue(self.state.done(dl.GAME_PLAYER) and self.state.done(dl.SCREENSAVERS))
         image = (ROOT / "tools" / "image" / "in_chroot.sh").read_text()
         self.assertNotIn("fetch_legacy_screensavers.py fetch", image)
-        self.assertIn("extras=downloads.EXTRAS", (ROOT / "downloads_cli.py").read_text())
+        self.assertIn("extras=downloads.wanted_extras()", (ROOT / "downloads_cli.py").read_text())
 
     def test_dolphin_is_installed_for_this_account_with_its_save_folder(self):
         from systems import games

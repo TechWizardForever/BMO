@@ -100,7 +100,9 @@ class DataLoss(unittest.TestCase):
                 mock.patch.object(Chat, "active_model", new_callable=mock.PropertyMock, return_value="m"):
             c._record_message("user", "Write me a long plan.")
             c._record_message("assistant", long_reply)
-            self.assertNotIn("THE END", c.chat_history[-1]["content"])  # the chat's own copy is shortened
+            kept = c.chat_history[-1]["content"]  # the chat's own copy is shortened: its start and end kept
+            self.assertLess(len(kept), len(long_reply))
+            self.assertIn("characters from the middle were left out here", kept)
             self.assertEqual(stored, [])  # and chat mode stored nothing
             self.assertTrue(c._move_chat_to_project("Long Plan"))
         self.assertIn(long_reply, stored)  # the whole reply, its end too

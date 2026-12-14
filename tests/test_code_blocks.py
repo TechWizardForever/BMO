@@ -266,6 +266,12 @@ class WriteDestinationTests(unittest.TestCase):
         self.assertIn("if not saved_note and getattr(self, \"_turn_written_note\", \"\"):", src)
         self.assertIn('self._turn_written_note = ""', src)
 
+    def test_an_answer_with_no_code_is_read_out_from_its_start(self):
+        # Voice test 2026-12-13: "what did we just make?" was read from part way through, its lists skipped.
+        src = (ROOT / "systems" / "chat.py").read_text()
+        self.assertIn('summary = (full_response if "```" not in full_response\n'
+                      '                                       else self._coding_spoken_text(full_response))', src)
+
     def test_both_confirm_handlers_use_it(self):
         src = (ROOT / "systems" / "chat.py").read_text()
         self.assertEqual(src.count("(self._note_written_file(result) or \"Confirmed."), 2)

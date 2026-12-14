@@ -143,11 +143,31 @@ class TheBox(unittest.TestCase):
         b.key(K.K_TAB, 0, "\t")
         self.assertEqual(b.text, "a")
 
-    def test_paste_makes_one_line(self):
-        b, _, _ = box()
+    def test_paste_keeps_its_lines_and_indents(self):
+        # 2026-12-13: a paste was made one line, so pasted code lost its layout.
+        b, sent, _ = box()
         self.assertTrue(b.key(K.K_v, K.KMOD_LCTRL, "\x16"))  # opens it too
         b.key(K.K_INSERT, K.KMOD_LSHIFT)
-        self.assertEqual(b.text, "pasted wordspasted words")
+        self.assertEqual(b.text, "pasted\nwordspasted\nwords")
+        b._edit("", 0)
+        b._paste = lambda: "target:\r\n\techo hello  \r\n"
+        b.key(K.K_v, K.KMOD_LCTRL, "\x16")
+        self.assertEqual(b.text, "target:\n\techo hello  \n")
+        b.key(K.K_RETURN)
+        self.assertEqual(sent[-1], "target:\n\techo hello  \n")
+
+    def test_shift_enter_starts_a_new_line(self):
+        b, sent, _ = box()
+        type_in(b, "first")
+        b.key(K.K_RETURN, K.KMOD_LSHIFT)
+        type_in(b, "second")
+        self.assertEqual(b.text, "first\nsecond")
+        self.assertEqual(sent, [])
+        b.key(K.K_RETURN)
+        self.assertEqual(sent, ["first\nsecond"])
+        type_in(b, "  one   line  ")
+        b.key(K.K_RETURN)
+        self.assertEqual(sent[-1], "one line")  # one line as it was always sent
 
     def test_up_brings_back_what_was_sent(self):
         b, sent, _ = box()
@@ -248,6 +268,15 @@ class Listening(unittest.TestCase):
             raise LookupError("went on to listen to the microphone")
         c._resume_microphone_capture = resume
         return c
+
+    def test_pasted_code_preserves_lines_through_queue_and_wake_parser(self):
+        from voice_commands import VoiceSessionGate
+        c = self.chat()
+        command = "Makefile\nall:\n\tprintf ok  \n"
+        c.submit_typed(command)
+        got = c.listen("mic", take_typed=True)
+        self.assertEqual(got, command)
+        self.assertEqual(VoiceSessionGate().parse(got, preserve_lines=True), (False, command))
 
     def test_the_main_loop_and_questions_take_typed_messages_first(self):
         c = self.chat()
@@ -420,6 +449,9 @@ class OnScreen(unittest.TestCase):
             self.assertTrue(text[b - 1] == " " or font.size(text[a:b + 1])[0] > 300)
             self.assertLessEqual(font.size(text[a:b])[0], 300)
         self.assertEqual(r._typing_rows(font, "x" * 80, 100)[0][0], 0)  # one long word still breaks
+        code = "def f():\n    return 1\n\nprint(f())"
+        rows = r._typing_rows(font, code, 300)
+        self.assertEqual([code[a:b] for a, b in rows], ["def f():", "    return 1", "", "print(f())"])  # at its breaks
 
     def test_the_box_keeps_the_cursor_in_sight(self):
         r, app = self.renderer()

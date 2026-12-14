@@ -80,6 +80,11 @@ _TABLE = tuple((re.compile(heard, re.IGNORECASE), meant) for heard, meant in (
     # The project list
     (r"\b(my|our) (?:prospects|products|objects|projex)\b", r"\1 projects"),
     (r"^\W*twitch to\b", "switch to"),  # heard 12-12 (BMO's voice through base.en)
+    # The coding brains: "coding" is heard as "coating" again and again (voice test 2026-12-13: "switch to heavy coating")
+    (r"\b(heavy|fast|quick|slow|big|careful|heavy duty)[ -](?:coating|coatings|cutting|goading|codeine)\b", r"\1 coding"),
+    (r"\b(switch(?:ed)? to|change to|use(?: the)?|go to|load(?: the)?) (?:coating|coatings|cutting)\b(?=(?: (?:brain|mode|model))?\W*$)",
+     r"\1 coding"),
+    (r"\b(?:coating|coatings) (brain|mode|model)\b", r"coding \1"),
     (r"^\W*(?:be a|need a|knew a|nu a|mule) (?=(?:new )?[a-z0-9 ]+ project (?:called|named|titled)\b)", "new "),  # heard 12-12
     (r"^\W*((?:new|create|make|start)(?: a| an)?(?: new)? [a-z0-9 ]+?) product (?=(?:called|named|titled)\b)", r"\1 project "),  # heard 12-12
     # Tasks, days, facts, trends, file history, memos and saved prompts, the questions answered without a brain

@@ -66,7 +66,7 @@ PERSONAL_NOTES_PATH = DATA_ROOT / "memory" / "notes.json"
 BMO_CREATOR = "Tech Wizard"  # who made him: every brain is told, and he says it himself when asked
 PROJECTS_ROOT = DATA_ROOT / "projects"
 TASKS_ROOT = DATA_ROOT / "tasks"
-APP_VERSION = "supervisor-v1.38.0-projects-and-vision"
+APP_VERSION = "supervisor-v1.39.0-heavy-coding"
 
 # Raw messages stay indefinitely on disk. New sessions start with an empty
 # live prompt. Historical summary and archive hits are retrieved on recall.
@@ -1119,8 +1119,9 @@ if ENGINE_READY:
     OLLAMA_NUM_CTX = max(int(OLLAMA_NUM_CTX), 16384)
     MODEL_PROFILES["normal"]["num_predict"] = 3072
     MODEL_PROFILES["emergency"]["num_predict"] = 2048
-    MODEL_PROFILES["coding"]["num_predict"] = 8192
-    MODEL_PROFILES["coding"]["num_ctx"] = 24576
+    # Coding: about 48,000 tokens of room (the owner, 2026-12-13). Its answer and tidy point follow the coding rule
+    # below. Measured with BMO's engine: about 2.4 GiB of working memory, some 20.3 GiB with the brain (65,536: 21.1).
+    MODEL_PROFILES["coding"]["num_ctx"] = 49152
     MODEL_PROFILES["engineering"]["num_ctx"] = 32768
     HISTORY_CONTEXT_CHAR_BUDGET = PROJECT_CHAT_CHAR_BUDGET  # chat mode: a project chat's room; its count decides
     MAX_RECENT_MESSAGES = PROJECT_MAX_MESSAGES
@@ -1143,13 +1144,85 @@ if ENGINE_READY:
 ENGINE_MODELS = {
     MODEL_PROFILES["normal"]["model"]: {"ctx": 16384},
     MODEL_PROFILES["emergency"]["model"]: {"ctx": 16384},
-    MODEL_PROFILES["coding"]["model"]: {"ctx": 24576},
+    MODEL_PROFILES["coding"]["model"]: {"ctx": 49152},
     MODEL_PROFILES["engineering"]["model"]: {"ctx": 32768, "flags": ["--reasoning-format", "deepseek",
                                                                      "--reasoning-budget", "8192"]},
     "gemma4-vision:26b": {"ctx": 16384, "files": [str(path) for path in GEMMA_VISION_FILES],
                           "sampling": {"top_k": 64, "top_p": 0.95},
                           "request": {"chat_template_kwargs": {"enable_thinking": False}}},
 }
+
+HEAVY_CODING_FILE = ENGINE_ROOT / "models/qwen3.6-35b-a3b/Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf"
+if ENGINE_READY and HEAVY_CODING_FILE.is_file():
+    fast = MODEL_PROFILES["coding"]
+    # About 90,000 tokens of room (the owner, 2026-12-13); its answer and tidy point follow the coding rule below.
+    # Its working memory is small (680 MiB for 65,536 tokens): measured peak 22.1 GiB at a 122,880 room with 49,152 read.
+    MODEL_PROFILES["heavy-coding"] = {
+        **fast, "model": "qwen3.6-heavy:35b", "benchmark_model": "Qwen3.6-35B-A3B",
+        "role": "coding", "manual_selection_only": True, "menu_name": "Heavy Coding",
+        # Loaded while it's the brain picked, like Main: after 10 idle minutes it unloaded, and loading it again
+        # could find the memory taken, with only "something went wrong" said (2026-12-13).
+        "keep_alive": -1,
+        "aliases": (
+            "heavy coding", "heavy coder", "heavy coding brain", "heavy duty coding", "heavy duty coder",
+            "big coding", "big coder", "slow coding", "slow coder", "careful coding", "careful coder",
+            "qwen 3.6", "qwen three point six", "qwen 3 point 6",
+            # Whisper's versions of "heavy coding" ("coding" as heard live 2026-10-18/19), and of "Qwen".
+            "heavy codeine", "heavy cody", "heavy code in", "heavy codey", "heavy coating", "heavy code",
+            "heavy codes", "heavy coat in", "heavy goading", "heavy cutting", "heavy cotting", "heavy cooling",
+            "heavily coding", "heavy and coding", "have coding", "heavier coding", "hevy coding", "levy coding",
+            "heavy coda", "heavy kodi", "queen 3.6", "quinn 3.6", "when 3.6", "kevin 3.6", "gwen 3.6",
+        ),
+        "does": "detail-heavy coding with thinking enabled", "num_ctx": 92160, "temperature": 0.6,
+        # Its tidy-up is written without thinking: a 3,072-token think would fill the summary's 2,048 tokens.
+        "tidy_without_thinking": True,
+        # Small talk off a project gets a short answer (SPECIALIST_CHAT_NUM_PREDICT, 320 tokens), which its thinking
+        # alone would use up, leaving nothing to say: like Engineering, it answers in full.
+        "chat_cap": False,
+    }
+    # Its speed by how much it holds (2026-12-13, one load at a 122,880 room, 8,192 tokens a step): reading new text
+    # 86 tok/s at 8,192, 67 at 16k, 56 at 24k, 48 at 32k, 41 at 40k, 35 at 48k; writing 14.8, 14.0, 13.7, 12.9, 9.1, 11.3.
+    fast["menu_name"] = "Fast Coding"
+    fast["aliases"] = tuple(a for a in fast["aliases"] if a not in ("heavy coding", "heavy coder")) + (
+        "fast coding", "fast coder", "fast coding brain", "quick coding", "quick coder", "fast code",
+        # Whisper's versions of "fast coding"
+        "fast codeine", "fast cody", "fast code in", "fast codey", "fast coating", "past coding", "last coding",
+        "vast coding", "fast cutting", "fast goading", "fasted coding", "fast and coding", "fast coda",
+    )
+    ENGINE_MODELS["qwen3.6-heavy:35b"] = {
+        # Free memory it needs to load: about 21.9 GiB at its full room (measured 22.1 at 122,880), and a little to spare.
+        # 24 asked to close Chrome with 22.8 free, where it fits (voice test 2026-12-13).
+        "ctx": 92160, "max_ctx": 92160, "min_available_gib": 22.5, "files": [str(HEAVY_CODING_FILE)],
+        # Its saved readings carry 8 restore points (0.3-0.75 GB each on disk): three kept, not five.
+        "saved_per_brain": 3,
+        # Qwen's settings for careful coding with thinking (temperature 0 can loop while thinking).
+        "sampling": {"top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repeat_penalty": 1.0},
+        "flags": ["--reasoning-format", "deepseek", "--reasoning-budget", "3072",
+                  "--ctx-checkpoints", "8", "--cache-ram", "256"],
+        # Thinking is on by default in Qwen3.6's own chat format, so a request can still turn it off (the tidy-up).
+    }
+
+# Fast Coding works quickly (the owner, 2026-12-13): short words, never short code. Added after Heavy Coding copied the
+# shared coding prompt, so it's Fast Coding's alone.
+FAST_CODING_FOCUS = ("Work quickly: keep explanations to a sentence or two, don't restate the request, and change existing "
+                     "files with small edits instead of rewriting them. Never shorten the code itself: finish every part "
+                     "the task needs, including error handling and edge cases.")
+MODEL_PROFILES["coding"]["system_prompt"] += "\n\n" + FAST_CODING_FOCUS
+
+# The coding brains' rule (the owner, 2026-12-13): of the room, two thirds are kept free for an answer (thinking
+# included), so an answer is never cut off, and the chat is tidied once it holds a third (Heavy Coding) or a quarter
+# (Fast Coding, which slows sooner as it holds more), after a job, never during one. Heavy Coding wrote 14,399 tokens
+# in one step in the benchmark; Fast Coding's biggest answers were 4,000-8,000.
+for _name, _tidy_share in (("coding", 4), ("heavy-coding", 3)):
+    if _name in MODEL_PROFILES and ENGINE_READY:
+        _room = int(MODEL_PROFILES[_name]["num_ctx"])
+        MODEL_PROFILES[_name]["num_predict"] = MODEL_PROFILES[_name]["reply_reserve"] = _room * 2 // 3
+        COMPACT_TOKENS_BY_BRAIN[_name] = _room // _tidy_share
+
+# Every brain keeps room in its context for its whole answer (2026-12-13, the owner's rule: an answer is never cut
+# off because the chat ran long). The tidy-up points are all below each room less its answer, so the chat still fits.
+for _profile in MODEL_PROFILES.values():
+    _profile.setdefault("reply_reserve", int(_profile.get("num_predict") or ANSWER_RESERVE_TOKENS))
 
 from systems.model_profiles import configure as _configure_local_profiles
 

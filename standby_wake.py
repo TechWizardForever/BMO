@@ -88,7 +88,8 @@ class StandbyWakeListener:
     def stop(self) -> None:
         self.stop_event.set()
         if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=3.0)
+            # CTranslate2 must finish before Python tears down the interpreter.
+            self.thread.join()
         self.thread = None
         self.on_status(False, "")
 
@@ -214,6 +215,8 @@ class StandbyWakeListener:
                         except sr.WaitTimeoutError:
                             continue
 
+                        if self.stop_event.is_set() or not self.should_listen():
+                            break
                         try:
                             text = self._transcribe(model, audio)
                             if text and len(text.split()) <= 5 and (

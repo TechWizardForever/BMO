@@ -223,6 +223,23 @@ class Translation(unittest.TestCase):
 
 
 class AsOllama(Harness):
+    def test_heavy_memory_gate_after_unload_and_context_ceiling(self):
+        name = "heavy-test:35b"
+        self.engine.models[name] = {"ctx": 4096, "max_ctx": 4096, "min_available_gib": 24,
+                                    "files": [str(self.dir / "brain.gguf")]}
+        self.client.generate(model="qwen3-main:30b", prompt="", keep_alive="5m")
+        with self.assertRaisesRegex(ollama.ResponseError, "up to 4096"):
+            self.client.generate(model=name, prompt="", options={"num_ctx": 8192})
+        self.assertEqual(self.engine.loaded.model, "qwen3-main:30b")
+        with mock.patch("hardware.available_ram_gb", return_value=21):
+            with self.assertRaisesRegex(ollama.ResponseError, "21.0 GiB is available"):
+                self.client.generate(model=name, prompt="")
+            # The brain that was loaded comes back (2026-12-13: a refusal used to leave none).
+            self.assertEqual(self.engine.loaded.model, "qwen3-main:30b")
+        with mock.patch("hardware.available_ram_gb", return_value=24):
+            self.client.generate(model=name, prompt="", keep_alive="5m")
+        self.assertEqual(self.engine.loaded.model, name)
+
     def test_lists_and_loads(self):
         names = [m.model for m in self.client.list().models]
         self.assertIn("gemma4-vision:26b", names)  # a brain outside Ollama is listed too
@@ -358,6 +375,13 @@ class AsOllama(Harness):
         self.assertEqual(len(list(self.saved.glob("qwen3-main-30b-*.bin"))), 2)
         self.assertEqual(len(list(self.saved.glob("qwen3-main-30b-*"))), 2 * 4)  # each with all its own files, no more
         self.assertTrue(all(oct(p.stat().st_mode)[-3:] == "600" for p in self.saved.glob("qwen3-main-30b-*")))
+
+    def test_a_brain_can_keep_fewer_saved_chats(self):
+        self.engine.models["qwen3-main:30b"] = {"ctx": 4096, "saved_per_brain": 1}  # Heavy Coding keeps 3 (big files)
+        for n in range(3):
+            self.client.chat(model="qwen3-main:30b", messages=[{"role": "user", "content": f"chat {n}"}], stream=False)
+            self.client.chat(model="qwen3-main:30b", messages=[], keep_alive=0)
+        self.assertEqual(len(list(self.saved.glob("qwen3-main-30b-*.bin"))), 1)
 
     def test_everything_else_goes_to_ollama(self):
         self.client.chat(model="qwen3-main:30b", messages=[{"role": "user", "content": "hi"}], stream=False)

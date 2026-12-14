@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
@@ -263,6 +264,70 @@ class WordsTests(unittest.TestCase):
         sup = (ROOT / "supervisor.py").read_text()
         self.assertIn("if _update_rolled_back():", sup)  # after a crash
         self.assertNotIn("crashed=False", sup)  # no time limit
+
+
+@unittest.skipUnless(shutil.which("git") and shutil.which("ssh-keygen"), "git and ssh-keygen needed")
+class StuckUpdates(UpdateTests):
+    """2026-12-13: an update that stalls, or is cut off, goes back; a failed backup leaves nothing behind."""
+
+    def stalled(self, what):
+        def run(argv, **kwargs):
+            if what in " ".join(map(str, argv)):
+                raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+            return self.run_fake_pip(argv, **kwargs)
+        return run
+
+    def test_a_stalled_step_is_put_back(self):
+        for what in ("pip", "self_test.py"):
+            self.setUp()
+            self.release("1.1.0", lock="numpy==2.0.0\n")
+            updater = up.Updater(self.app, self.data, run=self.stalled(what), python=sys.executable)
+            before = self.head()
+            result = updater.install(updater.check().update)
+            # pip stalls going back too (its old list): the code is back, said as not fully restored, never hanging.
+            self.assertEqual((result["ok"], result["reason"], result["rolled_back"]),
+                             (False, "stalled", what != "pip"), what)
+            self.assertEqual(self.head(), before, what)
+            self.assertIn("a step of it stopped answering", updater.mark_ready())
+
+    def test_an_install_cut_off_is_put_back_at_the_next_start(self):
+        self.release("1.1.0")
+        updater = self.updater()
+        before = self.head()
+        found = updater.check()
+        with unittest.mock.patch.object(updater, "_self_test", side_effect=KeyboardInterrupt):  # the power went
+            with self.assertRaises(KeyboardInterrupt):
+                updater.install(found.update)
+        self.assertNotEqual(self.head(), before)
+        self.assertEqual(updater.state()["status"], up.INSTALLING)
+        self.assertTrue(updater.roll_back_unfinished())
+        self.assertEqual(self.head(), before)
+        self.assertFalse(updater.roll_back_unfinished())  # once
+        self.assertIn("the update stopped before it finished", updater.mark_ready())
+
+    def test_a_failed_backup_leaves_nothing_and_changes_nothing(self):
+        self.release("1.1.0")
+        (self.data / "engine" / "saved-chats").mkdir(parents=True)
+        (self.data / "engine" / "saved-chats" / "slot.bin").write_bytes(b"x" * 100)
+        (self.data / "engine" / "brain-files.json").write_text("{}")
+        updater = self.updater()
+        before = self.head()
+        def full(source, destination, **kwargs):
+            Path(destination).mkdir(parents=True, exist_ok=True)
+            (Path(destination) / "part.bin").write_bytes(b"x")
+            raise OSError(28, "No space left on device")
+        with unittest.mock.patch("systems.updates.shutil.copytree", side_effect=full):
+            for _ in range(3):
+                self.assertEqual(updater.install(updater.check().update), {"ok": False, "reason": "backup"})
+        self.assertEqual(self.head(), before)
+        self.assertEqual(list((self.data / "update-backups").iterdir()), [])
+        made = updater.backup("test")
+        self.assertTrue((made / "engine" / "brain-files.json").exists())
+        self.assertFalse((made / "engine" / "saved-chats").exists())
+        self.assertTrue((made / up.DONE_MARK).exists())
+        (self.data / "update-backups" / "20260101-000000-half").mkdir()  # an old one cut off by the power
+        updater.backup("again")
+        self.assertFalse((self.data / "update-backups" / "20260101-000000-half").exists())
 
 
 if __name__ == "__main__":

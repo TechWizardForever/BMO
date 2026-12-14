@@ -117,6 +117,37 @@ class Saying(unittest.TestCase):
         self.assertEqual(c.project_manager.active_slug, "garage-shelf")
         c._follow_project.assert_called_once_with()
 
+    def test_delete_from_sidebar_asks_then_trashes(self):
+        # 2026-12-13: a Delete button on the sidebar, with a Delete or Keep box first, Keep picked by default.
+        from systems.typing_box import ProjectAction
+        c = self.chat()
+        pm = c.project_manager
+        (pm._workspace("bike-rack") / "rack.py").write_text("print('rack')\n")
+        trash, real = Path(tempfile.mkdtemp()), pm.trash_project
+        pm.trash_project = lambda slug: real(slug, trash=lambda folder: folder.rename(trash / folder.name) or True)
+        c.library_view.open("projects", library.project_items(pm.list_projects()), grid=False)
+        c._follow_project, c.speak = mock.Mock(), mock.Mock()
+        c._project_dialog = mock.Mock(return_value=None)  # Keep, or the box closed
+        c._run_project_action(ProjectAction("delete", "bike-rack"))
+        args = c._project_dialog.call_args.args
+        self.assertIn("--text=Delete the project Bike Rack? It has 1 file. It goes to the Trash.", args)
+        for arg in ("--question", "--ok-label=Delete", "--cancel-label=Keep", "--default-cancel"):
+            self.assertIn(arg, args)
+        self.assertTrue(pm._metadata_path("bike-rack").is_file())
+        c.speak.assert_not_called()
+        c._project_dialog = mock.Mock(return_value="")  # Delete
+        c._run_project_action(ProjectAction("delete", "garage-shelf"))  # the open one
+        self.assertNotIn("garage-shelf", {p["slug"] for p in pm.list_projects()})
+        self.assertTrue((trash / "garage-shelf").is_dir())
+        self.assertIsNone(pm.active_slug)
+        c._follow_project.assert_called_once_with()
+        c.speak.assert_called_once_with("Garage Shelf is in the Trash, if you change your mind.")
+        pm.trash_project = lambda slug: real(slug, trash=lambda folder: False)  # no Trash: it stays
+        c.speak.reset_mock()
+        c._run_project_action(ProjectAction("delete", "bike-rack"))
+        self.assertTrue(pm._metadata_path("bike-rack").is_file())
+        c.speak.assert_called_once_with("I couldn't move Bike Rack to the Trash, so it's still here.")
+
     def test_hold_done_and_back(self):
         c = self.chat()
         for said, slug, status, reply in (

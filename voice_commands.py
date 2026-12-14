@@ -98,13 +98,13 @@ class VoiceSessionGate:
         tokens = re.findall(r"[a-z'\-]+", str(text or "").lower())
         return bool(tokens) and all(cls._WAKE_RESIDUE.match(token) for token in tokens)
 
-    def parse(self, text: str) -> tuple[bool, str]:
+    def parse(self, text: str, *, preserve_lines=False) -> tuple[bool, str]:
         """Return (woke, command) without changing session state.
 
         Every adjacent wake form is consumed, however many Whisper produced.
         A remainder that is only wake-name residue counts as wake-only ('').
         """
-        cleaned = self._normalize_spaces(text)
+        cleaned = str(text) if preserve_lines else self._normalize_spaces(text)
         woke, remainder = self._strip_wake(cleaned)
         if not woke:
             return False, cleaned

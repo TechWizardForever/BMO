@@ -193,11 +193,11 @@ class InProjectMode(unittest.TestCase):
         self.assertEqual(switched, [("coding", {"pin": True, "ask": False})])
         c.active_profile_name = "coding"
         c._pick_brain(BrainPicked("coding"))
-        self.assertEqual(c.said[-1], "I'm already using the Coding brain.")
+        self.assertEqual(c.said[-1], f"I'm already using the {config.MODEL_PROFILES['coding']['menu_name']} brain.")
 
     def test_the_brain_menu_lists_installed_brains(self):
         c = self.c
-        self.assertEqual(c._brain_choices(), [{"key": "normal", "name": "Main"}, {"key": "coding", "name": "Coding"}])
+        self.assertEqual(c._brain_choices(), [{"key": "normal", "name": "Main"}, {"key": "coding", "name": config.MODEL_PROFILES["coding"]["menu_name"]}])
         c._installed_ollama_models = lambda: 1 / 0
         self.assertEqual([b["key"] for b in c._brain_choices()][0], "normal")  # all of them when Ollama can't say
 
@@ -232,7 +232,7 @@ class InProjectMode(unittest.TestCase):
         self.assertEqual(c._project_mode_status(status, 24.0)["line"], "BMO is talking")
         loading = dict(status, model_switch_active=True, model_switch_to="HEAVY_CODING", model_switch_started=30.0)
         shown = c._project_mode_status(loading, 31.0)
-        self.assertEqual((shown["line"], shown["since"]), ("Loading the Coding brain...", 30.0))
+        self.assertEqual((shown["line"], shown["since"]), (f"Loading the {config.MODEL_PROFILES['coding']['menu_name']} brain...", 30.0))
         c.state = State.READY
         self.assertIsNone(c._project_mode_status(status, 40.0)["since"])
 

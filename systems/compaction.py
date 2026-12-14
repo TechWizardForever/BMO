@@ -99,36 +99,57 @@ def fullness(history: list[dict], room: int, max_messages: int) -> float:
     return max(size(history) / max(1, room), len(history) / max(1, max_messages))
 
 
-def tidy_text(text: str, *, named_only: bool = False) -> str:
+def tidy_text(text: str, *, named_only: bool = False, saved=None) -> str:
     """Big code blocks as a one-line note; the code itself is in the project (or in BMO's history). named_only: only
-    the blocks saved as a project file (a "File:" line above them), for an answer the brain may be asked about next."""
+    the blocks with a "File:" line above them, for an answer the brain may be asked about next. saved(name, code): whether
+    the project holds that file with that code. Only then does the note say it's saved (2026-12-13: an answer to a
+    question, never saved, was noted as saved, and the brain thought the fix was in). Blocks are read whole, examples
+    inside them and all (2026-12-13: a README with one was left in pieces)."""
+    from systems.code_blocks import _blocks
     text = str(text)
     if "```" not in text:
         return text
-
-    def note(found):
-        body = found.group("body")
+    pieces, done = [], 0
+    for block in _blocks(text):
+        body = block.body
         if body.count("\n") < _BIG_CODE_LINES and len(body) < _BIG_CODE_CHARS:
-            return found.group(0)
-        lines = body.count("\n") + (0 if body.endswith("\n") else 1)
-        name = (found.group("name") or "").strip()
+            continue
+        start = block.start
+        before = text[:start].rstrip("\n").rsplit("\n", 1)[-1] if start else ""
+        label = re.match(r"^File: *(?P<name>[^\n`]+?) *$", before)
+        name = label.group("name").strip() if label else ""
         if named_only and not name:
-            return found.group(0)
-        return (f"[the code for {name} was shown here; it's saved in the project]" if name
-                else f"[{lines} lines of code were shown here]")
-    return _CODE.sub(note, text)
+            continue
+        if name:
+            start = start - len(before) - 1 if start - len(before) - 1 >= 0 else 0
+        lines = body.count("\n") + (0 if body.endswith("\n") else 1)
+        if name and saved is not None and saved(name, body):
+            note = f"[the code for {name} was shown here; it's saved in the project]"
+        elif name and named_only:
+            continue  # not saved: the brain keeps the code itself
+        elif name:
+            note = f"[the code for {name} was shown here]"
+        else:
+            note = f"[{lines} lines of code were shown here]"
+        if start < done:
+            continue
+        pieces.append(text[done:start])
+        pieces.append(note + ("\n" if text[block.end - 1:block.end] == "\n" else ""))
+        done = block.end
+    pieces.append(text[done:])
+    return "".join(pieces)
 
 
-def tidy(history: list[dict], keep: int) -> int:
-    """Tidies every message but the newest `keep`, in place. The characters it saved."""
-    saved = 0
+def tidy(history: list[dict], keep: int, *, saved=None) -> int:
+    """Tidies every message but the newest `keep`, in place. The characters it saved. saved: as for tidy_text."""
+    shortened = 0
     for message in history[:max(0, len(history) - keep)]:
         before = str(message.get("content", ""))
-        after = tidy_text(before)
+        after = tidy_text(before, saved=saved)
         if after != before:
             message["content"] = after
-            saved += len(before) - len(after)
-    return saved
+            shortened += len(before) - len(after)
+    return shortened
 
 
 def cut(history: list[dict], room: int, keep: int, target: float) -> int:

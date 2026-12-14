@@ -371,7 +371,7 @@ class FaceRenderTests(unittest.TestCase):
         # Live 2026-11-01: while he ran his own commands (eject, sort) the symbol stayed green or on the microphone,
         # and the microphone could blink after a turn.
         src = (ROOT / "systems" / "chat.py").read_text()
-        start = src.index('logger.info("Heard accepted speech: {}", gated_prompt)')
+        start = src.index('logger.info("Heard accepted speech: {}", shown)')
         turn = src[start:start + 220]
         self.assertIn("self.state = State.THINKING", turn)
         self.assertIn("self._woken = False", turn)

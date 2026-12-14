@@ -297,6 +297,17 @@ def _sidebar(renderer, screen, lib, side, fonts, h):
             seen = row.clip(area)
             if seen.height >= line // 2:
                 renderer._click_targets.append((seen, ("open", tile.get("key"))))
+            # Delete, on the row under the pointer only (the owner's call 2026-12-13); BMO asks before it goes.
+            pointer = getattr(renderer, "pointer", None)
+            if pointer is not None and seen.collidepoint(pointer):
+                label = small_font.render("Delete", True, AMBER)
+                button = pygame.Rect(0, 0, label.get_width() + 12, small_font.get_linesize() + 2)
+                button.topright = (row.right - 6, cy + len(lines) * line - 1)
+                if area.contains(button):
+                    pygame.draw.rect(screen, PANEL, button, border_radius=4)
+                    pygame.draw.rect(screen, EDGE, button, 1, border_radius=4)
+                    screen.blit(label, label.get_rect(center=button.center))
+                    renderer._click_targets.append((button, ("project_action", "delete", tile.get("key"))))
         cy += tall + 4
     screen.set_clip(clip)
     if most:

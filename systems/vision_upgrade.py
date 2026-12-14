@@ -153,6 +153,49 @@ def _sha256(path: Path, chunk: int = 4 << 20) -> str:
     return digest.hexdigest()
 
 
+# --- Heavy Coding (Qwen3.6-35B-A3B, 2026-12-13): fetched by an update on PCs with the memory to run it -------------
+HEAVY_URL = ("https://huggingface.co/bartowski/Qwen_Qwen3.6-35B-A3B-GGUF/resolve/main/"
+             "Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf")
+HEAVY_SIZE, HEAVY_SHA = 22285080192, "b46fedd33e0bfb0cae308aa3c158d0a4b2c4a1d2185a1ed6f093cdaf39064772"
+# Measured here: 22.5 GiB at its full room, beside the desktop and BMO. A PC with less than this in all never gets it.
+HEAVY_MIN_RAM_GIB = 27.0
+
+
+def heavy_coding_file() -> Path:
+    return Path(_config().HEAVY_CODING_FILE)
+
+
+def heavy_coding_wanted(total_gib=None) -> bool:
+    """Only a PC with the memory to run it downloads it."""
+    if total_gib is None:
+        try:
+            import psutil
+            total_gib = psutil.virtual_memory().total / (1024 ** 3)
+        except Exception:
+            return False
+    return float(total_gib) >= HEAVY_MIN_RAM_GIB
+
+
+def heavy_coding_installed() -> bool:
+    """The file whole, and its checksum checked once (written beside it)."""
+    path = heavy_coding_file()
+    try:
+        checked = path.with_name(path.name + ".checked").read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return path.is_file() and path.stat().st_size == HEAVY_SIZE and checked == HEAVY_SHA
+
+
+def install_heavy_coding(opener=urllib.request.urlopen) -> None:
+    """Downloaded, carrying on from a partial file; one already there is checked against its checksum first."""
+    path = heavy_coding_file()
+    if not (path.is_file() and path.stat().st_size == HEAVY_SIZE and _sha256(path) == HEAVY_SHA):
+        if path.is_file():
+            path.unlink()  # wrong: downloaded again
+        download_file(HEAVY_URL, path, HEAVY_SIZE, HEAVY_SHA, opener=opener)
+    path.with_name(path.name + ".checked").write_text(HEAVY_SHA + "\n", encoding="utf-8")
+
+
 def install_gemma(opener=urllib.request.urlopen) -> None:
     """Each file downloaded, or, when one is already there, checked against its checksum first: only checked files
     are listed in EXPECTED.txt (review 2026-12-12: a wrong file of the right size was listed unchecked)."""
@@ -232,10 +275,10 @@ def engine_answering(host: str | None = None) -> bool:
         return False
 
 
-def restart_for_engine(bemo_running, run=subprocess.run) -> bool:
-    """The engine is built but the Supervisor started without it: restart BMO's service once, while he's asleep, so
-    it runs the engine. True when the restart was asked for."""
-    if not engine_installed() or engine_answering() or bemo_running():
+def restart_for_engine(bemo_running, run=subprocess.run, new_brain: bool = False) -> bool:
+    """The engine is built but the Supervisor started without it (or `new_brain`: a brain BMO lists only when he
+    starts came): restart BMO's service once, while he's asleep. True when the restart was asked for."""
+    if not engine_installed() or (engine_answering() and not new_brain) or bemo_running():
         return False
     done = run(["systemctl", "--user", "--no-block", "restart", "bemo.service"], check=False)
     if getattr(done, "returncode", 1) != 0:

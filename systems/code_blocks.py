@@ -23,22 +23,110 @@ _NAME = r"[\w.\-/]+\.[A-Za-z0-9]{1,8}"
 # The closing fence may have junk after it: live 2026-10-19 Coding ended its block with
 # "```<tool_call>", and a stricter pattern found no file at all.
 _FENCE = re.compile(r"^```[ \t]*([^\n`]*)\n(.*?)^```[^\n]*$", re.S | re.M)
+_OPEN = re.compile(r"^(?P<ticks>`{3,})[ \t]*(?P<info>[^\n`]*)$")
+
+
+@dataclass(frozen=True)
+class _Block:
+    start: int  # where its opening fence starts in the text
+    info: str
+    body: str
+    end: int = 0  # just after its closing fence
+
+
+def _fence(line: str) -> tuple[int, str]:
+    """(backticks it starts with, what follows them)."""
+    ticks = len(line) - len(line.lstrip("`"))
+    return ticks, line[ticks:].strip()
+
+
+def _close(lines: list[str], n: int, size: int, bare_examples: bool):
+    """(line of the fence that closes the block opened at line n, its body lines), or None when it never closes."""
+    depth, body = 0, []
+    for m in range(n + 1, len(lines)):
+        line = lines[m]
+        ticks, rest = _fence(line)
+        if ticks >= 3 and size > 3 and ticks < size:
+            body.append(line)  # a shorter fence inside a longer one is the block's own text
+            continue
+        if ticks >= 3 and rest and re.fullmatch(r"[\w+#.-]+", rest):
+            depth += 1  # an example's opening fence, with its language
+        elif ticks >= 3 and depth:
+            depth -= 1  # the example's closing fence
+        elif ticks >= size and not rest and bare_examples:
+            # In a Markdown file a bare fence opens an example when the file's text just before it introduces one
+            # ("Run it:"), the next fence is bare too (its closing one), and one more comes after that to close the
+            # file; else it's the file's own closing fence ("# Tool" then a closing fence, then "Then run:").
+            fences = [_fence(lines[k]) for k in range(m + 1, len(lines)) if _fence(lines[k])[0] >= 3][:2]
+            said = next((lines[k].strip() for k in range(m - 1, n, -1) if lines[k].strip()), "")
+            if len(fences) == 2 and not fences[0][1] and said.endswith(":"):
+                depth += 1
+            else:
+                return m, body
+        elif ticks >= size:
+            return m, body
+        body.append(line)
+    return None
+
+
+def _blocks(text: str) -> list[_Block]:
+    """The fenced blocks, each whole. A block may hold fenced examples of its own (2026-12-13: a README with a
+    ```bash example was saved cut off at it, and a ````markdown block wasn't found at all): inside a block, a fence with
+    a language opens an example, a bare one closes the innermost, and only a fence as long as the block's own closes it.
+    In a Markdown file a bare example fence counts too, unless the file then never closes. The closing fence may have
+    junk after it (live 2026-10-19: "```<tool_call>")."""
+    found, lines, at, i = [], text.split("\n"), [], 0
+    for line in lines:
+        at.append(i)
+        i += len(line) + 1
+    at.append(i)
+    n = 0
+    while n < len(lines):
+        opened = _OPEN.match(lines[n])
+        if not opened:
+            n += 1
+            continue
+        info, size = opened["info"].strip(), len(opened["ticks"])
+        markdown = (info.split()[:1] or [""])[0].lower() in ("markdown", "md") or (
+            n > 0 and re.search(r"\.md\b", lines[n - 1], re.I))
+        closed = (markdown and _close(lines, n, size, True)) or _close(lines, n, size, False)
+        if not closed:
+            break  # never closed: cut off, not a file
+        m, body = closed
+        found.append(_Block(at[n], info, "\n".join(body) + ("\n" if body else ""), min(len(text), at[m + 1])))
+        n = m + 1
+    return found
+
+
 STRAY_TAGS = re.compile(r"</?tool_call>|<tool_\s*$")
 _BEFORE = re.compile(rf"(?:^|\n)[ \t]*(?:[*_#>\-\s]*)(?:(?:file(?:name)?|path|save (?:as|to)|create)\s*[:=]\s*)?"
                      rf"[*_`\"']*(?P<name>{_NAME})[*_`\"']*\s*:?[ \t]*$", re.I)
 _FIRST_LINE = re.compile(rf"^\s*(?:#|//|<!--|--|/\*)\s*(?:file(?:name)?\s*:\s*)?(?P<name>{_NAME})\s*(?:-->|\*/)?\s*$", re.I)
+# "File: counter_app.py" as the block's own first line, not code (voice test 2026-12-13: it was saved as code, under a
+# made-up name, and the program stopped at its first line).
+# Only "File:" and "Filename:" (2026-12-13: a config block starting "path: data.csv" was saved as data.csv without that
+# line).
+_LABEL_LINE = re.compile(rf"^\s*file(?:name)?\s*:\s*[*_`\"']*(?P<name>[\w.\-/~]+\.[A-Za-z0-9]{{1,8}})[*_`\"']*\s*$", re.I)
+# "File: my game.py" before a block: the whole name, spaces and all (2026-12-13: it was saved as game.py).
+_FILE_LINE = re.compile(r"^[ \t]*[*_#>\-\s]*file(?:name)?\s*[:=]\s*[*_`\"']*(?P<name>[^\n*`\"']*?[^\s*`\"'/]\.[A-Za-z0-9]{1,8})"
+                        r"[*_`\"']*\s*:?[ \t]*$", re.I)
+# "Here's the fixed `app.py`:" (2026-12-13: a fix introduced this way was never saved). Only with a colon, and only for
+# a block in the language the name says.
+_ENDS_WITH_NAME = re.compile(rf"[`*](?P<name>{_NAME})[`*]+\s*:\s*$")
 
 
 # Files are saved only when the owner asked for code to be written or changed. Live
 # 2026-10-19 (headless bench of the same turn): "where's the file for the game?" made Coding
 # write the whole game again, and BMO asked to replace the file in answer to a question.
 _WANTS_FILES = re.compile(r"\b(write|make|build|create|generate|rewrite|redo|fix|change|update|add|edit|improve|"
-                          r"refactor|modify|implement|save|convert|port|rename|remove|delete)\b"
+                          r"refactor|modify|implement|save|convert|port|rename|remove|delete|put|give|insert|include|"
+                          r"append|apply|replace|swap|move|split|merge|clean up|tidy up)\b"
+                          r"|\b(?:do|try) (?:it|that|this|the (?:fix|change|changes|edit|edits))\b|\bgo ahead\b"
                           # Whisper heard "Bright a Python Program for a Snake Game." (live 2026-10-19)
                           r"|\b(?:a|an)\s+(?:[\w+#-]+\s+){0,3}(?:program|script|game|app|tool|function|class|module)\b",
                           re.I)
-_QUESTION = re.compile(r"^\W*(?:(?:hey |okay |ok |so |and )?(?:bmo|bemo)\W+)?(?:hey |okay |ok |so |and )?"
-                       r"(?:where|did|was|were|is|are|does|do|why|how come|what did)\b", re.I)
+_QUESTION = re.compile(r"^\W*(?:(?:hey |okay |ok |so |and |also )?(?:bmo|bemo)\W+)?(?:hey |okay |ok |so |and |also )?"
+                       r"(?:where|did|was|were|is|are|does|do (?:you|we|i|they)\b|why|how come|what did)\b", re.I)
 
 
 # Asking for a program again makes a new one; only these words mean "change the one you made".
@@ -53,14 +141,16 @@ def changes_existing(request: str) -> bool:
 
 
 def wants_files(request: str) -> bool:
-    """True when the request asks for code to be written or changed (not a question about it)."""
-    request = request or ""
-    return bool(_WANTS_FILES.search(request)) and not _QUESTION.search(request)
+    """True when the request asks for code to be written or changed (not a question about it). Sentence by sentence:
+    "Why does the Add button crash? Fix it." asks for a fix (2026-12-13: a question first hid it, and the fixed file
+    was never saved)."""
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", str(request or ""))
+    return any(_WANTS_FILES.search(s) and not _QUESTION.search(s) for s in sentences if s.strip())
 
 
 @dataclass(frozen=True)
 class CodeFile:
-    path: str        # relative, forward slashes, e.g. "snake_game.py" or "src/app.js"
+    path: str        # relative, forward slashes, e.g. "snake_game.py" or "src/app.js"; or a full path to check
     language: str
     content: str
 
@@ -73,7 +163,7 @@ def safe_relative(name: str) -> str | None:
     parts = PurePosixPath(name).parts
     if not parts or any(p in ("..", ".") or p.startswith(".") and len(parts) == 1 and p != ".gitignore" for p in parts):
         return None
-    if not re.fullmatch(r"[\w.\-/]+", name) or len(name) > 120:
+    if not re.fullmatch(r"[\w.\-/ ]+", name) or len(name) > 120 or any(p != p.strip() for p in name.split("/")):
         return None
     return "/".join(parts)
 
@@ -93,8 +183,8 @@ def extract_files(text: str, request: str = "") -> list[CodeFile]:
     """The files Coding wrote in its answer, in order; unnamed snippets are left alone,
     except a single program when the owner asked for one."""
     found, unnamed = [], []
-    for match in _FENCE.finditer(text or ""):
-        info, body = match.group(1).strip(), match.group(2)
+    for block in _blocks(text or ""):
+        info, body = block.info, block.body
         language = info.split()[0].lower() if info else ""
         name = None
         title = re.search(rf"(?:title|file(?:name)?)\s*=\s*[\"']?({_NAME})", info) or (
@@ -102,21 +192,34 @@ def extract_files(text: str, request: str = "") -> list[CodeFile]:
         if title:
             name = title.group(1)
         if not name:
-            before = text[max(0, match.start() - 200):match.start()].rstrip("\n")
+            before = text[max(0, block.start - 200):block.start].rstrip("\n")
             last_line = before.rsplit("\n", 1)[-1]
-            hit = _BEFORE.search("\n" + last_line)
+            hit = _FILE_LINE.match(last_line) or _BEFORE.search("\n" + last_line)
             if hit:
-                name = hit.group("name")
+                name = hit.group("name").strip()
+            else:
+                ending = _ENDS_WITH_NAME.search(last_line)
+                ext = PurePosixPath(ending.group("name")).suffix.lower() if ending else ""
+                if ending and (not language or EXTENSIONS.get(language) == ext):
+                    name = ending.group("name")
         if not name:
             first = body.split("\n", 1)[0]
+            label = _LABEL_LINE.match(first)
             hit = _FIRST_LINE.match(first)
-            if hit:
+            if label:
+                name = label.group("name")
+                body = body.split("\n", 1)[1] if "\n" in body else ""
+            elif hit:
                 name = hit.group("name")
         if not language and name and "." in name:
             language = next((k for k, v in EXTENSIONS.items() if name.endswith(v)), "")
         if len(body.encode("utf-8")) > MAX_BYTES:
             continue
         path = safe_relative(name) if name else None
+        if not path and name and name.strip("`'\"").startswith(("/", "~")):
+            # A full path (coding benchmark 2026-12-12: "File: /home/bemo/task_manager.py" was dropped without a
+            # word): kept, and the caller saves it only if it's inside the project, and says so if it isn't.
+            path = name.strip("`'\"")
         if path:
             found.append(CodeFile(path, language, body if body.endswith("\n") else body + "\n"))
         elif not name and body.count("\n") >= 4:

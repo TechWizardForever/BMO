@@ -19,10 +19,10 @@ def main():
     folder = Path(args.backup_folder).expanduser().resolve()
     result = FullBackupManager.verify_folder(folder)
     print("verify:", result)
-    if args.verify_only:
-        return
     if not result.get("ok"):
         raise SystemExit(2)
+    if args.verify_only:
+        return
     if not args.destination:
         raise SystemExit("Provide --destination. Restore only while Bemo is stopped; the destination must be empty.")
     restored = FullBackupManager.restore_data_to(folder, Path(args.destination).expanduser())

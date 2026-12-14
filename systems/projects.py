@@ -8,10 +8,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,7 +43,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".bemo-write-{uuid.uuid4().hex}.tmp")
     handle = tmp.open("x", encoding="utf-8", newline="\n")
@@ -48,6 +51,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
         with handle:
             handle.write(text)
             handle.flush()
+            if mode is not None:
+                os.fchmod(handle.fileno(), mode)
             os.fsync(handle.fileno())
         os.replace(tmp, path)
     finally:
@@ -223,6 +228,13 @@ most some such only own same very just also get got give gave good make made let
 know think want need like please one two three four five six seven eight nine ten bmo bemo hey okay yes
 """.split())
 
+def _TKINTER_APP(text: str) -> bool:
+    """A Tkinter app: it imports Tkinter and starts its loop (2026-12-13: any file with "mainloop(" counted, and a text
+    game with its own mainloop() was said to have crashed)."""
+    return "mainloop(" in text and bool(re.search(r"^\s*(?:import|from)\s+(?:tkinter|Tkinter|customtkinter|ttkbootstrap)\b",
+                                                   text, re.M))
+
+
 class ProjectManager:
     def __init__(
         self,
@@ -318,9 +330,14 @@ class ProjectManager:
 
     def _read_metadata(self, slug: str) -> dict:
         try:
-            return json.loads(self._metadata_path(slug).read_text(encoding="utf-8"))
+            metadata = json.loads(self._metadata_path(slug).read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError):
-            return {"name": slug, "slug": slug, "project_summary_last_message_id": 0}
+            metadata = None
+        if isinstance(metadata, dict):
+            return metadata
+        # Damaged, or JSON that isn't an object ([] or null): this project gets its folder name, and the others still
+        # list (bug hunt 2026-12-13: one "[]" stopped the whole list).
+        return {"name": slug, "slug": slug, "project_summary_last_message_id": 0}
 
     def _write_metadata(self, slug: str, metadata: dict) -> None:
         _atomic_write_json(self._metadata_path(slug), metadata)
@@ -345,6 +362,9 @@ class ProjectManager:
     def set_project_status(self, slug: str, status: str) -> dict:
         if status not in self.STATUSES:
             raise ValueError(f"Unknown project status: {status}")
+        if not self._metadata_path(slug).is_file():
+            # A project in the Trash stays there (bug hunt 2026-12-13: "done" said late wrote its project.json back).
+            raise FileNotFoundError("This project no longer exists.")
         metadata = self._read_metadata(slug)
         metadata["status"] = status
         metadata["updated_at"] = _utc_now()
@@ -369,20 +389,10 @@ class ProjectManager:
 
     def last_worked_on(self, slug: str, metadata: dict | None = None) -> datetime | None:
         """When a brain last worked on it (the work log's newest entry), else when it was last opened or made."""
-        times = []
-        try:
-            with (self._project_dir(slug) / "worklog.jsonl").open("rb") as handle:
-                handle.seek(0, os.SEEK_END)
-                handle.seek(max(0, handle.tell() - 4096))
-                tail = handle.read().decode("utf-8", "replace").splitlines()
-            for line in reversed(tail):
-                try:
-                    times.append(json.loads(line.lstrip("\x00"))["at"])
-                    break
-                except (ValueError, KeyError, TypeError):
-                    continue
-        except OSError:
-            pass
+        from systems.worklog import WorkLog
+        # The work log's own tail reader: an entry longer than 4,096 bytes was missed, and an old date shown
+        # (bug hunt 2026-12-13).
+        times = [entry.get("at") for entry in WorkLog(self._project_dir(slug)).recent(1)]
         metadata = metadata if metadata is not None else self._read_metadata(slug)
         times += [metadata.get("last_opened_at"), metadata.get("created_at")]
         found = []
@@ -397,12 +407,17 @@ class ProjectManager:
     def resolve_project(self, name_or_slug: str) -> str | None:
         wanted = _slugify(name_or_slug)
         projects = self.list_projects()
+        # Its folder name exactly, then its name exactly, then the forgiving matches (bug hunt 2026-12-13: "Sensor A B"
+        # opened "Sensor A+B", whose folder is sensor-a-b).
+        for project in projects:
+            if project.get("slug") == name_or_slug.strip():
+                return str(project["slug"])
+        normalized = " ".join(name_or_slug.split()).lower()
+        for project in projects:
+            if " ".join(str(project.get("name", "")).split()).lower() == normalized:
+                return str(project["slug"])
         for project in projects:
             if project.get("slug") == wanted:
-                return str(project["slug"])
-        normalized = name_or_slug.strip().lower()
-        for project in projects:
-            if str(project.get("name", "")).strip().lower() == normalized:
                 return str(project["slug"])
         # Voice recognition may alter punctuation/spaces; slug comparison is a
         # useful forgiving final pass.
@@ -421,6 +436,10 @@ class ProjectManager:
         return name_match.best(said, {str(p["slug"]): str(p.get("name") or p["slug"]) for p in self.list_projects()})
 
     def create_project(self, name: str, import_from: str | Path | None = None) -> dict:
+        source = Path(import_from).expanduser().resolve() if import_from is not None else None
+        if source is not None and not source.is_dir():
+            raise FileNotFoundError(f"Project import directory does not exist: {source}")
+
         base = _slugify(name)
         slug = base
         counter = 2
@@ -432,45 +451,27 @@ class ProjectManager:
         workspace = self._workspace(slug)
         project_dir.mkdir(parents=True, exist_ok=False)
 
-        if import_from is not None:
-            source = Path(import_from).expanduser().resolve()
-            if not source.is_dir():
-                raise FileNotFoundError(f"Project import directory does not exist: {source}")
-            shutil.copytree(source, workspace, symlinks=False)
-        else:
-            workspace.mkdir(parents=True, exist_ok=True)
-
-        metadata = {
-            "name": name.strip() or slug,
-            "slug": slug,
-            "project_id": uuid.uuid4().hex,  # which project, even one remade under the same name in the same second
-            "created_at": _utc_now(),
-            "updated_at": _utc_now(),
-            "last_opened_at": _utc_now(),
-            "project_summary_last_message_id": 0,
-        }
-        if import_from is not None:
-            metadata["import_source"] = str(source)
-        self._write_metadata(slug, metadata)
-        _atomic_write_text(
-            self._memory_path(slug),
-            f"# Project Memory: {metadata['name']}\n\n"
-            "## Current State\n\n"
-            "Durable current state will be maintained here.\n\n"
-            "## Locked Decisions\n\n"
-            "## Requirements and Constraints\n\n"
-            "## Known Issues\n\n"
-            "## Important Files and Assets\n\n"
-            "## Pending Work\n\n"
-            "## Historical / Superseded\n\n",
-        )
-        _atomic_write_json(self._facts_path(slug), {"facts": [], "updated_at": _utc_now()})
-        self._active_slug = slug
-        self._save_state()
-        if self.auto_git:
-            self.ensure_git(slug)
-            self.snapshot("Initial project", slug=slug)
-        self.index_project(slug, force=True)
+        previous_slug = self._active_slug
+        try:
+            if source is None:
+                workspace.mkdir()
+            else:
+                shutil.copytree(source, workspace, symlinks=False)
+            metadata = self._write_new_project_scaffold(
+                project_dir, name=name, slug=slug,
+                extra={"import_source": str(source)} if source is not None else None,
+            )
+            if self.auto_git:
+                self.ensure_git(slug)
+                self.snapshot("Initial project", slug=slug)
+            self.index_project(slug, force=True)
+            self._active_slug = slug
+            self._save_state()
+        except Exception:
+            self._active_slug = previous_slug
+            self._last_index_time.pop(slug, None)
+            shutil.rmtree(project_dir)
+            raise
         return metadata
 
     def open_project(self, name_or_slug: str) -> dict:
@@ -493,8 +494,11 @@ class ProjectManager:
         self._save_state()
 
     def file_count(self, slug: str) -> int:
-        workspace = self._workspace(slug)
-        return sum(1 for path in workspace.rglob("*") if path.is_file()) if workspace.exists() else 0
+        count = 0
+        for root, dirs, files in os.walk(self._workspace(slug)):
+            dirs[:] = [name for name in dirs if name not in (".git", "__pycache__")]  # Python's own copies aren't files
+            count += sum(name != ".git" and (Path(root) / name).is_file() for name in files)  # the owner counts (12-13)
+        return count
 
     def trash_project(self, slug: str, *, trash=_to_trash) -> None:
         """To the desktop's Trash, where it can be restored, and never deleted outright: with no Trash, nothing happens.
@@ -552,16 +556,13 @@ class ProjectManager:
         self._write_metadata(slug, metadata)
 
     def remembered_notes(self, slug: str | None = None) -> list[str]:
-        """The notes kept in the project's current memory, as plain sentences (the date and markdown dropped), so
-        BMO can read them out himself (2026-10-23: Coding answered "what is the cup for?" with a guess
-        although "the cup is a planter for basil" was in its prompt)."""
+        """Return current note text without the list prefix or date."""
         notes = []
         for line in self.project_memory_for_context(slug).splitlines():
             line = line.strip()
             if not line.startswith(("- ", "* ")):
                 continue
             text = re.sub(r"^[-*]\s+(?:\[\d{4}-\d{2}-\d{2}\]\s*)?", "", line).strip()
-            text = re.sub(r"[*_`]+", "", text).strip()
             if text:
                 notes.append(text)
         return notes
@@ -576,15 +577,17 @@ class ProjectManager:
         # Keep explicit notes in the current portion of structured memory rather
         # than accidentally appending them after Historical/Superseded, which is
         # intentionally excluded from default retrieval.
-        match = re.search(r"(?im)^##\s+Current State\s*$", current)
+        history = self._history_heading(current)
+        current_end = history.start() if history else len(current)
+        match = re.search(r"(?im)^##[^\S\n]+Current State[^\S\n]*$", current[:current_end])
+        insert_at = current_end
         if match:
-            next_heading = re.search(r"(?im)^##\s+", current[match.end():])
-            insert_at = match.end() + (next_heading.start() if next_heading else len(current[match.end():]))
-            prefix = current[:insert_at].rstrip()
-            suffix = current[insert_at:].lstrip("\n")
-            updated = prefix + "\n\n" + bullet + "\n\n" + suffix
-        else:
-            updated = current + f"\n\n{bullet}\n"
+            next_heading = re.search(r"(?m)^##[^\S\n]+", current[match.end():current_end])
+            if next_heading:
+                insert_at = match.end() + next_heading.start()
+        prefix = current[:insert_at].rstrip()
+        suffix = current[insert_at:].lstrip("\n")
+        updated = "\n\n".join(part for part in (prefix, bullet, suffix) if part)
         self.set_project_memory(updated, slug)
 
     def _read_facts(self, slug: str) -> dict:
@@ -602,8 +605,10 @@ class ProjectManager:
 
     @staticmethod
     def _fact_key(value: str) -> str:
-        value = re.sub(r"[^a-z0-9]+", " ", str(value).lower()).strip()
-        return re.sub(r"\s+", " ", value)[:160]
+        value = unicodedata.normalize("NFC", str(value).lower())
+        characters = (char if char.isalnum() or unicodedata.category(char).startswith("M") else " "
+                      for char in value)
+        return " ".join("".join(characters).split())[:160]
 
     def set_project_fact(
         self,
@@ -714,12 +719,16 @@ class ProjectManager:
             lines.append(f"- [{fact.get('category', 'fact')}] {fact.get('key')}: {value}")
         return "\n".join(lines)
 
+    @staticmethod
+    def _history_heading(text: str):
+        return re.search(r"(?im)^##[^\S\n]+Historical[^\S\n]*/[^\S\n]*Superseded[^\S\n]*$", text)
+
     def project_memory_for_context(self, slug: str | None = None) -> str:
         """Return current structured memory without the superseded-history section."""
         text = self.project_memory(slug).strip()
         if not text:
             return ""
-        marker = re.search(r"(?im)^##\s+Historical\s*/\s*Superseded\s*$", text)
+        marker = self._history_heading(text)
         if marker:
             text = text[: marker.start()].rstrip()
         return text
@@ -990,15 +999,20 @@ class ProjectManager:
 
                 if not self._is_indexable(path):
                     continue
-                seen.add(rel)
                 old = existing.get(rel)
                 if old and not force and old[0] == stat.st_mtime_ns and old[1] == stat.st_size:
+                    seen.add(rel)
                     continue
                 try:
                     raw = path.read_bytes()
                     text = raw.decode("utf-8")
-                except (OSError, UnicodeDecodeError):
+                except OSError:
+                    if old:
+                        seen.add(rel)
                     continue
+                except UnicodeDecodeError:
+                    continue
+                seen.add(rel)
                 digest = hashlib.sha256(raw).hexdigest()
                 if old and not force and old[2] == digest:
                     conn.execute(
@@ -1076,10 +1090,10 @@ class ProjectManager:
                 terms = re.findall(r"[A-Za-z0-9_\-]{3,}", query.lower())[:5]
                 if terms:
                     table = "chunks" if fts else "chunks_plain"
-                    where = " OR ".join("lower(content) LIKE ?" for _ in terms)
+                    where = " OR ".join("instr(lower(content), ?) > 0" for _ in terms)  # "_" is a letter here too
                     rows = conn.execute(
                         f"SELECT path,start_line,end_line,content,0 AS score FROM {table} WHERE {where} LIMIT ?",
-                        [*(f"%{term}%" for term in terms), limit],
+                        [*terms, limit],
                     ).fetchall()
             return [dict(row) for row in rows]
         finally:
@@ -1130,8 +1144,10 @@ class ProjectManager:
             clauses = []
             params: list[object] = []
             if terms:
-                clauses.append("(" + " OR ".join("lower(path) LIKE ?" for _ in terms) + ")")
-                params.extend(f"%{term}%" for term in terms)
+                # Plain text, not LIKE: its "_" matched any letter, so log_2026.csv found logX2026.csv (bug hunt
+                # 2026-12-13).
+                clauses.append("(" + " OR ".join("instr(lower(path), ?) > 0" for _ in terms) + ")")
+                params.extend(terms)
             if kind:
                 clauses.append("kind=?")
                 params.append(str(kind).lower())
@@ -1250,10 +1266,15 @@ class ProjectManager:
         slug = self._active_slug
         if not slug:
             raise RuntimeError("No active project")
-        relative = Path(str(relative_path).strip() or ".")
-        if relative.is_absolute():
-            raise ValueError("Absolute paths are not allowed")
+        relative = Path(str(relative_path).strip() or ".").expanduser()
         workspace = self._workspace(slug).resolve()
+        if relative.is_absolute():
+            # Brains name a file by its full path (coding benchmark 2026-12-12: both lost work to this): fine when
+            # it's in the project, refused anywhere else.
+            try:
+                relative = relative.resolve().relative_to(workspace)
+            except ValueError as exc:
+                raise ValueError("Path escapes the active project workspace") from exc
         candidate = (workspace / relative).resolve()
         if (not candidate.exists() and relative.parts[:1] == ("workspace",) and len(relative.parts) > 1
                 and not (workspace / "workspace").is_dir()):
@@ -1261,6 +1282,12 @@ class ProjectManager:
             # project has a workspace folder of its own: a new "workspace/config.py" once overwrote the project's
             # config.py (review 2026-12-12).
             candidate = (workspace / Path(*relative.parts[1:])).resolve()
+        elif (not candidate.exists() and len(relative.parts) == 2 and relative.name != "__init__.py"
+              and not (workspace / relative.parts[0]).exists() and self._names_project(relative.parts[0], slug)):
+            # A file put in a folder named after the project itself (simulated voice test 2026-12-13: Heavy Coding
+            # wrote voice_sim/counter_app.py in the Voice Sim project): the project is that folder already. A package
+            # of that name (its __init__.py), or a folder that's there, is kept.
+            candidate = (workspace / relative.name).resolve()
         try:
             candidate.relative_to(workspace)
         except ValueError as exc:
@@ -1270,6 +1297,22 @@ class ProjectManager:
         if must_exist and not candidate.exists():
             raise FileNotFoundError(str(relative_path))
         return candidate
+
+    def _names_project(self, folder: str, slug: str) -> bool:
+        """Whether a folder name is the project's own name or folder name, any spacing, case or dashes."""
+        squash = lambda text: re.sub(r"[^0-9a-z]+", "", str(text or "").lower())
+        return bool(squash(folder)) and squash(folder) in {squash(slug), squash(self._read_metadata(slug).get("name"))}
+
+    def outside_workspace(self, path: str) -> bool:
+        """A full path that isn't in the open project's workspace (one in it that's refused, like .git, isn't)."""
+        raw = Path(str(path or "").strip()).expanduser()
+        if not raw.is_absolute() or not self._active_slug:
+            return False
+        try:
+            raw.resolve().relative_to(self._workspace(self._active_slug).resolve())
+            return False
+        except ValueError:
+            return True
 
     def list_workspace_files(self, subpath: str = "", max_items: int = 200) -> str:
         base = self._safe_workspace_path(subpath or ".", must_exist=True)
@@ -1291,11 +1334,12 @@ class ProjectManager:
                     return "\n".join(rows) + "\n[truncated]"
         return "\n".join(rows) if rows else "[no files]"
 
-    def read_workspace_file(self, relative_path: str, start_line: int = 1, end_line: int = 240) -> str:
+    def read_workspace_file(self, relative_path: str, start_line: int = 1, end_line: int = 240, *,
+                            max_chars=None, start_column: int = 1) -> str:
         path = self._safe_workspace_path(relative_path, must_exist=True)
         if not path.is_file():
             raise ValueError("Requested path is not a file")
-        if path.stat().st_size > self.max_file_bytes:
+        if path.stat().st_size > self.max_file_bytes * 2:
             raise ValueError("File is larger than the project-tool read limit")
         try:
             text = path.read_text(encoding="utf-8")
@@ -1315,32 +1359,92 @@ class ProjectManager:
         lines = text.splitlines()
         start = max(1, int(start_line))
         end = max(start, min(int(end_line), start + 399))
-        selected = lines[start - 1 : end]
-        return "\n".join(f"{i}: {line}" for i, line in enumerate(selected, start=start))
+        rows, used = [], 0
+        for i, line in enumerate(lines[start - 1 : end], start=start):
+            column = max(1, int(start_column)) if i == start else 1
+            prefix = f"{i}: " if column == 1 else f"{i}:{column}: "
+            content = line[column - 1:]
+            if max_chars is not None and used + len(prefix) + len(content) > max_chars - 160:
+                if rows:
+                    rows.append(f"[More lines available. Continue with start_line={i}.]")
+                else:
+                    take = max(1, max_chars - 160 - len(prefix))
+                    rows.append(prefix + content[:take])
+                    rows.append(f"[Line {i} continues. Use start_line={i}, start_column={column + take}.]")
+                break
+            row = prefix + content
+            rows.append(row)
+            used += len(row) + 1
+        return "\n".join(rows)
 
     def write_workspace_file(self, relative_path: str, content: str) -> str:
         path = self._safe_workspace_path(relative_path, must_exist=False, writing=True)
         if len(content.encode("utf-8")) > self.max_file_bytes * 2:
             raise ValueError("Refusing an unexpectedly large generated file")
         path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_text(path, content)
+        mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
+        _atomic_write_text(path, content, mode=mode)
         self._last_index_time[self._active_slug] = 0.0
         relative = path.relative_to(self._workspace(self._active_slug)).as_posix()
         self.written.append(relative)
         return f"wrote {relative}"
 
+    def delete_workspace_file(self, relative_path: str) -> str:
+        """A file of the open project deleted, after a snapshot that keeps it (undo last BMO change brings it back): no
+        spoken OK needed, unlike a delete on the computer (2026-12-12: Coding waited an hour for one)."""
+        path = self._safe_workspace_path(relative_path, must_exist=True, writing=True)
+        if not path.is_file():
+            raise ValueError("Only a single file is deleted this way")
+        relative = path.relative_to(self._workspace(self._active_slug)).as_posix()
+        saved = self.snapshot(f"Bemo: before deleting {relative}")
+        if not saved.get("ok"):
+            raise RuntimeError(f"couldn't save {relative} in the project's history first, so it wasn't deleted")
+        # A file the project's history leaves out (.gitignore: logs, build output, .env) isn't kept by that snapshot,
+        # so deleting it couldn't be undone (follow-up 2026-12-13): not deleted this way.
+        if self._git(self._active_slug, "ls-files", "--error-unmatch", "--", relative, check=False).returncode != 0:
+            raise RuntimeError(f"{relative} isn't kept in the project's history (it's ignored), so it wasn't deleted")
+        original = path.read_bytes()
+        mode = stat.S_IMODE(path.stat().st_mode)
+        path.unlink()
+        try:
+            deleted = self.snapshot(f"Bemo: deleted {relative}")
+            if not deleted.get("committed"):
+                raise RuntimeError(f"Couldn't record the deletion of {relative} in the project's history.")
+        except Exception:
+            if not path.exists():
+                _atomic_write_bytes(path, original)
+                path.chmod(mode)
+                self._git(self._active_slug, "add", "--", relative, check=False)
+            raise
+        self._last_index_time[self._active_slug] = 0.0
+        return f"deleted {relative} (kept in the project's history: say undo last BMO change to bring it back)"
+
     def replace_workspace_text(self, relative_path: str, old_text: str, new_text: str, count: int = 1) -> str:
         path = self._safe_workspace_path(relative_path, must_exist=True, writing=True)
-        text = path.read_text(encoding="utf-8")
-        occurrences = text.count(old_text)
+        with path.open(encoding="utf-8", newline="") as handle:
+            text = handle.read()
+            mode = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
+
+        newline_pattern = r"\r\n|\r|\n"
+        logical_newline = r"(?:\r\n|\r(?!\n)|(?<!\r)\n)"
+        pattern = logical_newline.join(map(re.escape, re.split(newline_pattern, old_text)))
+        first_newline = re.search(newline_pattern, text)
+        default_newline = first_newline.group() if first_newline else "\n"
+
+        def replacement(match):
+            # The read tool presents logical lines. Keep their original endings during edits.
+            original_endings = iter(re.findall(newline_pattern, match.group()))
+            return re.sub(newline_pattern, lambda _: next(original_endings, default_newline), new_text)
+
+        updated, occurrences = re.subn(pattern, replacement, text, count=max(1, int(count)))
         if occurrences == 0:
             raise ValueError("Exact old_text was not found; re-read the file before editing")
-        replace_count = max(1, int(count))
-        updated = text.replace(old_text, new_text, replace_count)
-        _atomic_write_text(path, updated)
+        if len(updated.encode("utf-8")) > self.max_file_bytes * 2:
+            raise ValueError("Refusing an unexpectedly large edited file")
+        _atomic_write_text(path, updated, mode=mode)
         self._last_index_time[self._active_slug] = 0.0
         self.written.append(path.relative_to(self._workspace(self._active_slug)).as_posix())
-        return f"replaced {min(occurrences, replace_count)} occurrence(s) in {relative_path}"
+        return f"replaced {occurrences} occurrence(s) in {relative_path}"
 
     def take_written(self) -> list[str]:
         """The project files written since the last call, and start over."""
@@ -1373,7 +1477,7 @@ class ProjectManager:
         text = result.stdout or result.stderr or "[no uncommitted diff]"
         return text[:max_chars] + ("\n[truncated]" if len(text) > max_chars else "")
 
-    def run_project_check(self, kind: str, timeout_seconds: int = 90) -> str:
+    def run_project_check(self, kind: str, timeout_seconds: int = 90, *, apps=None) -> str:
         """Run one of a small fixed set of local project checks, never arbitrary shell."""
         slug = self._active_slug
         if not slug:
@@ -1386,9 +1490,11 @@ class ProjectManager:
             "cargo-test": ["cargo", "test", "--quiet"],
             "go-test": ["go", "test", "./..."],
         }
+        if normalized == "python-gui-smoke":
+            return self._gui_smoke(slug, timeout_seconds, apps=apps)
         command = commands.get(normalized)
         if command is None:
-            return "Unsupported check. Use python-compile, pytest, npm-test, cargo-test, or go-test."
+            return "Unsupported check. Use python-compile, python-gui-smoke, pytest, npm-test, cargo-test, or go-test."
         if shutil.which(command[0]) is None and command[0] != sys.executable:
             return f"{command[0]} is not installed."
         try:
@@ -1407,6 +1513,79 @@ class ProjectManager:
         if len(output) > 10000:
             output = output[-10000:] + "\n[output truncated to final 10000 characters]"
         return f"exit={result.returncode}\n{output or '[no output]'}"
+
+    def gui_smoke_apps(self, slug, candidates=None, *, limit=3):
+        """Return up to three Tkinter entry points, newest first, with their modification times."""
+        workspace = self._workspace(slug)
+        paths = self._iter_all_project_files(slug) if candidates is None else (workspace / rel for rel in candidates)
+        found = {}
+        for path in paths:
+            try:
+                rel = path.relative_to(workspace)
+                if (path.suffix == ".py" and ".git" not in rel.parts and path.is_file()
+                        and not path.is_symlink() and path.resolve().is_relative_to(workspace.resolve())
+                        and _TKINTER_APP(path.read_text(encoding="utf-8", errors="replace"))):
+                    found[rel.as_posix()] = path.stat().st_mtime_ns
+            except (OSError, ValueError, RuntimeError):
+                continue
+        return dict(sorted(found.items(), key=lambda item: (-item[1], item[0]))[:limit])
+
+    def _gui_smoke(self, slug: str, timeout_seconds: int = 90, *, apps=None) -> str:
+        """The project's Tkinter apps started on a hidden screen, each button pressed once (systems/gui_smoke.py), on
+        a copy of the project with its own home folder, so nothing the app saves touches the project (2026-12-13: a
+        compile-only check passed an app whose Add button crashed on every computer)."""
+        import tempfile
+        missing = [tool for tool in ("xvfb-run",) if shutil.which(tool) is None]
+        has_tk = subprocess.run([sys.executable, "-c", "import tkinter"], capture_output=True, check=False).returncode == 0
+        if missing or not has_tk:
+            return ("Not run: the hidden screen needs xvfb and Python's Tkinter. "
+                    "Install them with: sudo apt install xvfb python3-tk")
+        workspace = self._workspace(slug)
+        programs = self.gui_smoke_apps(slug, apps)
+        if not programs:
+            return "Not run: no Tkinter app (a .py file with mainloop) in the project."
+        smoke = Path(__file__).resolve().with_name("gui_smoke.py")
+        lines, worst = [], 0
+        with tempfile.TemporaryDirectory(prefix="bemo-smoke-") as scratch:
+            copy = Path(scratch) / "project"
+            # Not its virtual environments, packages or caches (2026-12-13: the whole project was copied each time).
+            shutil.copytree(workspace, copy, symlinks=True, ignore=shutil.ignore_patterns(
+                ".git", "__pycache__", ".venv", "venv", "node_modules", ".tox", ".mypy_cache", ".pytest_cache"))
+            env = {**os.environ, "HOME": scratch, "XDG_CONFIG_HOME": scratch, "XDG_DATA_HOME": scratch, "TMPDIR": scratch}
+            for program in programs:
+                relative = Path(program)
+                if (copy / relative).is_symlink() or not (copy / relative).resolve().is_relative_to(copy.resolve()):
+                    worst = max(worst, 2)
+                    lines.append(f"{relative}: skipped a changed entry point.")
+                    continue
+                command = ["xvfb-run", "-a", sys.executable, str(smoke), str(copy / relative)]
+                output, code = self._run_gui_smoke_program(command, copy / relative.parent, env, timeout_seconds)
+                worst = max(worst, 1 if code < 0 else code)
+                lines.append(f"{relative}:\n{output[-4000:] or '[no output]'}")
+        return f"exit={worst}\n" + "\n\n".join(lines)
+
+    @staticmethod
+    def _run_gui_smoke_program(command, cwd, env, timeout_seconds):
+        with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, errors="replace", start_new_session=True) as process:
+            try:
+                output, _ = process.communicate(timeout=max(10, int(timeout_seconds)))
+                return output.strip(), process.returncode
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.communicate(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+                return "It stopped answering (timed out).", 1
 
     def undo_last_bemo_change(self) -> dict:
         slug = self._active_slug
@@ -1513,12 +1692,15 @@ class ProjectManager:
 
     @staticmethod
     def _tree_manifest(root: Path) -> tuple[dict[str, str], int]:
-        """Hash every file/symlink under root for copy verification."""
+        """Hash every file/symlink under root for copy verification. Folders are in it too, as DIR, so a copy missing
+        an empty folder isn't the same tree (bug hunt 2026-12-13)."""
         hashes: dict[str, str] = {}
         total_bytes = 0
         for path in sorted(root.rglob("*")):
             rel = path.relative_to(root).as_posix()
-            if path.is_symlink():
+            if path.is_dir() and not path.is_symlink():
+                hashes[rel] = "DIR"
+            elif path.is_symlink():
                 target = os.readlink(path)
                 payload = ("SYMLINK\0" + target).encode("utf-8", errors="surrogateescape")
                 hashes[rel] = hashlib.sha256(payload).hexdigest()
@@ -1539,7 +1721,7 @@ class ProjectManager:
         verified = before == after and total_bytes == copied_bytes
         return {
             "verified": verified,
-            "file_count": len(before),
+            "file_count": sum(value != "DIR" for value in before.values()),
             "bytes": total_bytes,
         }
 
@@ -1549,9 +1731,8 @@ class ProjectManager:
         if not manifest.is_file():
             return None
         try:
-            for raw in manifest.read_text(encoding="utf-8").splitlines():
-                line = raw.strip()
-                if not line:
+            for line in manifest.read_text(encoding="utf-8").split("\n"):
+                if not line.strip():
                     continue
                 digest, rel = line.split("  ", 1)
                 rel_path = Path(rel)
@@ -1669,15 +1850,19 @@ class ProjectManager:
             **dict(extra or {}),
         }
         _atomic_write_json(project_dir / "project.json", metadata)
-        _atomic_write_text(
-            project_dir / "memory.md",
-            f"# Project Memory: {metadata['name']}\n\n"
-            "## Current State\n\nDurable current state will be maintained here.\n\n"
-            "## Locked Decisions\n\n## Requirements and Constraints\n\n"
-            "## Known Issues\n\n## Important Files and Assets\n\n"
-            "## Pending Work\n\n## Historical / Superseded\n\n",
-        )
-        _atomic_write_json(project_dir / "facts.json", {"facts": [], "updated_at": _utc_now()})
+        memory_path = project_dir / "memory.md"
+        if not memory_path.exists():
+            _atomic_write_text(
+                memory_path,
+                f"# Project Memory: {metadata['name']}\n\n"
+                "## Current State\n\nDurable current state will be maintained here.\n\n"
+                "## Locked Decisions\n\n## Requirements and Constraints\n\n"
+                "## Known Issues\n\n## Important Files and Assets\n\n"
+                "## Pending Work\n\n## Historical / Superseded\n\n",
+            )
+        facts_path = project_dir / "facts.json"
+        if not facts_path.exists():
+            _atomic_write_json(facts_path, {"facts": [], "updated_at": _utc_now()})
         return metadata
 
     def _pin_links_for_export(self, slug: str, path: Path) -> None:
@@ -1701,6 +1886,26 @@ class ProjectManager:
                 changed = True
         if changed:
             path.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+
+    @staticmethod
+    def _repoint_self_links(path: Path, old_slug: str, slug: str, project_id: str) -> None:
+        """An imported project's live links to its own files and facts point at the copy, not the project it was
+        exported from (bug hunt 2026-12-13: editing the copy's note left its reference reading the original's).
+        Links into other projects, and pinned passages, are kept as they are."""
+        if not old_slug:
+            return
+        try:
+            records = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        changed = False
+        for record in records if isinstance(records, list) else []:
+            if isinstance(record, dict) and record.get("target") == old_slug and "excerpt" not in record:
+                record.update(target=slug, target_id=project_id)
+                record.pop("target_created", None)
+                changed = True
+        if changed:
+            _atomic_write_json(path, records)
 
     def import_project_from_removable(
         self,
@@ -1734,6 +1939,7 @@ class ProjectManager:
         stage = self.import_staging_root / f"{slug}-{uuid.uuid4().hex}.partial"
         shutil.rmtree(stage, ignore_errors=True)
         existing_git = False
+        published = False
         try:
             if is_bundle:
                 result = self._copytree_verified(source, stage)
@@ -1752,6 +1958,13 @@ class ProjectManager:
                         metadata = {}
                 except (OSError, ValueError, TypeError):
                     metadata = {}
+                old_slug = str(metadata.get("slug") or "")
+                # Its own ID, unless a project here has it already (the one it was exported from): two projects
+                # with one ID would take each other's links.
+                taken = {self._read_metadata(row["slug"]).get("project_id") for row in self.list_projects()}
+                if not metadata.get("project_id") or metadata["project_id"] in taken:
+                    metadata["project_id"] = uuid.uuid4().hex
+                self._repoint_self_links(stage / "links.json", old_slug, slug, metadata["project_id"])
                 metadata.update({
                     "name": imported_name,
                     "slug": slug,
@@ -1765,11 +1978,7 @@ class ProjectManager:
                 })
                 metadata.setdefault("created_at", _utc_now())
                 metadata.setdefault("project_summary_last_message_id", 0)
-                _atomic_write_json(stage / "project.json", metadata)
-                if not (stage / "memory.md").is_file():
-                    self._write_new_project_scaffold(stage, name=imported_name, slug=slug, extra=metadata)
-                elif not (stage / "facts.json").is_file():
-                    _atomic_write_json(stage / "facts.json", {"facts": [], "updated_at": _utc_now()})
+                self._write_new_project_scaffold(stage, name=imported_name, slug=slug, extra=metadata)
             else:
                 stage.mkdir(parents=True, exist_ok=False)
                 workspace = stage / "workspace"
@@ -1791,8 +2000,7 @@ class ProjectManager:
                 )
 
             os.replace(stage, final_dir)
-            self._active_slug = slug
-            self._save_state()
+            published = True
             if self.auto_git:
                 self.ensure_git(slug)
                 # Preserve an imported repository's exact commit history. Only a
@@ -1801,6 +2009,13 @@ class ProjectManager:
                     self.snapshot("Initial imported project", slug=slug)
             self.index_project(slug, force=True)
             metadata = self._read_metadata(slug)
+            previous_slug = self._active_slug
+            self._active_slug = slug
+            try:
+                self._save_state()
+            except Exception:
+                self._active_slug = previous_slug
+                raise
             return {
                 "ok": True,
                 "slug": slug,
@@ -1815,7 +2030,8 @@ class ProjectManager:
             }
         except Exception as exc:
             shutil.rmtree(stage, ignore_errors=True)
-            if final_dir.exists() and not (final_dir / "project.json").is_file():
+            if published:
+                self._last_index_time.pop(slug, None)
                 shutil.rmtree(final_dir, ignore_errors=True)
             return {"ok": False, "reason": str(exc) or "project-import-failed", "candidate": candidate}
 
@@ -1830,6 +2046,16 @@ class ProjectManager:
             if not candidate.exists():
                 return candidate
             counter += 1
+
+    @staticmethod
+    def _import_copies(path: Path) -> list[Path]:
+        """The file at `path` and the "(imported N)" copies beside it that earlier imports made."""
+        try:
+            pattern = re.compile(re.escape(path.stem) + r" \(imported \d+\)" + re.escape(path.suffix))
+            found = [path] if path.is_file() else []
+            return found + sorted(item for item in path.parent.iterdir() if item.is_file() and pattern.fullmatch(item.name))
+        except OSError:
+            return []
 
     def import_files_from_removable(
         self,
@@ -1856,23 +2082,27 @@ class ProjectManager:
                 if source_file.is_symlink():
                     skipped_symlinks += 1
                     return
-                if destination.exists() and destination.is_file():
-                    if _sha256(source_file) == _sha256(destination):
+                if destination.exists():
+                    digest = _sha256(source_file)
+                    # The same file imported again matches the copy an earlier import made beside it: a duplicate,
+                    # not "settings (imported 3).txt" (bug hunt 2026-12-13).
+                    if any(_sha256(earlier) == digest for earlier in self._import_copies(destination)):
                         duplicates += 1
                         return
+                    if destination.is_dir():
+                        destination = destination.with_name(source_file.name)
                     destination = self._unique_import_path(destination)
-                    collisions += 1
-                elif destination.exists() and destination.is_dir():
-                    destination = self._unique_import_path(destination.with_name(source_file.name))
                     collisions += 1
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 partial = destination.with_name(destination.name + f".bemo-partial-{uuid.uuid4().hex}")
-                shutil.copy2(source_file, partial)
-                if _sha256(source_file) != _sha256(partial):
-                    partial.unlink(missing_ok=True)
-                    errors += 1
-                    return
-                os.replace(partial, destination)
+                try:
+                    shutil.copy2(source_file, partial)
+                    if _sha256(source_file) != _sha256(partial):
+                        errors += 1
+                        return
+                    os.replace(partial, destination)
+                finally:
+                    partial.unlink(missing_ok=True)  # a copy that failed part way leaves nothing behind
                 imported += 1
                 imported_names.append(destination.relative_to(workspace).as_posix())
                 try:
@@ -1919,7 +2149,8 @@ class ProjectManager:
                     and self._normalized_label(child.name) not in skip_labels
                 ]
             except OSError:
-                visible = []
+                errors += 1  # a drive that can't be listed isn't an empty one (bug hunt 2026-12-13)
+                continue
             dirs = [item for item in visible if item.is_dir()]
             files = [item for item in visible if item.is_file() or item.is_symlink()]
             # A single wrapper directory is treated as "the files on this USB"
@@ -1930,7 +2161,8 @@ class ProjectManager:
                 try:
                     children = [child for child in sorted(wrapper.iterdir(), key=lambda p: p.name.lower()) if child.name != ".git"]
                 except OSError:
-                    children = []
+                    errors += 1
+                    continue
                 for child in children:
                     if child.is_dir() and not child.is_symlink():
                         copy_tree(child, workspace / child.name)
@@ -2019,7 +2251,9 @@ class ProjectManager:
                 exact_name.append(candidate)
             elif wanted_norm and self._normalized_label(candidate.name) == wanted_norm:
                 normalized_name.append(candidate)
-        matches = exact_rel or exact_name or normalized_name
+        # A path with a folder in it means that file: "final/report.txt" never falls back to draft/report.txt
+        # (bug hunt 2026-12-13). A bare name may still match by name.
+        matches = exact_rel if "/" in wanted_text else (exact_rel or exact_name or normalized_name)
         if len(matches) == 1:
             chosen = matches[0].resolve()
             return {"ok": True, "path": chosen, "relative": chosen.relative_to(workspace).as_posix()}
@@ -2178,14 +2412,14 @@ class ProjectManager:
                         shutil.rmtree(partial, ignore_errors=True)
                         return {"ok": False, "reason": "verification-failed", "source": item["relative"], "exported": exported}
                     os.replace(partial, destination)
-                    total_files += len(before)
+                    total_files += sum(value != "DIR" for value in before.values())
                     total_bytes += source_bytes
                     exported.append({
                         "source": item["relative"],
                         "destination": str(destination),
                         "verified": True,
                         "duplicate": False,
-                        "files": len(before),
+                        "files": sum(value != "DIR" for value in before.values()),
                         "bytes": source_bytes,
                     })
                 finally:
@@ -2255,11 +2489,11 @@ class ProjectManager:
         return unique
 
     @staticmethod
-    def _export_ignore(include_git: bool):
+    def _export_ignore(project_dir: Path, include_git: bool):
         ignored_names = {"index.sqlite3", "index.sqlite3-wal", "index.sqlite3-shm"}
 
         def ignore(directory: str, names: list[str]):
-            ignored = {name for name in names if name in ignored_names}
+            ignored = ignored_names.intersection(names) if Path(directory) == project_dir else set()
             if not include_git and ".git" in names:
                 ignored.add(".git")
             return ignored
@@ -2268,12 +2502,12 @@ class ProjectManager:
 
     @staticmethod
     def _write_manifest(root: Path) -> tuple[Path, dict[str, str]]:
+        manifest = root / "SHA256SUMS.txt"
         hashes = {}
         for path in sorted(root.rglob("*")):
-            if path.is_file() and path.name != "SHA256SUMS.txt":
+            if path != manifest and path.is_file():
                 rel = path.relative_to(root).as_posix()
                 hashes[rel] = _sha256(path)
-        manifest = root / "SHA256SUMS.txt"
         _atomic_write_text(
             manifest,
             "".join(f"{digest}  {rel}\n" for rel, digest in hashes.items()),
@@ -2312,11 +2546,12 @@ class ProjectManager:
         if partial.exists():
             shutil.rmtree(partial)
 
+        project_dir = self._project_dir(slug)
         shutil.copytree(
-            self._project_dir(slug),
+            project_dir,
             partial,
             symlinks=False,
-            ignore=self._export_ignore(self.export_include_git),
+            ignore=self._export_ignore(project_dir, self.export_include_git),
         )
         if conversation:
             lines = [json.dumps({"role": m.get("role"), "content": m.get("content"), "created_at": m.get("created_at")},

@@ -1661,29 +1661,42 @@ class FaceRenderer:
     # The typing box (2026-12-07, systems/typing_box.py): at the bottom of whatever is on screen, in text mode's colors.
     # ----------------------------------------------------------------------
     TYPING_LINES = 3  # a longer message scrolls to keep the cursor in sight
+    TYPING_LINES_PASTED = 8  # several lines (a pasted program): more of it in sight
     TYPING_FILL = (3, 14, 12)
     TYPING_EDGE = (112, 246, 205)
     TYPING_TEXT = (230, 239, 192)
     TYPING_HINT = (78, 170, 148)
 
     @staticmethod
+    def _tabs(text):
+        """A tab drawn as four spaces: the font has none, and showed a box (2026-12-13). The text keeps it."""
+        return text.replace("\t", "    ")
+
+    @staticmethod
     def _typing_rows(font, text, width):
-        """(start, end) of each line of `text` wrapped to `width`, broken after a space where there is one."""
-        rows, start, n = [], 0, len(text)
-        while font.size(text[start:])[0] > width:
-            lo, hi = start + 1, n  # the longest piece from `start` that fits
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if font.size(text[start:mid])[0] <= width:
-                    lo = mid
-                else:
-                    hi = mid - 1
-            space = text.rfind(" ", start, lo)
-            end = space + 1 if space > start else lo
-            rows.append((start, end))
-            start = end
-        rows.append((start, n))
-        return rows
+        """(start, end) of each line of `text` wrapped to `width`, broken after a space where there is one, and at each
+        line break (a pasted program keeps its lines, 2026-12-13); the break itself is never drawn."""
+        rows, line_start, n = [], 0, len(text)
+        while True:
+            line_end = text.find("\n", line_start)
+            line_end = n if line_end < 0 else line_end
+            start = line_start
+            while font.size(FaceRenderer._tabs(text[start:line_end]))[0] > width:
+                lo, hi = start + 1, line_end  # the longest piece from `start` that fits
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if font.size(FaceRenderer._tabs(text[start:mid]))[0] <= width:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                space = text.rfind(" ", start, lo)
+                end = space + 1 if space > start else lo
+                rows.append((start, end))
+                start = end
+            rows.append((start, line_end))
+            if line_end >= n:
+                return rows
+            line_start = line_end + 1
 
     def _typing_font_and_pad(self):
         h = self._app._screen.get_height()
@@ -1716,8 +1729,9 @@ class FaceRenderer:
             wrapped = self._typing_wrapped = (key, self._typing_rows(font, box.text, width))
         rows = wrapped[1]
         at = max(i for i, (start, _end) in enumerate(rows) if start <= box.cursor)
-        first = max(min(at, len(rows) - self.TYPING_LINES), at - self.TYPING_LINES + 1, 0)
-        shown = rows[first:first + self.TYPING_LINES]
+        lines = self.TYPING_LINES_PASTED if "\n" in box.text else self.TYPING_LINES
+        first = max(min(at, len(rows) - lines), at - lines + 1, 0)
+        shown = rows[first:first + lines]
         height = 2 * pad + font.get_linesize() * len(shown)
         rect = pygame.Rect(left, self._typing_bottom() - height, right - left, height)
         return {"box": box, "font": font, "rect": rect, "pad": pad, "prompt_w": prompt_w, "rows": shown,
@@ -1743,11 +1757,11 @@ class FaceRenderer:
             screen.blit(font.render(hint, True, self.TYPING_HINT), (x + max(2, h // 250) + 2, top))
         for i, (start, end) in enumerate(layout["rows"]):
             if end > start:
-                screen.blit(font.render(box.text[start:end], True, self.TYPING_TEXT), (x, top + i * line_h))
+                screen.blit(font.render(self._tabs(box.text[start:end]), True, self.TYPING_TEXT), (x, top + i * line_h))
         more = box.suggestion() if hasattr(box, "suggestion") else ""
         if more and layout["rows"]:  # a completion, grey, after the last word; Tab takes it (2026-12-12)
             start, end = layout["rows"][-1]
-            after = x + font.size(box.text[start:end])[0]
+            after = x + font.size(self._tabs(box.text[start:end]))[0]
             room = rect.right - pad - after
             shown = more
             while shown and font.size(shown)[0] > room:
@@ -1757,11 +1771,14 @@ class FaceRenderer:
         if now - box.last_key < 0.5 or int(now * 2) % 2 == 0:  # steady while typing, then blinking
             start = layout["rows"][layout["cursor_row"]][0]
             edge = int(getattr(font, "outline_width", 0))
-            before = box.text[start:box.cursor]
+            before = self._tabs(box.text[start:box.cursor])
             cx = x + (font.size(before)[0] - edge if before else edge)
             cy = top + layout["cursor_row"] * line_h
             pygame.draw.rect(screen, self.TYPING_EDGE, (cx, cy + edge, max(2, h // 250), line_h - 2 * edge))
         screen.set_clip(clip)
+        if getattr(box, "notice", ""):  # over the box: a paste too long to take
+            note = font.render(box.notice, True, self.TYPING_HINT)
+            screen.blit(note, (rect.left + pad, max(0, rect.top - note.get_height() - pad)))
 
     # ----------------------------------------------------------------------
     # Falling asleep (2026-11-24): "go to sleep" closes his eyes slowly and Zzz's float up before standby.

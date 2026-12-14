@@ -81,9 +81,10 @@ class InAProject(unittest.TestCase):
         tools = [{"type": "function", "function": {"name": "get_project_facts"}}]
         c._project_read_tools = {"normal": tools}
         self.assertTrue(c._write_handoff("coding"))
-        self.assertIn("Getting the Coding brain up to speed.", c.said)
+        self.assertIn(f"Getting the {config.MODEL_PROFILES['coding']['menu_name']} brain up to speed.", c.said)
         messages, kw = c.fold_requests[-1]
-        self.assertIn("The Coding brain is taking over this project now.", messages[-1]["content"])
+        self.assertIn(f"The {config.MODEL_PROFILES['coding']['menu_name']} brain is taking over this project now.",
+                      messages[-1]["content"])
         self.assertEqual(kw["num_predict"], int(config.HANDOFF_NUM_PREDICT))
         self.assertEqual(kw["tools"], tools)
         stored = handoff.load(c.project_manager.project_dir("shed-solar"))["brains"]["coding"]
@@ -94,6 +95,7 @@ class InAProject(unittest.TestCase):
         self.assertEqual(len(kept), int(config.HANDOFF_KEEP_MESSAGES))
         # Coding's view: the hand-off, then the chat from its point on, the same every turn.
         c.active_profile_name = "coding"
+        c._effective_context = lambda: 49152  # Coding's real room (it keeps two thirds of it free for its answer)
         self.assertEqual(c._handoff_view()["text"], "Battery: 600 Ah.")
         for fake in ("_ollama_messages",):
             delattr(c, fake)
@@ -152,6 +154,8 @@ class InAProject(unittest.TestCase):
         c = self.c
         c._write_handoff("coding")
         c.active_profile_name = "coding"
+        # Coding's real room: the helper's 8,192 is all of it, and Coding keeps two thirds free for its answer (2026-12-13).
+        c._effective_context = lambda: 49152
         del c._ollama_messages, c._warm_runtime_prompt
         c.conversation_summary, c._selected_image_paths = "", []
         c.task_ledger = mock.Mock(prompt_context=lambda **kw: "")

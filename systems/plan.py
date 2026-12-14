@@ -27,14 +27,19 @@ import re
 
 FILE_NAME = "PLAN.md"
 APPROVAL_FILE = "plan-approval.json"  # in the project's folder, beside worklog.jsonl
-BRAINS = ("Main", "Coding", "Engineering", "Deep Vision", "Vision")
+BRAINS = ("Main", "Coding", "Engineering", "Deep Vision", "Vision", "Heavy Coding", "Fast Coding")
 BRAIN_PROFILES = {"Main": "normal", "Coding": "coding", "Engineering": "engineering", "Deep Vision": "deep-vision",
-                  "Vision": "deep-vision"}
+                  "Vision": "deep-vision", "Heavy Coding": "heavy-coding", "Fast Coding": "coding"}
+_BRAIN_NAMED = {name.lower(): name for name in BRAINS}  # "- coding" typed by hand is Coding (2026-12-13)
 STATUS = {" ": "todo", "x": "done", "X": "done", "-": "skipped", "~": "working"}
 MARK = {"todo": " ", "done": "x", "skipped": "-", "working": "~"}
 
+# The brain's name in any capitals, longest first ("Heavy Coding" before "Coding"). The note in brackets is only BMO's
+# own "(checked: ...)": "Buy screws (M3 x 10)" typed by hand keeps its brackets (2026-12-13: they were dropped, and
+# reopening the step deleted them from the file).
 _STEP = re.compile(r"^(?P<indent>\s*)(?P<number>\d+)[.)]\s*\[(?P<mark>[ xX~-])\]\s*(?P<text>.*?)"
-                   r"(?:\s+[-–—]\s+(?P<brain>" + "|".join(BRAINS) + r"))?(?P<note>\s+\([^)]*\))?\s*$")
+                   r"(?:\s+[-–—]\s+(?P<brain>(?i:" + "|".join(sorted(BRAINS, key=len, reverse=True)) + r")))?"
+                   r"(?P<note>\s+\(checked:[^)]*\))?\s*$")
 
 
 @dataclass
@@ -93,14 +98,20 @@ def _parse(path: Path, lines: list[str]) -> Plan:
             continue
         step = _STEP.match(line)
         if step and "step" in section:
-            plan.steps.append(Step(int(step.group("number")), step.group("text").strip(),
-                                   step.group("brain") or "Main", STATUS[step.group("mark")], n))
+            brain = _BRAIN_NAMED[step.group("brain").lower()] if step.group("brain") else "Main"
+            plan.steps.append(Step(int(step.group("number")), step.group("text").strip(), brain,
+                                   STATUS[step.group("mark")], n))
             continue
         bullet = re.match(r"^\s*[-*]\s+(.+?)\s*$", line)
         if bullet and "decision" in section:
             plan.decisions.append(bullet.group(1))
         elif bullet and "question" in section:
             plan.questions.append(bullet.group(1))
+    if len({s.number for s in plan.steps}) != len(plan.steps):
+        # Markdown lets every step be "1."; they're counted in order instead, so "step 2" is the second one and a
+        # finished step 1 is never picked up again (2026-12-13). The file keeps its own numbers.
+        for n, s in enumerate(plan.steps, 1):
+            s.number = n
     return plan
 
 
@@ -127,8 +138,12 @@ def write_new(workspace: Path, goal: str, steps: list[tuple[str, str]], today: d
 
 
 def _save_lines(path: Path, lines: list[str]) -> None:
+    try:
+        newline = "\r\n" if b"\r\n" in path.read_bytes() else "\n"  # a Windows-edited plan keeps its line endings
+    except OSError:
+        newline = "\n"
     tmp = path.with_name(FILE_NAME + ".tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp.write_bytes((newline.join(lines) + newline).encode("utf-8"))
     tmp.replace(path)
 
 
@@ -202,7 +217,8 @@ def approved(project_dir: Path, plan: Plan) -> bool:
         saved = json.loads((Path(project_dir) / APPROVAL_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(saved, dict) and bool(plan.goal) and saved.get("goal") == plan.goal
+    # A plan with no "# Plan:" heading has no goal; its yes holds as well (2026-12-13: it was asked before every step).
+    return isinstance(saved, dict) and saved.get("goal") == plan.goal
 
 
 # --- What BMO says ---------------------------------------------------------------------------------------------
@@ -222,7 +238,9 @@ def spoken_next(plan: Plan, project: str) -> str:
 
 def spoken_status(plan: Plan, project: str) -> str:
     finished, total = plan.counts()
-    goal = f" to {plan.goal[0].lower()}{plan.goal[1:]}" if plan.goal else ""
+    # "Build a shelf" is said "build a shelf"; "PCB layout" stays as it is (2026-12-13: "pCB").
+    lowered = plan.goal[:1].lower() + plan.goal[1:] if not plan.goal[1:2].isupper() else plan.goal
+    goal = f" to {lowered}" if plan.goal else ""
     head = f"The {project} plan{goal} has {total} step{'s' if total != 1 else ''}, {finished} done."
     if not plan.steps:
         return f"The {project} plan has no steps yet. Say add a step, and what it is."
@@ -257,7 +275,7 @@ def for_brain(plan: Plan, cap: int = 600) -> str:
 
 _BRAIN_WORDS = {"main": "Main", "coding": "Coding", "coder": "Coding", "code": "Coding", "programming": "Coding",
                 "engineering": "Engineering", "engineer": "Engineering", "deep vision": "Deep Vision",
-                "vision": "Vision", "fast vision": "Vision"}
+                "vision": "Vision", "fast vision": "Vision", "heavy coding": "Heavy Coding", "fast coding": "Coding"}
 
 
 def parse_draft(text: str, limit: int = 12) -> list[tuple[str, str]]:
@@ -270,7 +288,7 @@ def parse_draft(text: str, limit: int = 12) -> list[tuple[str, str]]:
         if not listed and "|" not in line:
             continue
         line = line[listed.end():] if listed else line
-        line = line.strip().strip("*").strip()
+        line = re.sub(r"\*\*|__|`", "", line).strip().strip("*").strip()  # "**Measure the wall**" (2026-12-13)
         text_part, _, brain_part = line.partition("|")
         brain = _BRAIN_WORDS.get(brain_part.strip().strip("*").lower(), "Main") if brain_part else "Main"
         text_part = text_part.strip().rstrip(".")

@@ -32,8 +32,15 @@ from pathlib import Path
 
 KEEP_BACKUPS = 3
 BACKUP_SKIP = {"models", "wine-screensavers", "screensavers", "games", "install-cache", "runtime", "logs",
-               "update-backups", "source-upgrade-backups"}
+               "update-backups", "source-upgrade-backups", "cache"}
+# The brains' saved readings (engine/saved-chats, 5 GB here): made again as they read, so not backed up (2026-12-13).
+BACKUP_SKIP_INSIDE = {"engine": ("saved-chats",)}
+DONE_MARK = ".complete"
 VERIFYING, STARTED, OK, ROLLED_BACK, FAILED = "verifying", "started", "ok", "rolled_back", "failed"
+# The new version is checked out and its packages and self-test haven't finished: saved before those steps, so an
+# update that stalls, or is cut off by a crash or the power, is put back (2026-12-13: it was left on the untested
+# version with nothing saved to go back with).
+INSTALLING = "installing"
 
 
 def version_of(text: str) -> tuple[int, ...] | None:
@@ -125,25 +132,34 @@ class Updater:
     def backup(self, label: str) -> Path:
         """BMO's data without the big downloadable parts; the conversation database copied safely."""
         root = self.data / "update-backups"
+        if root.is_dir():  # a backup that failed part way (a full disk): it never finished, so it goes (2026-12-13)
+            for unfinished in (p for p in root.iterdir() if p.is_dir() and not (p / DONE_MARK).exists()):
+                shutil.rmtree(unfinished, ignore_errors=True)
         target = root / f"{time.strftime('%Y%m%d-%H%M%S')}-{label}"
         target.mkdir(parents=True, exist_ok=True)
-        for item in sorted(self.data.iterdir()):
-            if item.name in BACKUP_SKIP:
-                continue
-            destination = target / item.name
-            if item.is_dir():
-                shutil.copytree(item, destination, symlinks=True,
-                                ignore=shutil.ignore_patterns("*.sqlite3", "*.sqlite3-wal", "*.sqlite3-shm"))
-            elif item.is_file() and not item.name.endswith((".sqlite3-wal", ".sqlite3-shm")):
-                shutil.copy2(item, destination)
-        for database in self.data.rglob("*.sqlite3"):
-            relative = database.relative_to(self.data)
-            if relative.parts[0] in BACKUP_SKIP or "backups" in relative.parts:
-                continue
-            copy = target / relative
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as source, sqlite3.connect(copy) as dest:
-                source.backup(dest)
+        try:
+            for item in sorted(self.data.iterdir()):
+                if item.name in BACKUP_SKIP:
+                    continue
+                destination = target / item.name
+                if item.is_dir():
+                    inside = BACKUP_SKIP_INSIDE.get(item.name, ())
+                    shutil.copytree(item, destination, symlinks=True,
+                                    ignore=shutil.ignore_patterns("*.sqlite3", "*.sqlite3-wal", "*.sqlite3-shm", *inside))
+                elif item.is_file() and not item.name.endswith((".sqlite3-wal", ".sqlite3-shm")):
+                    shutil.copy2(item, destination)
+            for database in self.data.rglob("*.sqlite3"):
+                relative = database.relative_to(self.data)
+                if relative.parts[0] in BACKUP_SKIP or "backups" in relative.parts:
+                    continue
+                copy = target / relative
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as source, sqlite3.connect(copy) as dest:
+                    source.backup(dest)
+            (target / DONE_MARK).write_text(time.strftime("%Y-%m-%d %H:%M:%S") + "\n", encoding="utf-8")
+        except BaseException:
+            shutil.rmtree(target, ignore_errors=True)  # never left half made, to pile up on each try
+            raise
         for old in sorted(p for p in root.iterdir() if p.is_dir())[:-KEEP_BACKUPS]:
             shutil.rmtree(old, ignore_errors=True)
         return target
@@ -172,18 +188,27 @@ class Updater:
             return {"ok": False, "reason": "local_changes"}
         previous = self.git("rev-parse", "HEAD").stdout.strip()
         previous_version = self.current_version()
-        backup = self.backup(f"before-{update.tag}")
+        try:
+            backup = self.backup(f"before-{update.tag}")
+        except OSError:
+            return {"ok": False, "reason": "backup"}  # nothing changed yet
         if self.git("checkout", "--quiet", "--detach", update.tag).returncode != 0:
             return {"ok": False, "reason": "checkout failed"}
-        record = {"status": VERIFYING, "from": previous, "from_version": list(previous_version or ()),
+        record = {"status": INSTALLING, "from": previous, "from_version": list(previous_version or ()),
                   "to": update.tag, "to_version": list(update.version), "started_at": self.clock(),
                   "backup": str(backup)}
-        if not self._packages(previous, update.tag):
-            back = self.roll_back(record, "the new package list didn't install")
-            return {"ok": False, "reason": "packages", "rolled_back": back}
-        if not self._self_test():
-            back = self.roll_back(record, "the new version failed its self-test")
-            return {"ok": False, "reason": "self-test", "rolled_back": back}
+        self.save(record)  # the way back, before anything that can stall
+        try:
+            if not self._packages(previous, update.tag):
+                back = self.roll_back(record, "the new package list didn't install")
+                return {"ok": False, "reason": "packages", "rolled_back": back}
+            if not self._self_test():
+                back = self.roll_back(record, "the new version failed its self-test")
+                return {"ok": False, "reason": "self-test", "rolled_back": back}
+        except (subprocess.TimeoutExpired, OSError):
+            back = self.roll_back(record, "a step of it stopped answering")
+            return {"ok": False, "reason": "stalled", "rolled_back": back}
+        record["status"] = VERIFYING
         self.save(record)
         return {"ok": True, "tag": update.tag}
 
@@ -194,8 +219,12 @@ class Updater:
             return False
         current = self.git("rev-parse", "HEAD").stdout.strip()
         # Both steps are checked (2026-10-31): a rollback that didn't happen must not be announced as one.
-        checked_out = self.git("checkout", "--quiet", "--detach", previous).returncode == 0
-        restored = checked_out and self._packages(current, previous)
+        try:
+            checked_out = self.git("checkout", "--quiet", "--detach", previous).returncode == 0
+            restored = checked_out and self._packages(current, previous)
+        except (subprocess.TimeoutExpired, OSError):  # going back stalled too: said as failed, never left hanging
+            checked_out = self.git("rev-parse", "HEAD").stdout.strip() != current
+            restored = False
         if not restored:
             step = "packages" if checked_out else "checkout"
             record.update(status=FAILED, reason=reason, rollback_failed=step, failed_at=self.clock(), announced=False)
@@ -214,11 +243,21 @@ class Updater:
             self.save(record)
 
     def roll_back_after_crash(self) -> bool:
-        """For the Supervisor: a new version that crashed before it was ready is put back."""
+        """For the Supervisor: a new version that crashed before it was ready is put back, and one whose install
+        never finished."""
         record = self.state()
+        if record.get("status") == INSTALLING:
+            return self.roll_back(record, "the update stopped before it finished")
         if record.get("status") not in (VERIFYING, STARTED):
             return False
         return self.roll_back(record, "the new version crashed")
+
+    def roll_back_unfinished(self) -> bool:
+        """For the Supervisor's start: an install cut off part way (a stall, a crash, the power) is put back."""
+        record = self.state()
+        if record.get("status") != INSTALLING:
+            return False
+        return self.roll_back(record, "the update stopped before it finished")
 
     def missing_system_packages(self) -> list[str]:
         """Linux packages in this version's list (installer/apt-packages.txt) that the PC doesn't have. An update
@@ -244,12 +283,21 @@ class Updater:
         try:
             from systems import downloads
             new = downloads.reopen_for_new_extras()
-            short = downloads.space_short_gb(downloads.DownloadState()) if new else 0.0
+            state = downloads.DownloadState()
+            short = downloads.space_short_gb(state) if new else 0.0
+            # Named for what it is (2026-12-13: Heavy Coding's download was announced as "my new vision brain").
+            what = ("vision brain" if downloads.VISION_BRAIN in new
+                    else "heavy coding brain" if downloads.HEAVY_CODING in new else "downloads")
             if new and short <= 0:
                 downloads.start_in_background()
-            return {"new": new, "short_gb": short}
+            elif downloads.HEAVY_CODING in new and downloads.space_short_gb(
+                    state, leave_out={downloads.HEAVY_CODING}) <= 0:
+                # Only Heavy Coding's 22 GB doesn't fit: the rest go ahead, and it's the one said to need room.
+                downloads.resume_if_unfinished()
+                what = "heavy coding brain"
+            return {"new": new, "short_gb": short, "what": what}
         except Exception:
-            return {"new": [], "short_gb": 0.0}
+            return {"new": [], "short_gb": 0.0, "what": "downloads"}
 
     def mark_ready(self) -> str | None:
         """BMO reached "ready": confirm a verifying update, or report a switch-back once. The sentence to say."""
@@ -261,11 +309,12 @@ class Updater:
             self.save(record)
             line = f"I'm updated to version {spoken_version(tuple(record.get('to_version') or ()))}."
             added = self.new_downloads()
+            what = added.get("what") or "vision brain"
             if added["new"] and added["short_gb"] > 0:
-                line += (f" My new vision brain needs about {added['short_gb']:.0f} more gigabytes of free disk space. "
+                line += (f" My new {what} needs about {added['short_gb']:.0f} more gigabytes of free disk space. "
                          "Please free some space, and I'll try again.")
             elif added["new"]:
-                line += (" I'm also downloading my new vision brain in the background. It takes a while, and you can "
+                line += (f" I'm also downloading my new {what} in the background. It takes a while, and you can "
                          "use me meanwhile.")
             if missing:
                 line += (f" This version also needs {', '.join(missing)}, which I can't install myself. "

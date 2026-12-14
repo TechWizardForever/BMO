@@ -1271,6 +1271,14 @@ def run_supervised(command: list[str], *, standby: bool = False) -> int:
             service.set_standby_wake_status(False, f"{type(exc).__name__}: {exc}")
 
     try:
+        # An update cut off part way (a stall, a crash, the power: 2026-12-13) goes back to the version before.
+        from systems.updates import default_updater
+        if default_updater().roll_back_unfinished():
+            LOG.warning("An update stopped before it finished; went back to the previous version.")
+    except Exception:
+        LOG.exception("Could not check for an unfinished update")
+
+    try:
         # Installer plan I4: downloads that were started and not finished carry on after a reboot.
         from systems.downloads import resume_if_unfinished
         if resume_if_unfinished():

@@ -2,14 +2,16 @@
 it had been said with "Hey BMO" in front. Talking still works while it's open and leaves the box alone. After 15 seconds
 without a key the box hides (empty, or with words not sent yet); the words stay for the next key.
 
-Keys in the box: Enter sends, Esc hides it, Backspace / Delete, Left / Right / Home / End (Ctrl moves or deletes a word),
-Up / Down bring back what was sent before, Ctrl+V or Shift+Insert pastes, Ctrl+U clears what's left of the cursor.
+Keys in the box: Enter sends, Shift+Enter starts a new line, Esc hides it, Backspace / Delete, Left / Right / Home / End
+(Ctrl moves or deletes a word), Up / Down bring back what was sent before, Ctrl+V or Shift+Insert pastes (line breaks and
+indents kept, 2026-12-13: pasted code had lost its layout), Ctrl+U clears what's left of the cursor.
 With the box hidden, Esc and Backspace keep their old jobs (close BMO, stop his reply) and the brain-swap game keeps its
 keys; Backspace opens the box only when it holds words and BMO isn't answering.
 """
 from __future__ import annotations
 
 import time
+import unicodedata
 
 import pygame
 
@@ -55,7 +57,7 @@ class DropHint(Typed):
         return super().__new__(cls, "dropped a file")
 
 
-MAX_CHARS = 4000
+MAX_CHARS = 60000  # about a 1,500-line program (2026-12-13; it was 4,000, and a paste stopped there)
 HISTORY = 20
 _SEND = (pygame.K_RETURN, pygame.K_KP_ENTER)
 
@@ -76,6 +78,7 @@ class TypingBox:
         # Completions (2026-12-12): callable(text, history) -> the whole line it
         # likely becomes, or "". Set by BMO; none in tests unless given.
         self.suggester = None
+        self.notice = ""  # a word shown over the box until the next key: a paste too long to take
 
     def show(self):
         self.visible = True
@@ -113,12 +116,23 @@ class TypingBox:
             if key in _SEND:
                 return True  # opens it, words and all, without sending what you can't see yet
         self.last_key = self._clock()
-        if key in _SEND:
+        self.notice = ""
+        if key in _SEND and mod & pygame.KMOD_SHIFT:
+            self._insert("\n")
+        elif key in _SEND:
             self._send_text()
         elif key == pygame.K_ESCAPE:
             self.hide()
         elif paste:
-            self._insert(" ".join(str(self._clipboard() or "").split()))
+            text = str(self._clipboard() or "").replace("\r\n", "\n").replace("\r", "\n")
+            # Spaces of any kind stay spaces ("10 mm" with a non-breaking one lost it, 2026-12-13).
+            text = "".join(ch if ch in "\n\t" or ch.isprintable() else " " if unicodedata.category(ch) == "Zs" else ""
+                           for ch in text)
+            if len(self.text) + len(text) > MAX_CHARS:
+                # Not a cut-off half of it, sent without a word (2026-12-13).
+                self.notice = f"That's too long to paste: {len(text):,} characters, and the box takes {MAX_CHARS:,}."
+            else:
+                self._insert(text)
         elif key == pygame.K_BACKSPACE:
             start = self._word_left() if ctrl else max(0, self.cursor - 1)
             self._edit(self.text[:start] + self.text[self.cursor:], start)
@@ -134,9 +148,13 @@ class TypingBox:
         elif key == pygame.K_RIGHT:
             self.cursor = self._word_right() if ctrl else min(len(self.text), self.cursor + 1)
         elif key == pygame.K_HOME:
-            self.cursor = 0
+            # The line's start in a pasted program (Ctrl+Home: the very start), as Up and Down go by lines (2026-12-13).
+            self.cursor = 0 if ctrl else self.text.rfind("\n", 0, self.cursor) + 1
         elif key == pygame.K_END:
-            self.cursor = len(self.text)
+            end = self.text.find("\n", self.cursor)
+            self.cursor = len(self.text) if ctrl or end < 0 else end
+        elif key in (pygame.K_UP, pygame.K_DOWN) and "\n" in self.text:
+            self._line(-1 if key == pygame.K_UP else 1)  # a pasted program: up and down its lines, never swapped out
         elif key == pygame.K_UP:
             self._browse(-1)
         elif key == pygame.K_DOWN:
@@ -194,13 +212,32 @@ class TypingBox:
             return ""
 
     def _send_text(self):
-        message = " ".join(self.text.split())
-        if not message:
+        message = self.text if any(char in self.text for char in "\n\t") else " ".join(self.text.split())
+        if not message.strip():
             return
         self._send(message)
         if not self._history or self._history[-1] != message:
             self._history = (self._history + [message])[-HISTORY:]
         self._edit("", 0)
+
+    def _line(self, step):
+        """The cursor to the line above or below, as near its column as that line allows (2026-12-13: Up swapped a
+        pasted program for the last message, and typing then lost it)."""
+        start = self.text.rfind("\n", 0, self.cursor) + 1
+        column = self.cursor - start
+        if step < 0:
+            if start == 0:
+                return
+            end = start - 1
+            start = self.text.rfind("\n", 0, end) + 1
+        else:
+            end = self.text.find("\n", self.cursor)
+            if end < 0:
+                return
+            start = end + 1
+            end = self.text.find("\n", start)
+            end = len(self.text) if end < 0 else end
+        self.cursor = start + min(column, end - start)
 
     def _browse(self, step):
         """Up: the message sent before (again for older ones); Down: back toward what was being typed."""

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -19,7 +21,7 @@ def _sha256(path: Path) -> str:
 def _atomic_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+    with open(tmp, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as handle:
         handle.write(text)
         handle.flush()
         os.fsync(handle.fileno())
@@ -41,25 +43,22 @@ class FullBackupManager:
         "source-upgrade-backups",  # copies of older BMO code kept by updates
     }
 
-    @staticmethod
-    def _copy_ignore(directory: str, names: list[str]):
-        ignored = set()
-        # Runtime sockets/PIDs are not restorable state. Search indexes are
-        # rebuildable and may be WAL-backed while Bemo is running.
-        for name in names:
-            if name in {"runtime", "__pycache__", ".pytest_cache"}:
-                ignored.add(name)
-            if name in {"conversation.sqlite3", "conversation.sqlite3-wal", "conversation.sqlite3-shm"}:
-                ignored.add(name)
-            if name.startswith("index.sqlite3"):
-                ignored.add(name)
-        # Game libraries can be hundreds of gigabytes and are replaceable local
-        # content. Preserve Dolphin's user directory (memory cards, save states,
-        # controller mappings) and config, but don't silently turn a normal
-        # Bemo backup into a ROM/artwork/AppImage archive.
-        if Path(directory).name == "games":
-            ignored.update({"roms", "artwork", "bin"})
-        return ignored
+    def _data_copy_ignore(self, directory: str, names: list[str]):
+        top = self.data_root
+        here = Path(directory)
+        if here == top:
+            return self.REBUILT_OR_DOWNLOADED | {"runtime", "__pycache__", ".pytest_cache"}
+        if here == top / "memory":
+            return {"conversation.sqlite3", "conversation.sqlite3-wal", "conversation.sqlite3-shm"}
+        if here.parent == top / "projects" and "project.json" in names:
+            return {"index.sqlite3", "index.sqlite3-wal", "index.sqlite3-shm"}
+        if here == top / "games":
+            return {"roms", "artwork", "bin"}
+        if here == top / "models":
+            return {"gui"}
+        if here == top / "engine":
+            return {"saved-chats"}  # the brains' saved readings, 5 GB of them: made again as they read (2026-12-13)
+        return set()
 
     @staticmethod
     def _app_copy_ignore(directory: str, names: list[str]):
@@ -78,15 +77,18 @@ class FullBackupManager:
         return ignored
 
     def _write_manifest(self, root: Path) -> dict[str, str]:
+        manifest = root / "SHA256SUMS.txt"
         hashes: dict[str, str] = {}
+        lines = []
         for path in sorted(root.rglob("*")):
-            if path.is_file() and path.name != "SHA256SUMS.txt":
+            if path != manifest and path.is_file():
                 rel = path.relative_to(root).as_posix()
-                hashes[rel] = _sha256(path)
-        _atomic_text(
-            root / "SHA256SUMS.txt",
-            "".join(f"{digest}  {rel}\n" for rel, digest in hashes.items()),
-        )
+                digest = hashes[rel] = _sha256(path)
+                # Use sha256sum's escaped filename format for line breaks and backslashes.
+                escaped = rel.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+                marker = "\\" if escaped != rel else ""
+                lines.append(f"{marker}{digest}  {escaped}\n")
+        _atomic_text(manifest, "".join(lines))
         return hashes
 
     @staticmethod
@@ -101,12 +103,21 @@ class FullBackupManager:
             return {"ok": False, "reason": "missing-manifest"}
         hashes = {}
         try:
-            for line in manifest.read_text(encoding="utf-8").splitlines():
-                digest, rel = line.split("  ", 1)
+            content = manifest.read_bytes().decode("utf-8", errors="surrogateescape")
+            for line in content.removesuffix("\n").split("\n"):
+                line = line.removesuffix("\r")
+                escaped = line.startswith("\\")
+                digest, rel = line.removeprefix("\\").split("  ", 1)
+                if escaped:
+                    endings = {"n": "\n", "r": "\r", "\\": "\\"}
+                    rel = re.sub(r"\\([\\nr])|\\", lambda match: endings[match[1]], rel)
+                path = Path(rel)
+                if not rel or path.is_absolute() or ".." in path.parts or rel in hashes:
+                    raise ValueError("Invalid manifest path")
                 hashes[rel] = digest
-        except (OSError, ValueError):
+            return {"ok": FullBackupManager._verify(folder, hashes), "files": len(hashes)}
+        except (OSError, ValueError, KeyError):
             return {"ok": False, "reason": "invalid-manifest"}
-        return {"ok": FullBackupManager._verify(folder, hashes), "files": len(hashes)}
 
     @staticmethod
     def restore_data_to(folder: str | Path, destination: str | Path) -> dict:
@@ -163,31 +174,17 @@ class FullBackupManager:
             pass
         root.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-        final = root / f"bemo_{stamp}"
-        partial = root / f"bemo_{stamp}.partial"
-        shutil.rmtree(partial, ignore_errors=True)
-        partial.mkdir(parents=True, exist_ok=False)
+        partial = Path(tempfile.mkdtemp(prefix=f"bemo_{stamp}_", suffix=".partial", dir=root))
+        final = partial.with_suffix("")
 
         data_target = partial / "data"
-        top = self.data_root.resolve()
-
-        def ignore(directory, names):
-            ignored = self._copy_ignore(directory, names)
-            here = Path(directory).resolve()
-            if here == top:
-                ignored.update(name for name in names if name in self.REBUILT_OR_DOWNLOADED)
-            elif here == top / "models":
-                # The click-by-sight helper (2.6 GB, models/ since v1.28.27) is downloaded again; the trained
-                # "Hey BMO" wake word beside it (4 MB) is the owner's and is kept.
-                ignored.update(name for name in names if name == "gui")
-            return ignored
 
         if self.data_root.exists():
             shutil.copytree(
                 self.data_root,
                 data_target,
                 symlinks=False,
-                ignore=ignore,
+                ignore=self._data_copy_ignore,
                 dirs_exist_ok=True,
             )
         else:
@@ -218,7 +215,7 @@ class FullBackupManager:
             "tools/gui_vision/setup_gui_vision.sh.\n",
         )
         hashes = self._write_manifest(partial)
-        if not self._verify(partial, hashes):
+        if self.verify_folder(partial) != {"ok": True, "files": len(hashes)}:
             shutil.rmtree(partial, ignore_errors=True)
             return {"ok": False, "reason": "verification-failed"}
         os.replace(partial, final)

@@ -236,7 +236,7 @@ def main():
     assert config.MODEL_PROFILES["engineering"].get("engineering_tools") is True
     # On ik_llama.cpp the answers have more room: they had been cut off at 1024 and 4096 (2026-12-10).
     assert config.MODEL_PROFILES["normal"]["num_predict"] == (3072 if config.ENGINE_READY else 1024)
-    assert config.MODEL_PROFILES["coding"]["num_predict"] == (8192 if config.ENGINE_READY else 4096)
+    assert config.MODEL_PROFILES["coding"]["num_predict"] == (32768 if config.ENGINE_READY else 4096)  # two thirds of its room since 2026-12-13
     assert config.MODEL_PROFILES["engineering"]["num_predict"] == 12288  # no limits on Engineering (2026-11-15)
     assert config.MODEL_PROFILES["deep-vision"]["num_predict"] == 4096
     assert "Route by the action required, not just the topic" in config.MODEL_PROFILES["normal"]["system_prompt"]

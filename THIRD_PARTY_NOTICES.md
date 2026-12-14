@@ -10,6 +10,7 @@ name and look belong to them.
 |---|---|---|
 | Main, Engineering, Coding brains (Qwen3 30B-A3B, Qwen3-Coder 30B-A3B) | Alibaba Qwen, via Ollama | Apache-2.0 |
 | Emergency brain (Qwen3 4B) | Alibaba Qwen, via Ollama | Apache-2.0 |
+| Heavy Coding brain (Qwen3.6 35B-A3B, bartowski's Q4_K_M build; on PCs with 27 GiB of memory or more) | Alibaba Qwen, via Hugging Face (`bartowski/Qwen_Qwen3.6-35B-A3B-GGUF`) | Apache-2.0 |
 | Vision brain (Gemma 4 26B-A4B, Google's 4-bit build) | Google, via Hugging Face (`google/gemma-4-26B-A4B-it-qat-q4_0-gguf`) | Apache-2.0 |
 | BMO's engine (ik_llama.cpp, built on each PC) | ikawrakow/ik_llama.cpp on GitHub | MIT |
 | Ollama 0.40.5 | ollama/ollama on GitHub | MIT |

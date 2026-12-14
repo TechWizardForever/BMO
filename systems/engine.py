@@ -356,16 +356,41 @@ class Engine:
         if spec is None:
             raise EngineError(f"{model} doesn't run here")
         want = max(int(spec.get("ctx") or 0), int(ctx or 0), 2048)
+        if spec.get("max_ctx") and want > spec["max_ctx"]:
+            raise EngineUnavailable(f"{model} supports up to {spec['max_ctx']} tokens in this configuration.")
         with self.idle:
             self._wait_idle()
             current = self.loaded
             if current and current.model == model and current.ctx >= want and current.proc.poll() is None:
                 return current
+            previous = (self.loaded.model, self.loaded.ctx) if self.loaded and self.loaded.model != model else None
             if self.loaded:
                 self._unload_locked("another brain" if self.loaded.model != model else "more room")
             self._unload_ollama()
+            if spec.get("min_available_gib"):
+                from hardware import available_ram_gb
+                available = available_ram_gb()
+                required = spec["min_available_gib"]
+                if available < required:
+                    detail = f"{available:.1f} GiB is available" if available > 0 else "the RAM reading is unavailable"
+                    self._reload_after_refusal(previous)
+                    raise EngineUnavailable(f"Heavy Coding needs {required:g} GiB available before loading; {detail}.")
             self.loaded = self._start(model, spec, want)
             return self.loaded
+
+    def _reload_after_refusal(self, previous) -> None:
+        """The brain that was loaded comes back when the one asked for can't load (2026-12-13: a refused Heavy Coding
+        left no brain at all, and the next request waited for one). Its saved reading is put back as it loads."""
+        if not previous:
+            return
+        model, ctx = previous
+        spec = self.managed(model)
+        if spec is None:
+            return
+        try:
+            self.loaded = self._start(model, spec, ctx)
+        except Exception as exc:
+            LOG.warning("ENGINE couldn't load %s again after the refusal: %s", model, type(exc).__name__)
 
     def _start(self, model: str, spec: dict, ctx: int) -> _Loaded:
         files = self._files(model, spec)
@@ -487,7 +512,8 @@ class Engine:
     def _prune(self, model: str) -> None:
         """Only the newest few saved chats per brain are kept (they're BMO's own working files, 0.05 MB a token)."""
         try:
-            for path, _meta in self._saved(model)[self.saved_per_brain:]:
+            keep = int((self.models.get(model) or {}).get("saved_per_brain") or self.saved_per_brain)
+            for path, _meta in self._saved(model)[keep:]:
                 self._remove_saved(path)
         except OSError as exc:
             LOG.warning("ENGINE couldn't prune %s's saved chats: %s", model, type(exc).__name__)

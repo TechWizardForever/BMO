@@ -1,9 +1,11 @@
 """What a full backup carries (untouched-systems check, 2026-10-19)."""
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
@@ -43,6 +45,65 @@ class BackupContentsTests(unittest.TestCase):
                     "wake-samples/1.wav"):
             self.assertTrue((saved / rel).is_file(), rel)
         self.assertTrue(FullBackupManager.verify_folder(result["folder"]).get("ok"))
+
+    def test_in_workspace_reserved_names_are_preserved_and_verified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            data, usb = base / "data", base / "usb"
+            usb.mkdir()
+            paths = (
+                "projects/demo/project.json",
+                "projects/demo/index.sqlite3",
+                "projects/demo/workspace/runtime/settings.txt",
+                "projects/demo/workspace/games/bin/play",
+                "projects/demo/workspace/index.sqlite3.notes",
+                "projects/demo/workspace/memory/conversation.sqlite3",
+                "projects/demo/workspace/SHA256SUMS.txt",
+                "projects/demo/workspace/one\ntwo\rthree\\four.txt",
+                "runtime/ignore",
+                "games/bin/ignore",
+            )
+            for rel in paths:
+                file = data / rel
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text("original", encoding="utf-8")
+            manager = FullBackupManager(data_root=data, app_root=base / "app", removable_provider=lambda: [usb])
+            result = manager.create(memory_store=FakeMemory(), create_zip=False)
+            folder = Path(result["folder"])
+            restored = base / "restored"
+            self.assertTrue(manager.restore_data_to(folder, restored)["ok"])
+            for rel in paths:
+                with self.subTest(rel=rel):
+                    if "/workspace/" in rel:
+                        self.assertEqual((restored / rel).read_text(encoding="utf-8"), "original")
+                    elif not rel.endswith("/project.json"):
+                        self.assertFalse((restored / rel).exists())
+
+            (folder / "data" / paths[6]).write_text("changed", encoding="utf-8")
+            self.assertFalse(manager.verify_folder(folder)["ok"])
+            (folder / "SHA256SUMS.txt").write_text("", encoding="utf-8")
+            self.assertFalse(manager.restore_data_to(folder, base / "unverified")["ok"])
+            check = subprocess.run(
+                [sys.executable, str(ROOT / "restore_backup.py"), str(folder), "--verify-only"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(check.returncode, 2, check.stdout)
+
+    def test_two_backups_with_the_same_timestamp_keep_both_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            manager = FullBackupManager(
+                data_root=base / "data", app_root=base / "app", removable_provider=lambda: [base],
+            )
+            with mock.patch("systems.backup.datetime") as clock:
+                clock.now.return_value.strftime.return_value = "2026-12-13_120000"
+                first = manager.create(memory_store=FakeMemory(), create_zip=True)
+                second = manager.create(memory_store=FakeMemory(), create_zip=True)
+            self.assertNotEqual(first["folder"], second["folder"])
+            for result in (first, second):
+                self.assertTrue(result["ok"])
+                self.assertTrue(manager.verify_folder(result["folder"])["ok"])
+                self.assertTrue(Path(result["zip"]).is_file())
 
 
 

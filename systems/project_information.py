@@ -48,8 +48,10 @@ def _add_link(projects, slug, record):
                   "source_name": metadata.get("name") or target}
     links = project_links(projects, slug)
     for old in links:
-        if ({key: value for key, value in old.items() if key not in {"id", "saved_at", "source_name", "target_id"}}
-                == {key: value for key, value in record.items() if key not in {"source_name", "target_id"}}):
+        # Marked for hand-offs or not, it's the same reference (bug hunt 2026-12-13: a second copy was saved).
+        if ({key: value for key, value in old.items() if key not in {"id", "saved_at", "source_name", "target_id",
+                                                                       "handoff"}}
+                == {key: value for key, value in record.items() if key not in {"source_name", "target_id", "handoff"}}):
             return old
     new = {**record, "id": uuid4().hex, "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     _atomic_write_json(projects.project_dir(slug) / "links.json", [*links, new])
@@ -89,7 +91,12 @@ def _passage(path, heading):
     with path.open(encoding="utf-8", errors="replace") as handle:
         text = handle.read(524288)
     if heading:
-        headers = list(re.finditer(r"(?m)^(#{1,6})[ \t]+(.+?)[ \t]*$", text))
+        # A "## Calibration" inside a ``` or ~~~ example is not a heading (bug hunt 2026-12-13: a pin captured the
+        # example's 99 V instead of the section's 5 V).
+        fences = [(m.start(), m.end()) for m in re.finditer(r"(?ms)^[ \t]{0,3}(```|~~~).*?(?:^[ \t]{0,3}\1[^\n]*$|\Z)",
+                                                             text)]
+        headers = [m for m in re.finditer(r"(?m)^(#{1,6})[ \t]+(.+?)[ \t]*$", text)
+                   if not any(start < m.start() < end for start, end in fences)]
         for index, header in enumerate(headers):
             if header[2].strip(" #").casefold() == heading.casefold():
                 end = next((item.start() for item in headers[index + 1:] if len(item[1]) <= len(header[1])), len(text))
@@ -165,7 +172,9 @@ def suggested_mentions(projects, slug, name, alias=""):
     paths = set()
     for term in terms:
         for row in projects.search_project(term, slug=slug, limit=10):
-            normalized = re.sub(r"[^a-z0-9]+", " ", row["content"].casefold())
+            # Normalized the way the term was, so "rail α" matches (bug hunt 2026-12-13: an ASCII-only filter
+            # dropped every letter outside a-z).
+            normalized = " ".join(projects._fact_key(word) for word in row["content"].split() if projects._fact_key(word))
             if re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", normalized):
                 paths.add(row["path"])
     return sorted(paths)[:8]
@@ -274,7 +283,11 @@ def export_markdown(projects, store, slug, destination):
     if not projects._metadata_path(slug).is_file():
         raise FileNotFoundError("This project no longer exists.")
     metadata = projects._read_metadata(slug)
-    lines = [f"# {_line(metadata.get('name') or slug)}", "", f"Project ID: `{slug}`",
+    # The saved ID when there is one; older projects have none, and the folder name is said as that (bug hunt
+    # 2026-12-13: the slug was labeled as the ID).
+    identity = (f"Project ID: `{_line(metadata['project_id'])}`" if metadata.get("project_id")
+                else f"Project folder: `{_line(slug)}`")
+    lines = [f"# {_line(metadata.get('name') or slug)}", "", identity,
              f"Status: {_line(metadata.get('status') or 'active')}", ""]
     facts = projects.project_facts(slug, include_superseded=True)
     fields = ("units", "category", "status", "setup", "conditions", "created_at")

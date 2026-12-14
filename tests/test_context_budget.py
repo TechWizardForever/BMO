@@ -96,14 +96,20 @@ class ToolRoundTests(unittest.TestCase):
                         src.index("assistant_message, content, tool_calls = self._stream_chat_round("))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class LongChatTests(unittest.TestCase):
     """Where tidy-ups keep the chat in bounds (project mode, and chat mode on ik_llama.cpp) it gets all the room they
     allow (2026-12-10): capped at half the prompt, a long chat lost its oldest message from the front on every turn, so
     the brain read the whole chat again each time, and what it lost wasn't in the notes yet."""
+
+    def setUp(self):
+        # These are about how the chat is budgeted in the helper's 8,192-token room, which is half of Main's real one:
+        # the answer's own reserve (each brain's whole answer since 2026-12-13) is tested in test_coding_room.py.
+        from unittest import mock
+        from systems.chat import Chat
+        patcher = mock.patch.object(Chat, "_reply_reserve_tokens", lambda self: 1024)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def talk(self, exchanges):
         return [m for n in range(exchanges) for m in (
@@ -154,3 +160,7 @@ class LongChatTests(unittest.TestCase):
             c._prompt_ratios[c.active_profile_name] = 9.0  # never more than 4.5 a token, whatever was measured
             self.assertLessEqual(sum(len(t) for t in [m["content"] for m in c._ollama_messages("And next?")]),
                                  int(8192 * 4.5))
+
+
+if __name__ == "__main__":
+    unittest.main()

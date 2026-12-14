@@ -467,6 +467,34 @@ class Drawn(unittest.TestCase):
         self.assertNotIn('"Rename…"', source)
         self.assertNotIn('…", "', source)
 
+    def test_delete_shows_on_the_row_under_the_pointer(self):
+        # 2026-12-13: the owner wanted to delete a project with a click, without typing or saying it.
+        for size in ((640, 480), (1024, 768)):
+            r, app = self.renderer(size, {"slug": "p1", "mode": "talk", "page": self.page()}, projects=3)
+            r.render()
+            self.assertFalse(any(action[1:2] == ("delete",) for _rect, action in r._click_targets))  # not on every row
+            rows = {action[1]: rect for rect, action in r._click_targets if action[0] == "open"}
+            for slug in ("p0", "p1"):  # the open one too
+                r.pointer = rows[slug].center
+                r.render()
+                deletes = [rect for rect, action in r._click_targets if action == ("project_action", "delete", slug)]
+                self.assertEqual(len(deletes), 1, (size, slug))
+                self.assertTrue(rows[slug].contains(deletes[0]), (size, slug))
+                self.assertEqual(r.click_target(deletes[0].center), ("project_action", "delete", slug))
+                self.assertEqual(r.click_target(rows[slug].topleft), ("open", slug))  # the rest of the row opens it
+                self.assertEqual(sum(action[1:2] == ("delete",) for _rect, action in r._click_targets), 1)
+
+    def test_the_window_keeps_the_pointer_for_it(self):
+        import app as app_module
+        a = app_module.App.__new__(app_module.App)
+        a._pointer, a.chat = None, None
+        a.viewport_rect = pygame.Rect(40, 20, 640, 480)
+        a.face_renderer = types.SimpleNamespace(pointer=None, game_keys=lambda: (), handle_event=lambda e: None)
+        a.on_event(pygame.event.Event(pygame.MOUSEMOTION, pos=(100, 70), rel=(1, 1), buttons=(0, 0, 0)))
+        self.assertEqual(a.face_renderer.pointer, (60, 50))  # where BMO draws, not the window
+        a.on_event(pygame.event.Event(pygame.WINDOWLEAVE))
+        self.assertIsNone(a.face_renderer.pointer)
+
 
 if __name__ == "__main__":
     unittest.main()

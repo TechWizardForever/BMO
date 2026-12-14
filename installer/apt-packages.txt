@@ -9,3 +9,7 @@ nvme-cli pciutils usbutils software-properties-common x11-xserver-utils dbus-x11
 openscad
 # BMO's own engine (ik_llama.cpp), built on each PC for its processor (2026-12-12, systems/vision_upgrade.py)
 cmake build-essential
+# The coding brains' app check: a hidden screen and Tkinter, to press an app's buttons (2026-12-13)
+xvfb python3-tk
+# The project screen's boxes: Delete, Rename, Export, Save fact, Log test (2026-12-13)
+zenity

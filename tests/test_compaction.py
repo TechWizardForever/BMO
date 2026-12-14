@@ -52,8 +52,11 @@ class Pieces(unittest.TestCase):
         self.assertTrue(asked.endswith("\n\nNotes so far:\n(none yet)\n\nOldest part of the chat:\nYou: hi"))
 
     def test_tidying_old_code(self):
-        self.assertEqual(compaction.tidy_text("Here it is.\n" + CODE + "\nDone."),
+        # "Saved in the project" only when it's checked to be (2026-12-13).
+        self.assertEqual(compaction.tidy_text("Here it is.\n" + CODE + "\nDone.", saved=lambda name, code: True),
                          "Here it is.\n[the code for cutlist.py was shown here; it's saved in the project]\nDone.")
+        self.assertEqual(compaction.tidy_text("Here it is.\n" + CODE + "\nDone."),
+                         "Here it is.\n[the code for cutlist.py was shown here]\nDone.")
         self.assertEqual(compaction.tidy_text("```\n" + "x\n" * 30 + "```"), "[30 lines of code were shown here]")
         small = "Try `ls`:\n```\nls -l\n```"
         self.assertEqual(compaction.tidy_text(small), small)  # a little code stays
@@ -314,6 +317,41 @@ class InProjectMode(unittest.TestCase):
             with self.assertRaises(compaction.UnverifiedNotes):
                 c._fold([], threading.Event(), evidence="Setpoint 58.4 degrees")
 
+    def test_a_fold_sends_its_tools_as_a_turn_does(self):
+        # 2026-12-13: sent raw, a tool's "minimum" made the tools differ from the turn's (the ollama library leaves it
+        # out), so the brain read the whole chat again for every tidy-up: 10 minutes on Heavy Coding.
+        from ollama._client import _copy_tools
+        c = self.c
+        del c._fold
+        tools = [{"type": "function", "function": {"name": "find_files", "description": "Find files.", "parameters": {
+            "type": "object", "required": ["query"], "properties": {
+                "query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}}}}]
+        response = mock.MagicMock(status=200)
+        response.__iter__.side_effect = lambda: iter([b'{"message":{"content":"notes"}}', b'{"done":true}'])
+        with mock.patch("systems.chat.http.client.HTTPConnection") as connection:
+            connection.return_value.getresponse.return_value = response
+            c._fold([], threading.Event(), tools=tools)
+            sent = json.loads(connection.return_value.request.call_args.kwargs["body"])
+        self.assertEqual(sent["tools"], [t.model_dump(exclude_none=True) for t in _copy_tools(tools)])
+        self.assertNotIn("minimum", json.dumps(sent["tools"]))
+
+    def test_a_fold_with_one_unbacked_line_keeps_the_rest(self):
+        # 2026-12-13: one made-up count refused the whole fold, and the chat was folded again ten messages at a time.
+        c = self.c
+        del c._fold
+        notes = ("Goal and where it stands\nBracket 1: plate 4.5 mm, M3 bolts.\nBracket 2: plate 8.5 mm, M4 bolts.\n"
+                 "Stud spacing 16 inches.\n62 steps so far.")
+        response = mock.MagicMock(status=200)
+        response.__iter__.side_effect = lambda: iter([
+            json.dumps({"message": {"content": notes}}).encode(), b'{"done":true,"done_reason":"stop"}'])
+        evidence = ("Bracket 1: plate 4.5 mm with M3 bolts. Bracket 2: plate 8.5 mm with M4 bolts. "
+                    "The stud spacing is 16 inches.")
+        with mock.patch("systems.chat.http.client.HTTPConnection") as connection:
+            connection.return_value.getresponse.return_value = response
+            kept = c._fold([], threading.Event(), evidence=evidence)
+        self.assertIn("Bracket 2: plate 8.5 mm, M4 bolts.", kept)
+        self.assertNotIn("62 steps", kept)
+
     def test_cached_fold_checks_for_a_gap_after_row_200(self):
         c = self.c
         c.chat_history_ids = list(range(1, 201)) + [202]
@@ -396,6 +434,26 @@ class InProjectMode(unittest.TestCase):
         self.assertEqual(c._compact("garage-shelf", threading.Event()), "tidied")
         self.assertEqual(c.folds, [])
         self.assertIn("[the code for cutlist.py was shown here", c.chat_history[1]["content"])
+
+    def test_tidy_ups_never_touch_the_projects_files(self):
+        # The owner's rule (2026-12-13): a tidy-up changes only BMO's chat and its notes, never a saved program.
+        c = self.c
+        pm = c.project_manager
+        workspace = pm._workspace("garage-shelf")
+        programs = {"cutlist.py": CODE * 3, "src/app.py": "print('app')\n"}
+        for name, text in programs.items():
+            (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+            (workspace / name).write_text(text)
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in workspace.rglob("*") if p.is_file()}
+        for n in range(4):
+            c._record_message("user", f"write part {n}")
+            c._record_message("assistant", "File: cutlist.py\n" + CODE * 3)
+        c._record_message("user", "thanks")
+        self.assertEqual(c._compact("garage-shelf", threading.Event()), "tidied")
+        self.talk(10)
+        self.assertEqual(c._compact("garage-shelf", threading.Event()), "folded")
+        after = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in workspace.rglob("*") if p.is_file()}
+        self.assertEqual(after, before)  # every file still there, byte for byte, not even rewritten
 
     def test_it_stops_when_the_owner_talks(self):
         c = self.c
@@ -808,19 +866,21 @@ class TokenLimit(unittest.TestCase):
 
     def test_each_brains_limit_is_where_it_writes_a_third_slower(self):
         # Measured 2026-12-10 for each brain on ik_llama.cpp; every limit leaves room for its longest answer.
-        rooms = {"normal": 16384 - 3072, "coding": 24576 - 8192, "engineering": 32768 - 12288,
-                 "emergency": 16384 - 2048, "deep-vision": 16384 - 4096}
+        rooms = {"normal": 16384 - 3072, "coding": 49152 - 32768, "engineering": 32768 - 12288,
+                 "emergency": 16384 - 2048, "deep-vision": 16384 - 4096, "heavy-coding": 92160 - 61440}
         self.assertEqual(set(config.COMPACT_TOKENS_BY_BRAIN), set(config.MODEL_PROFILES))
         for profile, limit in config.COMPACT_TOKENS_BY_BRAIN.items():
             self.assertLessEqual(limit, rooms[profile], profile)
             self.assertGreater(limit, config.COLD_READ_MINUTE_TOKENS, profile)  # a tidied chat has room to work
-        # Where each curve flattens, still about 10 tokens a second here (the owner's call, 2026-12-10).
-        self.assertEqual(config.COMPACT_TOKENS_BY_BRAIN, {"normal": 12000, "coding": 8500, "engineering": 9500,
-                                                          "emergency": 8500, "deep-vision": 11500})
-        self.assertLess(config.COMPACT_TOKENS_BY_BRAIN["coding"], config.COMPACT_TOKENS_BY_BRAIN["normal"])
+        # Where each curve flattens, still about 10 tokens a second here (the owner's call, 2026-12-10); the coding
+        # brains at a quarter (Fast) or a third (Heavy) of their room (the owner's rule, 2026-12-13).
+        coding = {"coding": 12288, "heavy-coding": 30720} if config.ENGINE_READY else {"coding": 8500}
+        coding = {k: v for k, v in coding.items() if k in config.MODEL_PROFILES}
+        self.assertEqual(config.COMPACT_TOKENS_BY_BRAIN, {"normal": 12000, "engineering": 9500,
+                                                          "emergency": 8500, "deep-vision": 11500, **coding})
         if config.ENGINE_READY and not os.environ.get("BEMO_COMPACT_TOKENS"):
             self.assertEqual(config.COMPACT_TOKENS, 12000)
-            self.assertEqual(config.compact_tokens_for("coding"), 8500)
+            self.assertEqual(config.compact_tokens_for("coding"), 12288)
         # On Ollama, one limit from Main's curve there.
         a, b = config.OLLAMA_SPEED_CURVE
         fresh = a + b * config.COMPACT_FRESH_TOKENS
@@ -951,6 +1011,7 @@ class ProjectReplyHistory(unittest.TestCase):
     def test_saved_code_becomes_a_pointer_immediately_and_after_reopen(self):
         c = self.c
         answer = "Here it is.\n" + CODE + "\nAnd an unnamed one:\n```python\n" + "x = 1\n" * 20 + "```"
+        c.project_manager.write_workspace_file("cutlist.py", "".join(f"line_{n} = {n}\n" for n in range(20)))
         c._record_message("user", "write the cut list")
         c._record_message("assistant", answer)
         brain = c.chat_history[-1]["content"]

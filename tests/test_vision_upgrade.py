@@ -143,6 +143,7 @@ class Upgrade(unittest.TestCase):
         state.save()
         with mock.patch.dict(downloads.EXTRA_INSTALLED, {downloads.MEMO_HEARING: lambda: True,
                                                          downloads.VISION_BRAIN: lambda: False,
+                                                         downloads.HEAVY_CODING: lambda: True,
                                                          downloads.ENGINE: lambda: False}):
             self.assertEqual(downloads.reopen_for_new_extras(state), ["vision-brain", "engine"])
         self.assertFalse(state.finished())
@@ -156,7 +157,7 @@ class Upgrade(unittest.TestCase):
         with mock.patch.object(downloads, "reopen_for_new_extras", return_value=["vision-brain"]), \
                 mock.patch.object(downloads, "space_short_gb", return_value=0.0), \
                 mock.patch.object(downloads, "start_in_background", return_value=True) as start:
-            self.assertEqual(updater.new_downloads(), {"new": ["vision-brain"], "short_gb": 0.0})
+            self.assertEqual(updater.new_downloads(), {"new": ["vision-brain"], "short_gb": 0.0, "what": "vision brain"})
         start.assert_called_once()
         with mock.patch.object(downloads, "reopen_for_new_extras", return_value=["vision-brain"]), \
                 mock.patch.object(downloads, "space_short_gb", return_value=6.2), \
@@ -215,6 +216,55 @@ class Upgrade(unittest.TestCase):
                 mock.patch.object(vu, "engine_answering", return_value=False):
             self.assertEqual(vu.switch_vision(lambda: False, client, post=mock.Mock()), "nothing")
         client.delete.assert_not_called()
+
+    # --- Heavy Coding's brain (2026-12-13)
+
+    def test_heavy_coding_downloads_only_where_it_can_run(self):
+        self.assertTrue(vu.heavy_coding_wanted(28.2))  # this PC
+        self.assertFalse(vu.heavy_coding_wanted(15.5))  # a 16 GB PC never gets it
+        state = downloads.DownloadState(self.tmp / "downloads.json")
+        state.data.update(finished_at=1.0, models={"qwen3-main:30b": {"status": "done"}})
+        state.save()
+        installed = {alias: (lambda: True) for alias in downloads.EXTRA_INSTALLED}
+        installed[downloads.HEAVY_CODING] = lambda: False
+        with mock.patch.dict(downloads.EXTRA_INSTALLED, installed):
+            with mock.patch.object(vu, "heavy_coding_wanted", return_value=False):
+                self.assertEqual(downloads.reopen_for_new_extras(state), [])
+                self.assertNotIn("heavy-coding", downloads.wanted_extras())
+                self.assertNotIn("heavy-coding", [s.alias for s in downloads.everything()])
+            with mock.patch.object(vu, "heavy_coding_wanted", return_value=True):
+                self.assertEqual(downloads.reopen_for_new_extras(state), ["heavy-coding"])
+                self.assertIn("heavy-coding", downloads.wanted_extras())
+        self.assertEqual(downloads.spoken("heavy-coding"), "heavy coding brain")
+        self.assertEqual(downloads._where("heavy-coding"), config.ENGINE_ROOT)
+
+    def test_heavy_coding_installs_checked_and_counts_as_installed(self):
+        body = os.urandom(7000)
+        dest = self.tmp / "engines" / "models" / "q" / "heavy.gguf"
+        with mock.patch.object(config, "HEAVY_CODING_FILE", dest, create=True), \
+                mock.patch.object(vu, "HEAVY_SIZE", len(body)), \
+                mock.patch.object(vu, "HEAVY_SHA", hashlib.sha256(body).hexdigest()), \
+                mock.patch.object(vu, "HEAVY_URL", self.serve({"heavy.gguf": body}) + "heavy.gguf"):
+            self.assertFalse(vu.heavy_coding_installed())
+            vu.install_heavy_coding()
+            self.assertTrue(vu.heavy_coding_installed())
+            self.assertEqual(dest.read_bytes(), body)
+            dest.with_name("heavy.gguf.checked").unlink()  # here already, never checked (this PC's own download)
+            self.assertFalse(vu.heavy_coding_installed())
+            asked = len(Files.ranges)
+            vu.install_heavy_coding()  # checked, not downloaded again
+            self.assertTrue(vu.heavy_coding_installed())
+            self.assertEqual(len(Files.ranges), asked)
+            dest.write_bytes(body[:-1] + bytes([body[-1] ^ 0xFF]))  # damaged (always a different last byte)
+            self.assertFalse(vu.heavy_coding_installed() and vu._sha256(dest) == vu.HEAVY_SHA)
+
+    def test_the_service_restarts_once_for_a_new_brain_too(self):
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+        with mock.patch.object(vu, "engine_installed", return_value=True), \
+                mock.patch.object(vu, "engine_answering", return_value=True):
+            self.assertFalse(vu.restart_for_engine(lambda: False, run=run))  # nothing new: no restart
+            self.assertTrue(vu.restart_for_engine(lambda: False, run=run, new_brain=True))
+            self.assertFalse(vu.restart_for_engine(lambda: True, run=run, new_brain=True))  # never while he's awake
 
     def test_the_service_restarts_for_the_engine_only_while_he_sleeps(self):
         run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))

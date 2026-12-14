@@ -20,14 +20,22 @@ MAX_BYTES = 1_000_000
 _WRITE_LOCK = threading.Lock()  # a turn and its follow-up plan check can finish on different threads
 
 BRAIN_NAMES = {"normal": "Main", "coding": "Coding", "engineering": "Engineering", "deep-vision": "Deep Vision",
-               "fast-vision": "Vision", "emergency": "Emergency"}
+               "fast-vision": "Vision", "emergency": "Emergency", "heavy-coding": "Heavy Coding"}
 
 
-def first_sentence(text: str, limit: int) -> str:
-    """The start of a request or answer, cut at the first sentence or `limit` characters, whichever comes first."""
+def first_sentence(text: str, limit: int, min_words: int = 1) -> str:
+    """The start of a request or answer, cut at the first sentence or `limit` characters, whichever comes first.
+    Sentences are taken until there are `min_words` words: a request "Okay. Write a snake game." was kept as "Okay."
+    (2026-12-13), so requests take 3."""
     text = " ".join(str(text or "").split())
-    found = re.match(r"(.+?[.!?])(?:\s|$)", text)
-    text = found.group(1) if found else text
+    taken = ""
+    for found in re.finditer(r"(.+?[.!?])(?:\s|$)", text):
+        taken = text[:found.end(1)]
+        if len(taken.split()) >= min_words:
+            break
+    else:
+        taken = text if len(taken.split()) < min_words else taken  # short all the way through: all of it
+    text = taken
     return text if len(text) <= limit else text[:limit - 3].rsplit(" ", 1)[0] + "..."
 
 
@@ -37,7 +45,8 @@ def tool_worked(output) -> bool:
     if re.match(r"^(?:tool error|not done|not run|error|unknown|unsupported|no active project|no current|"
                 r"refuse|refused|refusing|failed|could not|couldn't)\b", text):
         return False
-    return '"ok": false' not in text and "'ok': false" not in text
+    # Only a tool's own result says "ok": false; a file it read may say it too (2026-12-13).
+    return not (text.startswith("{") and ('"ok": false' in text or "'ok': false" in text))
 
 
 def check_result(output) -> bool | None:
@@ -59,9 +68,14 @@ class WorkLog:
             with self.path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(entry, sort_keys=True) + "\n")
             if self.path.stat().st_size > MAX_BYTES:
-                kept = self.recent(KEEP)
+                lines = [json.dumps(e, sort_keys=True) + "\n" for e in self.recent(KEEP)]
+                # Under three quarters of the limit, however long the entries: with big ones it stayed over, and the
+                # whole file was written again every turn (2026-12-13).
+                size = sum(len(line.encode("utf-8")) for line in lines)
+                while len(lines) > 1 and size > MAX_BYTES * 3 // 4:
+                    size -= len(lines.pop(0).encode("utf-8"))
                 tmp = self.path.with_name(FILE_NAME + ".tmp")
-                tmp.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in kept), encoding="utf-8")
+                tmp.write_text("".join(lines), encoding="utf-8")
                 tmp.replace(self.path)
 
     def recent(self, count: int = 5) -> list[dict]:
@@ -97,25 +111,30 @@ class WorkLog:
 
 
 def entry(*, at: datetime, brains: list[str], asked: str, answer: str, tools: list[dict], files: list[str],
-          checks: list[dict], outcome: str, step: int | None = None, goal: str = "") -> dict:
-    """One turn. `step` and `goal` say which plan step it worked on (workbench W3), when it was one."""
+          checks: list[dict], outcome: str, step: int | None = None, goal: str = "", step_text: str = "") -> dict:
+    """One turn. `step`, `goal` and `step_text` say which plan step it worked on (workbench W3), when it was one."""
     distinct = []
     for brain in brains:
         if brain and brain not in distinct:
             distinct.append(brain)
-    item = {"at": at.isoformat(timespec="seconds"), "brains": distinct, "asked": first_sentence(asked, 120),
+    item = {"at": at.isoformat(timespec="seconds"), "brains": distinct, "asked": first_sentence(asked, 120, 3),
             "answer": first_sentence(answer, 160), "tools": tools[:30], "files": sorted(set(files))[:20],
             "checks": checks[:10], "outcome": outcome}
     if step is not None:
         item.update(step=int(step), goal=str(goal)[:80])
+        if step_text:
+            item["step_text"] = str(step_text)[:120]
     return item
 
 
-def step_files(entries: list[dict], step: int, goal: str) -> list[str]:
-    """The files written while working on a plan's step before, newest last."""
+def step_files(entries: list[dict], step: int, goal: str, text: str = "") -> list[str]:
+    """The files written while working on a plan's step before, newest last. The step's words must match too, when
+    both are known: a new plan with the same goal was given the old plan's step-1 files (2026-12-13). Entries from
+    before then don't have them, and match on the number and goal as they did."""
     found = []
     for item in entries:
-        if item.get("step") == step and item.get("goal") == str(goal)[:80]:
+        if (item.get("step") == step and item.get("goal") == str(goal)[:80]
+                and not (text and item.get("step_text") and item["step_text"] != str(text)[:120])):
             for name in item.get("files") or []:
                 if name in found:
                     found.remove(name)
@@ -151,7 +170,7 @@ def describe(item: dict, now: datetime) -> str:
     brains = " then ".join(BRAIN_NAMES.get(b, str(b).replace("-", " ").title()) for b in item.get("brains") or []) or "I"
     when = _when(item.get("at", ""), now)
     asked = item.get("asked") or ""
-    about = f", for \"{first_sentence(asked, 70).rstrip('.!?')}\"," if asked else ""
+    about = f", for \"{first_sentence(asked, 70, 3).rstrip('.!?')}\"," if asked else ""
     if item.get("outcome") == "error":
         did = "ran into a problem and stopped"
     elif item.get("outcome") == "stopped":

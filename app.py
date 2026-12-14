@@ -29,9 +29,24 @@ def _clipboard_text():
     try:
         if not pygame.scrap.get_init():
             pygame.scrap.init()
-        raw = pygame.scrap.get(pygame.SCRAP_TEXT)
-    except Exception:
+        # The text editor offers only "text/plain;charset=utf-8", and asking for plain "text/plain" got nothing
+        # (voice test 2026-12-13: Ctrl+V did nothing).
+        kinds = [pygame.SCRAP_TEXT, "text/plain;charset=utf-8", "UTF8_STRING", "STRING", "TEXT"]
+        try:
+            kinds.extend(kind for kind in pygame.scrap.get_types()
+                         if isinstance(kind, str) and kind.startswith("text/") and kind not in kinds)
+        except pygame.error:
+            pass
+    except pygame.error:
         return ""
+    raw = None
+    for kind in kinds:
+        try:
+            raw = pygame.scrap.get(kind)
+        except pygame.error:
+            continue
+        if raw:
+            break
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8", "replace")
     return str(raw or "").replace("\x00", "")
@@ -242,6 +257,12 @@ class App:
     def on_event(self, event):
         if event.type == pygame.MOUSEMOTION and self._pointer is not None:
             self._pointer.moved()
+        if event.type == pygame.MOUSEMOTION and self.face_renderer is not None:
+            viewport = getattr(self, "viewport_rect", None)
+            left, top = (viewport.left, viewport.top) if viewport is not None else (0, 0)
+            self.face_renderer.pointer = (event.pos[0] - left, event.pos[1] - top)  # a project's Delete shows under it
+        elif event.type == pygame.WINDOWLEAVE and self.face_renderer is not None:
+            self.face_renderer.pointer = None
         if self.chat and event.type in (
             pygame.KEYDOWN,
             pygame.KEYUP,
