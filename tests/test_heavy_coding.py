@@ -31,13 +31,13 @@ class HeavyCoding(unittest.TestCase):
     @unittest.skipUnless(HEAVY, "Heavy Coding GGUF unavailable")
     def test_room_and_a_whole_answer_always_fits(self):
         heavy, fast = config.MODEL_PROFILES["heavy-coding"], config.MODEL_PROFILES["coding"]
-        self.assertEqual((heavy["num_ctx"], heavy["num_predict"], heavy["reply_reserve"]), (92160, 61440, 61440))
+        self.assertEqual((heavy["num_ctx"], heavy["num_predict"], heavy["reply_reserve"]), (66000, 35280, 35280))
         self.assertEqual(heavy["temperature"], 0.6)  # 0 can loop while thinking
         self.assertEqual(fast["reply_reserve"], fast["num_predict"])
         spec = config.ENGINE_MODELS[heavy["model"]]
-        self.assertEqual((spec["ctx"], spec["max_ctx"]), (92160, 92160))
-        # Tidied after a job past 28,672 tokens (beside its answer's two thirds), its tidy-up written without thinking, which the
-        # engine passes on (a forced "request" would override it).
+        self.assertEqual((spec["ctx"], spec["max_ctx"]), (66000, 66000))
+        self.assertEqual(spec["min_available_gib"], 22.0)
+        # The compaction point stays fixed. The engine honors the request to tidy without thinking.
         self.assertEqual(config.compact_tokens_for("heavy-coding"), 30720)
         self.assertTrue(heavy["tidy_without_thinking"])
         self.assertNotIn("request", spec)
@@ -45,18 +45,14 @@ class HeavyCoding(unittest.TestCase):
         self.assertEqual(to_openai_body({"messages": [], "think": False}, {}, spec.get("request"))
                          ["chat_template_kwargs"], {"enable_thinking": False})
 
-    def test_the_coding_brains_rule_thirds(self):
-        # The owner's rule (2026-12-13): the room, two thirds of it for an answer, the tidy point at a quarter (Fast)
-        # or a third (Heavy).
+    def test_fast_coding_keeps_its_proportional_budgets(self):
         if not config.ENGINE_READY:
             self.skipTest("no engine on this computer")
-        for name, share in (("coding", 4), ("heavy-coding", 3)):
-            if name not in config.MODEL_PROFILES:
-                continue
-            room = config.MODEL_PROFILES[name]["num_ctx"]
-            self.assertEqual(config.MODEL_PROFILES[name]["num_predict"], room * 2 // 3, name)
-            self.assertEqual(config.MODEL_PROFILES[name]["reply_reserve"], room * 2 // 3, name)
-            self.assertEqual(config.compact_tokens_for(name), room // share, name)
+        fast = config.MODEL_PROFILES["coding"]
+        room = fast["num_ctx"]
+        self.assertEqual(fast["num_predict"], room * 2 // 3)
+        self.assertEqual(fast["reply_reserve"], room * 2 // 3)
+        self.assertEqual(config.compact_tokens_for("coding"), room // 4)
 
     def test_only_fast_coding_is_told_to_work_quickly(self):
         self.assertTrue(config.MODEL_PROFILES["coding"]["system_prompt"].endswith(config.FAST_CODING_FOCUS))
@@ -71,16 +67,16 @@ class HeavyCoding(unittest.TestCase):
         for wm_class in ("google-chrome.Google-chrome", "firefox.Firefox", "celluloid.Celluloid", "vlc.vlc"):
             self.assertFalse(coding_memory.never_close(wm_class), wm_class)
 
-    def test_the_fewest_biggest_apps_and_the_question(self):
+    def test_the_smallest_sufficient_app_and_the_question(self):
         apps = [("Google Chrome", 3_800_000_000, 1, ["a"]), ("Firefox", 1_200_000_000, 2, ["b"]),
                 ("Vlc", 300_000_000, 3, ["c"])]
         self.assertEqual([a[0] for a in coding_memory.pick(apps, 2 * GB)], ["Google Chrome"])
+        self.assertEqual([a[0] for a in coding_memory.pick(apps, GB)], ["Firefox"])
         self.assertEqual([a[0] for a in coding_memory.pick(apps, 4.5 * GB)], ["Google Chrome", "Firefox"])
         self.assertEqual(coding_memory.pick(apps, 10 * GB), [])  # even all of them wouldn't do: none are offered
-        self.assertEqual(coding_memory.question(apps[:1]), "Heavy Coding needs more memory. Google Chrome is using "
-                         "3.8 GB. Close it? Say Hey BMO, yes, or just say no.")
-        self.assertEqual(coding_memory.question(apps[:2]), "Heavy Coding needs more memory. Google Chrome and Firefox "
-                         "are using 5.0 GB. Close them? Say Hey BMO, yes, or just say no.")
+        self.assertEqual(coding_memory.question(apps[:1], coding_memory.GIB),
+                         "Heavy Coding needs about 1.0 gigabytes more available memory. Google Chrome is using "
+                         "about 3.5 gigabytes. Close it? Say Hey BMO, yes, or just say no.")
 
     @patch("systems.coding_memory._bytes", side_effect=lambda procs: 3 * GB)
     @patch("systems.coding_memory._family", side_effect=lambda pid: [pid])
@@ -174,7 +170,8 @@ class HeavyCoding(unittest.TestCase):
         with patch.dict(config.ENGINE_MODELS, {"heavy-test": {"min_available_gib": 24}}):
             ok, said = chat._finish_heavy_switch(target, False, False)
             self.assertFalse(ok)
-            self.assertEqual(said, "Heavy Coding needs about 24 gigabytes free to load, and 21.0 are free right now.")
+            self.assertEqual(said, "Heavy Coding needs about 24 gigabytes free to load, and 21.0 were available "
+                                   "after unloading the previous brain. That's about 3.0 gigabytes short.")
             room.assert_not_called()
             self.assertTrue(chat._finish_heavy_switch(target, False, True)[0])
             self.assertEqual(room.call_args.args[0], 24.0)

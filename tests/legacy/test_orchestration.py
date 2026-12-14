@@ -97,6 +97,7 @@ class BaseHarness(ChatUnderTest):
     def _set_live_assistant_text(self,content):pass
     def speak(self,*args,**kw):pass
     def _coding_spoken_text(self,text):return 'Coding done.'
+    def _finish_coding_verification(self,q):return '', ''
     def _return_to_main_after_specialist(self,name):pass
     def _attach_screenshot_for_vision(self,user_input):return None  # v1.28.57 (tested in test_ready_and_vision)
     def _switch_profile(self,profile,**kw):

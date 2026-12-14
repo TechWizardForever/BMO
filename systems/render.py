@@ -979,7 +979,7 @@ class FaceRenderer:
         dx, dy = int(math.sin(now / 37.0) * 3), int(math.cos(now / 53.0) * 2)
         left, right, top = int(w * 0.07) + dx, int(w * 0.93) + dx, int(h * 0.05) + dy
 
-        title = title_font.render("BMO SETUP", True, (108, 245, 206))
+        title = title_font.render(setup.get("title") or "BMO SETUP", True, (108, 245, 206))
         screen.blit(title, (left, top))
         overall = float(setup.get("overall") or 0.0)
         percent = title_font.render(f"{int(overall * 100)}%", True, (108, 245, 206))
@@ -991,6 +991,7 @@ class FaceRenderer:
 
         rows = setup.get("rows") or []
         rows_top, rows_bottom = bar.bottom + int(h * 0.03), int(h * 0.79)
+        updating = setup.get("title") == "BMO UPDATE"
         row_h = min(int(h * 0.05), max(12, (rows_bottom - rows_top) // max(1, len(rows))))
         mini_left, mini_right = left + int((right - left) * 0.47), left + int((right - left) * 0.70)
         for i, row in enumerate(rows):
@@ -1002,7 +1003,7 @@ class FaceRenderer:
             label = row_font.render(str(row.get("label", "")), True, color)
             screen.blit(label, (icon.right + int(row_h * 0.5), y + (row_h - label.get_height()) // 2))
             progress = row.get("progress")
-            if status == "running":
+            if status == "running" and not updating:
                 track = pygame.Rect(mini_left, y + int(row_h * 0.3), mini_right - mini_left, max(4, int(row_h * 0.4)))
                 pygame.draw.rect(screen, (10, 44, 20), track)
                 if progress is None:  # no real number to show: a block slides along
@@ -1012,7 +1013,13 @@ class FaceRenderer:
                 else:
                     pygame.draw.rect(screen, (55, 220, 174),
                                      pygame.Rect(track.left, track.top, int(track.width * progress), track.height))
-            detail = small_font.render(str(row.get("detail") or ""), True, color)
+            detail_text = str(row.get("detail") or "")
+            if updating:
+                status_text = {"running": "In progress", "pending": "Waiting"}.get(status, status.capitalize())
+                detail_text = detail_text or status_text
+                detail_width = max(1, right - (label.get_width() + icon.right + row_h))
+                detail_text = (self._wrap_text(small_font, detail_text, detail_width) or [""])[0]
+            detail = small_font.render(detail_text, True, color)
             screen.blit(detail, detail.get_rect(midright=(right, y + row_h // 2)))
 
         text, hint = str(setup.get("text") or ""), str(setup.get("hint") or "")

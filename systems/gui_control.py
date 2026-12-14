@@ -323,7 +323,6 @@ _APP_FIRST = re.compile(r"^(?:on|in) (?:the )?(?P<app>[\w .'-]+?),\s*(?P<rest>.+
 # answered the two-step form itself and invented "Result: 42").
 _STEP_SPLIT = re.compile(r"\s*(?:,\s*(?:and\s+)?(?:then\s+)?|\s+and\s+then\s+|\s+then\s+|\s+and\s+)"
                          r"(?:(?:press|click|tap|hit|push)\s+)?(?:the\s+)?")
-MAX_STEPS = 8
 
 
 def parse_gui_command(text: str) -> dict | None:
@@ -341,7 +340,7 @@ def parse_gui_command(text: str) -> dict | None:
             parsed = _parse_one(re.sub(r"[?!.,]+$", "", sentences[-1]))
     if parsed and parsed["kind"] == "press":
         steps = [x.strip() for x in _STEP_SPLIT.split(parsed["control"]) if x.strip()]
-        if 1 < len(steps) <= MAX_STEPS:
+        if len(steps) > 1:
             parsed["steps"] = steps
     return parsed
 

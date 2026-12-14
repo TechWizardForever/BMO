@@ -19,6 +19,41 @@ class FakeMemory:
 
 
 class BackupContentsTests(unittest.TestCase):
+    def test_manifest_line_and_file_cannot_disappear_together(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "usb").mkdir()
+            (root / "app").mkdir()
+            (root / "app" / "code.py").write_text("print(1)")
+            manager = FullBackupManager(data_root=root / "data", app_root=root / "app",
+                                        removable_provider=lambda: [root / "usb"])
+            backup = Path(manager.create(memory_store=FakeMemory(), create_zip=False)["folder"])
+            manifest = backup / manager.MANIFEST
+            manifest.write_text("".join(line for line in manifest.read_text().splitlines(keepends=True)
+                                        if not line.endswith("app/code.py\n")))
+            (backup / "app" / "code.py").unlink()
+            self.assertFalse(manager.verify_folder(backup)["ok"])
+
+    def test_restore_failure_leaves_an_empty_destination_for_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "usb").mkdir()
+            manager = FullBackupManager(data_root=root / "data", app_root=root / "app",
+                                        removable_provider=lambda: [root / "usb"])
+            backup = manager.create(memory_store=FakeMemory(), create_zip=False)["folder"]
+            destination = root / "restore"
+            destination.mkdir()
+
+            def failed_copy(source, target, **kwargs):
+                target.mkdir()
+                (target / "partial").write_text("partial")
+                raise OSError("disk full")
+
+            with mock.patch("systems.backup.shutil.copytree", side_effect=failed_copy):
+                self.assertEqual(manager.restore_data_to(backup, destination)["reason"], "restore-failed")
+            self.assertEqual(list(destination.iterdir()), [])
+            self.assertTrue(manager.restore_data_to(backup, destination)["ok"])
+
     def test_downloaded_and_rebuilt_things_stay_out_and_everything_else_goes_in(self):
         base = Path(tempfile.mkdtemp())
         data, app, usb = base / ".bemo", base / "app", base / "usb"

@@ -62,7 +62,6 @@ Wait until BMO has stopped talking before answering: the microphone is off while
 |---|---|---|
 | `ENABLE_GUI_COMMANDS` / `ENABLE_GUI_TASKS` / `ENABLE_GUI_VISION` | on | one-step commands / multi-step tool / looking at the screen |
 | `GUI_TASK_OK_SECONDS` | 180 | how long one yes covers ordinary changes in the same app |
-| `GUI_TASK_MAX_STEPS` | 8 | actions per multi-step request |
 | `GUI_APPROVAL_TIMEOUT_SECONDS` / `GUI_LATE_YES_SECONDS` | 35 / 60 | time to answer / a late yes still counts |
 | `BEMO_GUI_VISION_MIN_TOTAL_GIB` / `BEMO_GUI_VISION_MIN_AVAILABLE_GIB` | 28 / 4.5 | memory gate for clicking by sight |
 | `BEMO_GUI_VISION_DIR` | `~/.bemo/models/gui` | vision model folder |

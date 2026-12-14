@@ -157,6 +157,7 @@ class MemoryStore:
                     role TEXT NOT NULL CHECK(role IN ('user','assistant','system')),
                     content TEXT NOT NULL,
                     project_slug TEXT,
+                    project_id TEXT,
                     model_profile TEXT,
                     model_name TEXT,
                     last_used_at TEXT,
@@ -184,6 +185,11 @@ class MemoryStore:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS project_chat_imports (
+                    import_key TEXT PRIMARY KEY,
+                    message_count INTEGER NOT NULL
+                );
                 """
             )
 
@@ -196,6 +202,8 @@ class MemoryStore:
             }
             if "last_used_at" not in columns:
                 self._conn.execute("ALTER TABLE messages ADD COLUMN last_used_at TEXT")
+            if "project_id" not in columns:
+                self._conn.execute("ALTER TABLE messages ADD COLUMN project_id TEXT")
             if "use_count" not in columns:
                 self._conn.execute(
                     "ALTER TABLE messages ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0"
@@ -272,6 +280,7 @@ class MemoryStore:
         project_slug: str | None,
         model_profile: str,
         model_name: str,
+        project_id: str | None = None,
     ) -> int:
         content = str(content).strip()
         if not content:
@@ -281,8 +290,8 @@ class MemoryStore:
                 """
                 INSERT INTO messages(
                     session_id, created_at, role, content, project_slug,
-                    model_profile, model_name
-                ) VALUES(?,?,?,?,?,?,?)
+                    model_profile, model_name, project_id
+                ) VALUES(?,?,?,?,?,?,?,?)
                 """,
                 (
                     session_id,
@@ -292,6 +301,7 @@ class MemoryStore:
                     project_slug,
                     model_profile,
                     model_name,
+                    project_id,
                 ),
             )
             return int(cursor.lastrowid)
@@ -309,21 +319,52 @@ class MemoryStore:
             ).fetchall()
         return [dict(row) for row in reversed(rows)]
 
+    def import_project_messages(self, *, import_key: str, session_id: str, project_slug: str, project_id: str | None,
+                                model_profile: str, model_name: str, messages: list[dict]) -> int:
+        """Commit the whole transcript and its receipt together so retries cannot duplicate it."""
+        rows = []
+        for message in messages:
+            timestamp = _as_utc_datetime(message.get("created_at"))
+            rows.append((session_id, timestamp.isoformat() if timestamp else _utc_now(), message["role"],
+                         message["content"], project_slug, model_profile, model_name, project_id))
+        with self._lock, self._conn:
+            receipt = self._conn.execute(
+                "INSERT OR IGNORE INTO project_chat_imports(import_key, message_count) VALUES(?, ?)",
+                (import_key, len(rows)),
+            )
+            if receipt.rowcount:
+                self._conn.executemany(
+                    "INSERT INTO messages(session_id, created_at, role, content, project_slug, model_profile, model_name, "
+                    "project_id) VALUES(?,?,?,?,?,?,?,?)", rows,
+                )
+                return len(rows)
+            return int(self._conn.execute("SELECT message_count FROM project_chat_imports WHERE import_key = ?",
+                                          (import_key,)).fetchone()[0])
+
+    @staticmethod
+    def _project_message_scope(project_id: str | None, since: str | None) -> tuple[str, tuple]:
+        if project_id and since is not None:
+            return "(project_id = ? OR (project_id IS NULL AND created_at >= ?))", (project_id, since)
+        if project_id:
+            return "project_id = ?", (project_id,)
+        return "created_at >= ?", (since or "",)
+
     def load_project_recent(self, project_slug: str, limit: int, since: str | None = None,
-                            after_id: int = 0) -> list[dict]:
+                            after_id: int = 0, *, project_id: str | None = None) -> list[dict]:
         """The latest of one project's own conversation, oldest first: what was said while it was open and about it
         (the project's sidebar screen and its memory when it's opened again, 2026-12-08). `since`: the project's
         created_at, so a new project doesn't get the talk of a deleted one with the same name (live 2026-12-09: a new
         "test" got November's). `after_id`: only what came after the project's running notes (systems/compaction.py)."""
+        scope, params = self._project_message_scope(project_id, since)
         with self._lock:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT id, role, content, project_slug, created_at
                 FROM messages
-                WHERE role IN ('user','assistant') AND project_slug = ? AND created_at >= ? AND id > ?
+                WHERE role IN ('user','assistant') AND project_slug = ? AND {scope} AND id > ?
                 ORDER BY id DESC LIMIT ?
                 """,
-                (str(project_slug), str(since or ""), int(after_id or 0), max(1, int(limit))),
+                (str(project_slug), *params, int(after_id or 0), max(1, int(limit))),
             ).fetchall()
         return [dict(row) for row in reversed(rows)]
 
@@ -361,12 +402,14 @@ class MemoryStore:
         before_id: int | None = None,
         project_slug: str | None = None,
         since: str | None = None,
+        project_id: str | None = None,
     ) -> list[dict]:
         clauses = ["id > ?", "role IN ('user','assistant')"]
         params: list[object] = [int(after_id)]
-        if since:
-            clauses.append("created_at >= ?")  # not a deleted project's talk under the same name
-            params.append(str(since))
+        if project_id or since:
+            scope, scope_params = self._project_message_scope(project_id, since)
+            clauses.append(scope)
+            params.extend(scope_params)
         if before_id is not None:
             clauses.append("id <= ?")
             params.append(int(before_id))
@@ -390,6 +433,8 @@ class MemoryStore:
         *,
         limit: int = 4,
         active_project_slug: str | None = None,
+        project_id: str | None = None,
+        since: str | None = None,
         closed_projects_hidden: bool = False,
         exclude_ids: set[int] | None = None,
         heat_half_life_days: float = 30.0,
@@ -411,6 +456,14 @@ class MemoryStore:
         multiplier = max(2, int(candidate_multiplier))
         fetch_limit = max(requested * multiplier, requested + len(exclude_ids) + 6)
         rows = []
+        scope_clause = ""
+        scope_params = ()
+        if active_project_slug:
+            project_scope, params = self._project_message_scope(project_id, since)
+            scope_clause = f"(project_slug IS NULL OR (project_slug = ? AND {project_scope}))"
+            scope_params = (active_project_slug, *params)
+        elif closed_projects_hidden:
+            scope_clause = "project_slug IS NULL"
 
         with self._lock:
             if self._fts_enabled:
@@ -418,11 +471,9 @@ class MemoryStore:
                 if match:
                     clauses = ["messages_fts MATCH ?", "m.role IN ('user','assistant')"]
                     params: list[object] = [match]
-                    if active_project_slug:
-                        clauses.append("(m.project_slug IS NULL OR m.project_slug = ?)")
-                        params.append(active_project_slug)
-                    elif closed_projects_hidden:
-                        clauses.append("m.project_slug IS NULL")
+                    if scope_clause:
+                        clauses.append(scope_clause)
+                        params.extend(scope_params)
                     params.append(fetch_limit)
                     try:
                         rows = self._conn.execute(
@@ -449,11 +500,9 @@ class MemoryStore:
                     term_clause = " OR ".join("lower(content) LIKE ?" for _ in terms)
                     clauses.append(f"({term_clause})")
                     params.extend(f"%{term}%" for term in terms)
-                    if active_project_slug:
-                        clauses.append("(project_slug IS NULL OR project_slug = ?)")
-                        params.append(active_project_slug)
-                    elif closed_projects_hidden:
-                        clauses.append("project_slug IS NULL")
+                    if scope_clause:
+                        clauses.append(scope_clause)
+                        params.extend(scope_params)
                     params.append(fetch_limit)
                     rows = self._conn.execute(
                         f"""

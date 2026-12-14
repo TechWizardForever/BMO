@@ -302,6 +302,8 @@ class LongPastes(unittest.TestCase):
         c.session_id, c.active_profile_name, c.chat_history, c.chat_history_ids = "s", "coding", [], []
         c._project_mode = lambda: True
         c._project_for_message = lambda role, content: "shop"
+        c.project_manager = mock.Mock()
+        c.project_manager._read_metadata.return_value = {"project_id": "shop-id"}
         c._history_guard = lambda: __import__("contextlib").nullcontext()
         program = "START\n" + "x = 1\n" * 7000 + "THE END"
         try:

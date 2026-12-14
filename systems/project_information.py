@@ -267,9 +267,11 @@ def source_file(projects, slug, name):
 def source_message(projects, store, slug, message_id):
     if store is None:
         return None
-    since = projects._read_metadata(slug).get("created_at")
+    metadata = projects._read_metadata(slug)
+    import_key = metadata.get("chat_import_key")
     rows = store.messages_after(message_id - 1, before_id=message_id, limit=1,
-                               project_slug=slug, since=since)
+                               project_slug=slug, project_id=import_key or metadata.get("project_id"),
+                               since=None if import_key else metadata.get("created_at"))
     return rows[0] if rows else None
 
 

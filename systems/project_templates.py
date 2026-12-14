@@ -69,6 +69,8 @@ def apply(template: str, workspace: Path, name: str, root: Path, today: date | N
                 target.write_text(fill(source.read_text(encoding="utf-8")), encoding="utf-8")
             except UnicodeDecodeError:
                 shutil.copy2(source, target)
+            else:
+                shutil.copymode(source, target)
             written.append(target.relative_to(workspace).as_posix())
         return written
     for relative, text in BUILT_IN[template].items():

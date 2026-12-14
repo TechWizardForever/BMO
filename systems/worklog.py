@@ -184,6 +184,8 @@ def describe(item: dict, now: datetime) -> str:
         if not pieces:
             answer = first_sentence(item.get("answer", ""), 90).rstrip(".!?")
             pieces.append(f"answered: {answer}" if answer else "answered")
+        if item.get("outcome") == "incomplete":
+            pieces.append("left the task open")
         did = ", and ".join(pieces)
     return f"{when}{about} {brains} {did}."
 

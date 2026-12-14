@@ -165,6 +165,140 @@ class InTheWorkbench(unittest.TestCase):
         self.assertEqual(c._run_model_agent("summarize"), "Text received before the incomplete call.")
         c._execute_tool.assert_not_called()
 
+    def test_unique_tool_work_continues_past_the_former_round_cap(self):
+        c = self.c
+        c._ollama_messages = lambda q, **kw: [{"role": "user", "content": q}]
+        c._tool_schemas_for_active_profile = mock.Mock(return_value=[])
+        c._gui_preobserve = mock.Mock(return_value=[])
+        c._fit_tool_rounds = mock.Mock()
+        c._ensure_selected_images_on_messages = mock.Mock()
+        c._note_tool_for_work_log = mock.Mock()
+        c._tracer = mock.Mock()
+        c._execute_tool = mock.Mock(return_value="found")
+
+        def stream(*args, **kwargs):
+            count = c._execute_tool.call_count
+            calls = [] if count == 16 else [
+                {"function": {"name": "search_project_assets", "arguments": {"query": f"document {count}"}}}
+            ]
+            content = "" if calls else "All sixteen results are in."
+            return {"role": "assistant", "content": content, "tool_calls": calls}, content, calls
+
+        c._stream_chat_round = stream
+        self.assertEqual(c._run_model_agent("Look up the project files"), "All sixteen results are in.")
+        self.assertEqual(c._execute_tool.call_count, 16)
+
+    def test_draw_chat_spec_does_not_turn_into_a_launch_request(self):
+        from systems.context_policy import requires_verified_computer_action
+
+        request = (
+            "Add an internet drawing chat to BMO, my Python desktop assistant.\n\n"
+            "The experience I want: open Draw Chat inside BMO, pick a room, and draw a message.\n"
+            "Start by inspecting the BMO repo and its instructions. Add a Draw Chat button that opens a window.\n"
+            "Implement the feature and run the verification you can in this environment. "
+            "Report what you tested, including whether you launched the BMO UI."
+        )
+        self.assertFalse(requires_verified_computer_action(request))
+        self.assertTrue(requires_verified_computer_action("Write a relay script. Then run it."))
+        self.assertFalse(requires_verified_computer_action("How do I run the relay script?"))
+        self.assertFalse(requires_verified_computer_action("The feature should then open a browser."))
+
+        c = self.c
+        c.active_profile_name = "heavy-coding"
+        c.supervisor = None
+        c._selected_image_paths = []
+        c._gui_task = {}
+        c._ollama_messages = lambda q, **kw: [{"role": "system", "content": "You are BMO."},
+                                             {"role": "user", "content": q}]
+        c._gui_preobserve = mock.Mock(return_value=[])
+        c._fit_tool_rounds = mock.Mock()
+        c._voice_on = lambda: False
+        reply = "File: draw_chat.py\n```python\nprint('Draw Chat')\n```"
+        c._stream_chat_round = mock.Mock(return_value=({"role": "assistant", "content": reply}, reply, []))
+        self.assertEqual(c._run_model_agent(request), reply)
+        c._stream_chat_round.assert_called_once()
+        messages = c._stream_chat_round.call_args.args[0]
+        self.assertTrue(any(str(config.APP_ROOT) in m["content"] for m in messages if m["role"] == "system"))
+        error = c._execute_project_tool("read_project_file", {"path": str(config.APP_ROOT / "app.py")})
+        self.assertIn("computer_control", error)
+
+    def test_unverified_run_still_saves_the_authored_file(self):
+        c = self.c
+        c.active_profile_name = "heavy-coding"
+        c.cancel_turn_event = None
+        c._project_brains = lambda: "manual"
+        c._voice_on = lambda: False
+        c._attach_screenshot_for_vision = mock.Mock()
+        c._return_to_main_after_specialist = mock.Mock()
+        c._finish_work_log = mock.Mock()
+        c._record_message = mock.Mock()
+        c._last_agent_streamed_text = c._last_agent_streamed_speech = False
+        c.speak = mock.Mock()
+        c._run_model_agent = mock.Mock(return_value="File: relay.py\n```python\nprint('relay')\n```\nIt is running.")
+
+        with mock.patch.object(config, "ENABLE_TASK_LEDGER", False):
+            c.respond("Write a relay script. Then run it.", preserve_project=True)
+
+        self.assertEqual((c.project_manager.active_workspace / "relay.py").read_text(), "print('relay')\n")
+        role, answer = c._record_message.call_args.args
+        self.assertEqual(role, "assistant")
+        self.assertIn("I saved relay.py", answer)
+        self.assertIn("did not actually run", answer)
+        self.assertNotIn("It is running.", answer)
+
+    def test_stalled_turn_saves_draft_but_keeps_task_resumable(self):
+        from systems.tasks import TaskLedger
+
+        c = self.c
+        c.active_profile_name = "heavy-coding"
+        c.task_ledger = TaskLedger(c.project_manager.active_workspace.parent / "task-test")
+        c.cancel_turn_event = None
+        c._project_brains = lambda: "manual"
+        c._voice_on = lambda: False
+        c._attach_screenshot_for_vision = mock.Mock()
+        c._return_to_main_after_specialist = mock.Mock()
+        c._finish_work_log = mock.Mock()
+        c._record_message = mock.Mock()
+        c._last_agent_streamed_text = c._last_agent_streamed_speech = False
+        c.speak = mock.Mock()
+
+        def stalled(_request):
+            c._coding_work_stalled = True
+            return "File: relay.py\n```python\nprint('draft')\n```\nAll done."
+
+        c._run_model_agent = stalled
+        with mock.patch.object(config, "ENABLE_TASK_LEDGER", True):
+            c.respond("Write a relay and run the verification.", preserve_project=True)
+
+        self.assertTrue((c.project_manager.active_workspace / "relay.py").is_file())
+        task = c.task_ledger.latest_incomplete(project_slug="heat-pump")
+        self.assertIn("functional checks", task["checkpoints"][-1]["remaining_work"])
+        self.assertTrue(c._finish_work_log.call_args.kwargs["incomplete"])
+        self.assertNotIn("All done.", c.speak.call_args.args[0])
+
+    def test_requested_verification_runs_the_test_after_the_files_are_saved(self):
+        c = self.c
+        c.active_profile_name = "heavy-coding"
+        c._confirm_by_voice = mock.Mock(return_value=True)
+        c._start_work_log()
+        c.project_manager.write_workspace_file("relay.py", "VALUE = 17\n")
+        c._note_tool_for_work_log("run_project_check", {"kind": "python-unittest"}, "exit=0\nRan 1 test")
+        c.project_manager.write_workspace_file(
+            "tests/test_relay.py",
+            "import unittest\nfrom relay import VALUE\n\nclass RelayTests(unittest.TestCase):\n"
+            "    def test_value(self):\n        self.assertEqual(VALUE, 17)\n",
+        )
+        report, pending = c._finish_coding_verification("Implement the relay and run the verification.")
+        self.assertEqual(pending, "")
+        self.assertIn("Ran 1 test", report)
+        self.assertIn("exit=0", report)
+        c._confirm_by_voice.assert_called_once()
+
+    def test_unittest_discovery_with_no_tests_is_not_verification(self):
+        c = self.c
+        report = c.project_manager.run_project_check("python-unittest")
+        self.assertEqual(report, "Not run: unittest discovery found no tests.")
+
     def test_coding_does_not_recommend_itself(self):
         from systems.context_policy import authorize_route
 
@@ -286,6 +420,7 @@ class InTheWorkbench(unittest.TestCase):
         c.task_ledger.active_task.return_value = {
             "id": "t1", "project_slug": "bike-rack", "original_request": "Continue the bracket",
         }
+        c.task_ledger.latest_incomplete.return_value = None
 
         def respond(request, *, resume_task_id):
             self.assertEqual((request, resume_task_id), ("Continue the bracket", "t1"))
@@ -306,6 +441,30 @@ class InTheWorkbench(unittest.TestCase):
         self.assertEqual(c.project_manager.active_slug, "heat-pump")
         self.assertEqual(c.library_view.extra["slug"], "heat-pump")
         self.assertEqual([m["content"] for m in c.chat_history], ["Heat Pump reference."])
+
+    def test_resume_prefers_an_unfinished_task_in_the_open_project(self):
+        c = self.c
+        c.task_ledger = mock.Mock()
+        c.task_ledger.active_task.return_value = {"id": "other", "project_slug": "bike-rack"}
+        c.task_ledger.latest_incomplete.return_value = {
+            "id": "here", "project_slug": "heat-pump", "original_request": "Continue sizing the heat pump",
+        }
+        c.respond = mock.Mock()
+        self.assertTrue(c._handle_maintenance_command("resume task"))
+        c.task_ledger.latest_incomplete.assert_called_once_with(project_slug="heat-pump")
+        c.respond.assert_called_once_with("Continue sizing the heat pump", resume_task_id="here")
+
+    def test_attachment_copy_reports_the_failed_folder_and_keeps_successes(self):
+        c = self.c
+        c._attach = mock.Mock()
+        c._refresh_project_page = mock.Mock()
+        c.speak = mock.Mock()
+        success = c.project_manager.active_workspace / "good.txt"
+        with mock.patch("systems.project_files.copy_in", side_effect=[[success], OSError("disk full")]):
+            c._copy_project_attachments([Path("good.txt"), Path("assets")], "heat-pump", background=False)
+        c._attach.assert_called_once_with([success], "heat-pump")
+        c.speak.assert_called_once_with("I couldn't attach assets.")
+        self.assertEqual(c._copying, 0)
 
     def test_a_brains_tools_stay_offered_in_a_project(self):
         c = self.c

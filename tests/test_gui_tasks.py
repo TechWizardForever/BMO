@@ -337,16 +337,14 @@ class GuiToolTests(unittest.TestCase):
                         .startswith("APPROVED"))
         self.assertEqual(len(c.questions), 1)
 
-    def test_step_budget_and_unknown_ids(self):
+    def test_gui_actions_continue_past_the_former_cap_and_check_ids(self):
         c = self.chat()
         self.assertIn("Unknown control id", c._gui_tool({"action": "act", "app": "Thunar", "id": 3}))
         view = c._gui_tool({"action": "observe", "app": "Thunar"})
-        back = ids_named(view, "Home")[0]  # navigation: free, so only the budget stops it
-        for _ in range(config.GUI_TASK_MAX_STEPS):
+        back = ids_named(view, "Home")[0]
+        for _ in range(12):
             c._gui_tool({"action": "act", "app": "Thunar", "id": back, "kind": "click"})
-        out = c._gui_tool({"action": "act", "app": "Thunar", "id": back, "kind": "click"})
-        self.assertTrue(out.startswith("STEP BUDGET USED UP"), out)
-        self.assertEqual(len(c.desktop.acted), config.GUI_TASK_MAX_STEPS)
+        self.assertEqual(len(c.desktop.acted), 12)
 
     def test_click_by_sight(self):
         from unittest import mock

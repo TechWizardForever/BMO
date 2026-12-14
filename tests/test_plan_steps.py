@@ -50,6 +50,30 @@ class Phrases(unittest.TestCase):
 
 
 class OneYesPerPlan(unittest.TestCase):
+    def test_same_goal_with_different_brains_requires_approval_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            plan.write_new(folder, "Build a shelf", [("Make a cut list", "Coding")])
+            plan.approve(folder, plan.load(folder))
+            plan.write_new(folder, "Build a shelf", [("Size the bracket", "Engineering")])
+            self.assertFalse(plan.approved(folder, plan.load(folder)))
+
+    def test_failed_replacement_keeps_the_active_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = plan.write_new(folder, "First plan", STEPS)
+            old = path.read_bytes()
+            replace = Path.replace
+
+            def fail_new(source, destination):
+                if destination == path:
+                    raise OSError("disk full")
+                return replace(source, destination)
+
+            with mock.patch.object(Path, "replace", fail_new), self.assertRaises(OSError):
+                plan.write_new(folder, "Replacement", STEPS)
+            self.assertEqual(path.read_bytes(), old)
+
     def test_kept_with_its_goal_only(self):
         folder, ws = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
         plan.write_new(ws, "Build a garage shelf", STEPS)

@@ -160,7 +160,7 @@ class DuringATurn(unittest.TestCase):
         respond = SOURCE[SOURCE.index("    def respond(self, user_input"):]
         self.assertLess(respond.index("self._start_work_log()"), respond.index("route_hops = 0"))
         finally_block = respond[respond.index("        finally:\n            self._finish_work_log("):]
-        self.assertTrue(finally_block.startswith("        finally:\n            self._finish_work_log(user_input, full_response, failed=turn_failed)"))
+        self.assertTrue(finally_block.startswith("        finally:\n            self._finish_work_log(user_input, full_response, failed=turn_failed,"))
         self.assertIn('threading.Thread(target=write, name="bemo-worklog", daemon=True).start()', SOURCE)
         c = self.chat()
         c._start_work_log()

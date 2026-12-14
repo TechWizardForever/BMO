@@ -45,6 +45,7 @@ The moon, planets, space station passes, eclipses and meteor showers are worked 
 
 | Package | Version | Licence (from the package's metadata) |
 |---|---|---|
+| altgraph | 0.17.5 | MIT License |
 | annotated-types | 0.8.0 | MIT |
 | anyio | 4.15.1 | MIT |
 | av | 19.0.1 | BSD-3-Clause |
@@ -100,6 +101,8 @@ The moon, planets, space station passes, eclipses and meteor showers are worked 
 | pydantic | 2.14.1 | MIT |
 | pydantic_core | 2.50.1 | MIT |
 | pygame | 2.6.1 | GNU Library or Lesser General Public License (LGPL) |
+| pyinstaller-hooks-contrib | 2026.11 | Apache Software License, GNU General Public License v2 (GPLv2) |
+| pyinstaller | 6.22.3 | GNU General Public License v2 (GPLv2) |
 | pyparsing | 3.3.3 | MIT |
 | pypdf | 6.21.0 | BSD-3-Clause |
 | pyserial | 3.5 | BSD License |
@@ -111,6 +114,7 @@ The moon, planets, space station passes, eclipses and meteor showers are worked 
 | requests | 2.34.2 | Apache Software License |
 | scikit-learn | 1.9.1 | BSD-3-Clause |
 | scipy | 1.17.1 | BSD License |
+| setuptools | 84.0.0 | MIT |
 | six | 1.17.0 | MIT License |
 | soundfile | 0.14.0 | BSD License |
 | soupsieve | 3.0.3 | MIT |

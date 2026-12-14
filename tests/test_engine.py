@@ -236,7 +236,7 @@ class AsOllama(Harness):
                 self.client.generate(model=name, prompt="")
             # The brain that was loaded comes back (2026-12-13: a refusal used to leave none).
             self.assertEqual(self.engine.loaded.model, "qwen3-main:30b")
-        with mock.patch("hardware.available_ram_gb", return_value=24):
+        with mock.patch("hardware.available_ram_gb", side_effect=[23.3, 24]):
             self.client.generate(model=name, prompt="", keep_alive="5m")
         self.assertEqual(self.engine.loaded.model, name)
 

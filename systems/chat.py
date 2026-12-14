@@ -6,6 +6,7 @@ import os
 import queue
 import shutil
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
@@ -26,7 +27,7 @@ from loguru import logger
 from hardware import available_ram_gb
 from systems.adapters.xrandr import XrandrBackend
 from systems.persistence import MemoryStore
-from systems.projects import ProjectManager
+from systems.projects import ProjectManager, _sha256
 from systems.tasks import TaskLedger
 from systems.assets import FileLocator
 from systems.backup import FullBackupManager
@@ -425,6 +426,7 @@ class Chat:
         # inference being available.
         self._visual_lock = threading.Lock()
         self.setup_view = SetupView()  # the install screen while the first boot is open (systems/first_boot.py)
+        self.update_view = SetupView()
         from systems.library import LibraryView
         self.library_view = LibraryView()  # "show my movies" / "show my games" (systems/library.py)
         from systems.turn_trace import TurnTrace
@@ -631,6 +633,8 @@ class Chat:
     def submit_typed(self, text):
         """A message from the typing box, taken like "Hey BMO, <text>" as soon as he's listening again (after the turn
         under way). Called from the window's thread. Its words stay out of the log, like anything typed."""
+        if self._update_input_locked():
+            return
         text = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
         if not any(char in text for char in "\n\t"):
             text = " ".join(text.split())
@@ -685,7 +689,9 @@ class Chat:
                 "parts_menu": now < float(getattr(self, "_parts_menu_until", 0.0)),
                 "parts_menu_busy": bool(getattr(self, "_parts_menu_busy", False)),
             }
-        status["setup"] = self.setup_view.snapshot() if self.setup_view.active else None
+        update_view = getattr(self, "update_view", None)
+        setup_view = update_view if update_view is not None and update_view.active else self.setup_view
+        status["setup"] = setup_view.snapshot() if setup_view.active else None
         library_view = getattr(self, "library_view", None)
         status["library"] = library_view.snapshot() if library_view is not None else None
         status["indicator"] = self._indicator()
@@ -1089,20 +1095,39 @@ class Chat:
     def _update_started(self):
         """A just-installed version got this far: from here only a crash undoes it, however long the setup takes."""
         try:
-            from systems.updates import default_updater
-            default_updater().mark_started()
+            from systems.updates import STARTED, UPDATE_ROWS, default_updater, spoken_version
+            updater = default_updater()
+            updater.mark_started()
+            record = updater.state()
+            if record.get("status") == STARTED:
+                rows = list(UPDATE_ROWS)
+                system_checked = record.get("system_packages_checked")
+                if not system_checked:
+                    rows.insert(6, rows.pop(3))  # Earlier updaters already ran Python setup and the self-test.
+                self.update_view.open_update(rows, spoken_version(tuple(record.get("to_version") or ())))
+                for key in ("signature", "backup", "checkout", "python", "test"):
+                    self.update_view.row(key, "done")
+                if system_checked:
+                    self.update_view.row("system", "done")
+                self.update_view.row("restart", "running", "Starting the new version")
         except Exception:
             logger.exception("Could not read the update state")
 
     def _announce_update_result(self):
         """Installer plan I5: confirm a just-installed update now that BMO is ready, or say it was undone."""
+        view = getattr(self, "update_view", None)
         try:
             from systems.updates import default_updater
-            message = default_updater().mark_ready()
+            message = default_updater().mark_ready(view.row) if view is not None else default_updater().mark_ready()
             if message:
+                if view is not None and view.active:
+                    view.message(message)
                 self.speak(message)
         except Exception:
             logger.exception("Could not read the update state")
+        finally:
+            if view is not None:
+                view.active = False
         try:
             # Downloads left unfinished carry on each time he wakes, not only at login (2026-12-12: an engine build
             # waiting for cmake would otherwise wait for the next login after the owner installed it).
@@ -1185,7 +1210,7 @@ class Chat:
 
     def _handle_update_command(self, command):
         """'Hey BMO, check for updates' (installer plan I5): signed releases only; installing needs Hey BMO, yes."""
-        from systems.updates import default_updater, is_update_request, spoken_check
+        from systems.updates import UPDATE_ROWS, default_updater, is_update_request, spoken_check, spoken_version
         if not is_update_request(self._normalize_command_text(command)):
             return False
         self.state = State.RESPONDING
@@ -1199,11 +1224,21 @@ class Chat:
             return self._say_local(command, spoken_check(found))
         if not self._confirm_by_voice(spoken_check(found), tag="UPDATE", target=found.update.tag):
             return self._say_local(command, "Okay, I won't update.")
-        self.speak("Updating. I'll make a backup first, then test the new version. This takes a few minutes.")
-        result = updater.install(found.update)
-        logger.info("UPDATE install {}: {}", found.update.tag, result)
+        self.update_view.open_update(UPDATE_ROWS, spoken_version(found.update.version))
+        try:
+            return self._install_approved_update(command, updater, found.update)
+        finally:
+            if not getattr(self, "_update_restart_requested", False):
+                self.update_view.active = False
+
+    def _install_approved_update(self, command, updater, update):
+        self.speak("Updating. If I need Linux packages, approve the administrator prompt on screen.")
+        result = updater.install(update, self.update_view.row)
+        logger.info("UPDATE install {}: {}", update.tag, result)
         if not result.get("ok"):
             reason = {"self-test": "the new version failed its self-test", "packages": "its packages didn't install",
+                      "system-packages": result.get("detail"), "unsigned": "I could not verify the release signature",
+                      "update-state": "I couldn't save the update's recovery or verification state",
                       "local_changes": "my folder has changes that aren't saved in Git",
                       "stalled": "a step of it stopped answering",
                       "backup": "I couldn't make a backup first"}.get(result.get("reason"),
@@ -1213,12 +1248,17 @@ class Chat:
                                                 "version before failed too. I may not work properly until that's "
                                                 "sorted out.")
             return self._say_local(command, f"The update didn't work, because {reason}. I'm still on the version I had.")
-        self._archive_local_exchange(command, f"Installed {found.update.tag}; restarting.")
+        self._archive_local_exchange(command, f"Installed {update.tag}; restarting.")
+        self.update_view.row("restart", "running", "Restarting BMO")
         self.speak("The new version passed its test. I'll restart now.")
         try:
-            self.supervisor.restart_bemo()
+            result = self.supervisor.restart_bemo() if self.supervisor is not None else {}
+            if result.get("ok"):
+                self._update_restart_requested = True
+                return True
         except SupervisorError:
-            self.speak("The supervisor is not responding. Say, Hey BMO, reload yourself.")
+            pass
+        self.speak("The supervisor is not responding. Say, Hey BMO, reload yourself.")
         return True
 
     def _handle_learn_voice(self, command):
@@ -2334,6 +2374,9 @@ class Chat:
                     self._warm_runtime_prompt(background=True)
 
                 while not self.stop_event.is_set():
+                    if self._update_input_locked():
+                        self.stop_event.wait(0.1)
+                        continue
                     # DONE remains visible long enough for the original renderer
                     # to perform its DONE -> READY transition without busy-waiting.
                     if self.state is State.DONE:
@@ -2738,6 +2781,8 @@ class Chat:
     def _handle_request_safely(self, request):
         """One command that breaks mustn't cost him his hearing: live 2026-11-03 a weather crash ended this worker and
         left him on screen, deaf, until Esc."""
+        if self._update_input_locked():
+            return
         try:
             self._handle_one_request(request)
         except Exception:
@@ -2925,6 +2970,9 @@ class Chat:
         """What was said next (None when nobody spoke in about a second). With take_typed, a message from the typing
         box comes back first, as a Typed string; only the main loop and yes/no questions take them. show=False: the
         face keeps what it shows (BMO listens while he tidies up the chat)."""
+        if self._update_input_locked():
+            self._suspend_microphone_capture(source)
+            return None
         # Listening means the previous turn is over; a cancel never carries over.
         if self.cancel_turn_event is not None:
             self.cancel_turn_event.clear()
@@ -3594,15 +3642,11 @@ class Chat:
                     supervised = False
             if supervised:
                 return True, ""
-            marker = "Heavy Coding needs "
-            _, found, detail = self._last_model_switch_error.partition(marker)
-            if not found:
+            error = self._heavy_short_line(self._last_model_switch_error)
+            if not error:
                 return False, "I couldn't load Heavy Coding."
             required = float(config.ENGINE_MODELS[model]["min_available_gib"])
-            from hardware import available_ram_gb
-            error = (f"Heavy Coding needs about {required:g} gigabytes free to load, and {available_ram_gb():.1f} "
-                     "are free right now.")  # tenths: "24 and 23" sounded like a wrong sum (voice test 2026-12-13)
-            if attempt or not pin:
+            if attempt or not pin or "reading is unavailable" in self._last_model_switch_error:
                 return False, error
             enough, said, _closed = make_room(required, lambda question: self._confirm_by_voice(
                 question, tag="HEAVY_MEMORY_APPROVAL", target="close apps for Heavy Coding",
@@ -3613,14 +3657,18 @@ class Chat:
             supervised = self._supervisor_switch_model(model, preload=True, keep_alive=target["keep_alive"])
 
     def _heavy_short_line(self, error):
-        """The approved line for Heavy Coding refused for memory, or '' for any other error."""
-        if "Heavy Coding needs " not in str(error):
+        """Explain the RAM reading taken by the engine after unloading the previous brain."""
+        match = re.search(r"Heavy Coding needs ([\d.]+) GiB available before loading; ([\d.]+) GiB", str(error))
+        if not match:
+            if "Heavy Coding needs " in str(error) and "reading is unavailable" in str(error):
+                return "I couldn't read the available memory to check whether Heavy Coding fits."
             return ""
-        from hardware import available_ram_gb
-        spec = config.ENGINE_MODELS.get(config.MODEL_PROFILES.get("heavy-coding", {}).get("model", ""), {})
-        required = float(spec.get("min_available_gib") or 0)
-        return (f"Heavy Coding needs about {required:g} gigabytes free to load, and {available_ram_gb():.1f} "
-                "are free right now.")
+        required, available = map(float, match.groups())
+        short = required - available
+        gap = (f" That's about {short:.1f} gigabytes short." if short >= 0.05 else
+               " That's less than 0.1 gigabytes short.")
+        return (f"Heavy Coding needs about {required:g} gigabytes free to load, and {match.group(2)} "
+                f"were available after unloading the previous brain.{gap}")
 
     def _reload_after_heavy_refused(self, model, profile):
         """The brain that was loaded comes back, in the background, while BMO says why Heavy Coding didn't load: the
@@ -4623,6 +4671,8 @@ class Chat:
         """A file or folder dropped on BMO's window, from the window's thread. In project mode it's copied into the open
         project now, beside the typing box, and goes with the next message: True. Elsewhere BMO says how when he's
         listening: False."""
+        if self._update_input_locked():
+            return False
         slug = self.project_manager.active_slug if self._project_mode() else None
         self.note_user_activity()
         if not slug:
@@ -4639,12 +4689,19 @@ class Chat:
 
         def copy():
             try:
-                placed = project_files.copy_in(paths, workspace)
-                self._attach(placed, slug)
-                logger.info("FILES attached to {}: {}", slug, len(placed))
-                self._refresh_project_page()
-            except Exception:
-                logger.exception("Could not copy a dropped file into the project")
+                placed, failed = [], []
+                for path in paths:
+                    try:
+                        placed.extend(project_files.copy_in([path], workspace))
+                    except (OSError, ValueError):
+                        failed.append(path.name)
+                        logger.exception("Could not copy {} into project {}", path.name, slug)
+                if placed:
+                    self._attach(placed, slug)
+                    logger.info("FILES attached to {}: {}", slug, len(placed))
+                    self._refresh_project_page()
+                if failed:
+                    self.speak("I couldn't attach " + ", ".join(failed) + ".")
             finally:
                 with self._visual_lock:
                     self._copying -= 1
@@ -4811,11 +4868,13 @@ class Chat:
         project ("move this chat into a project")."""
         project_slug = self._project_for_message(role, content)
         if project_slug or getattr(config, "CHAT_MODE_KEEPS", True):
+            project_id = self._project_chat_scope(project_slug)["project_id"] if project_slug else None
             message_id = self.memory_store.add_message(
                 session_id=self.session_id,
                 role=role,
                 content=content,
                 project_slug=project_slug,
+                project_id=project_id,
                 model_profile=self.active_profile_name,
                 model_name=self.active_model,
             )
@@ -4973,6 +5032,13 @@ class Chat:
 
     def _handle_project_command(self, command):
         normalized = self._normalize_command_text(command)
+        build = re.fullmatch(r"(?:please\s+)?build (?:an? )?executable (?:from |for )?(.+\.py)[.!]?",
+                             str(command).strip(), re.I)
+        if build:
+            self._project_package_results = {}
+            self._project_package_declined = False
+            result = self._build_project_executable(build[1].strip(" \"'`"))
+            return self._say_local(command, result.removeprefix("exit=0\n"))
 
         if normalized in {
             "list projects",
@@ -5057,19 +5123,25 @@ class Chat:
                     reason = str(result.get("reason") or "")
                     if result.get("ok"):
                         slug = str(result.get("slug") or "")
-                        self._import_project_talk(slug)
+                        name = str(result.get("name") or slug or "the project")
                         try:
                             metadata = self.project_manager.open_project(slug)
-                            name = str(metadata.get("name") or result.get("name") or slug)
+                            name = str(metadata.get("name") or name)
+                            opened = " The project is open."
                         except Exception:
                             logger.exception("Imported project copied but local project activation failed")
-                            name = str(result.get("name") or slug or "the project")
+                            opened = " I couldn't open the copied project."
                         count = int(result.get("file_count") or 0)
-                        response = f"Imported and verified {name}. {count} files were copied, and the project is open."
+                        response = f"I copied and verified {count} files for {name}.{opened}"
                         if result.get("preserved_git"):
                             response += " I preserved its existing Git repository and history."
                         if result.get("bemo_bundle"):
                             response += " I restored its Bemo project memory and facts too."
+                        try:
+                            self._import_project_talk(slug)
+                        except (OSError, ValueError, sqlite3.DatabaseError):
+                            logger.exception("Project files imported, but its conversation is still pending")
+                            response += " I couldn't restore the chat yet. Reopen the project to retry the chat import."
                     elif reason == "no-removable-drive":
                         response = "I can't find a readable removable drive."
                     elif reason == "no-project-candidates":
@@ -6188,7 +6260,7 @@ class Chat:
         The model reads numbered controls as text and acts by number; BMO
         resolves, confirms by tier and verifies every step. One spoken OK for
         the whole plan covers ordinary changes; critical steps still ask each
-        time; at most GUI_TASK_MAX_STEPS actions per request.
+        time.
         """
         task = getattr(self, "_gui_task", None)
         if task is None:
@@ -6268,10 +6340,6 @@ class Chat:
                 return "APPROVED by the owner. I did the step that was waiting: " + self._gui_tool(waiting)
             return "APPROVED by the owner. Now do the steps with act, one at a time, checking each result."
 
-        budget = int(config.GUI_TASK_MAX_STEPS)
-        if task["steps"] >= budget:
-            return (f"STEP BUDGET USED UP ({budget} actions). Stop now and tell the owner briefly what was done "
-                    "and what is left.")
         if action == "click_seen":
             target = re.sub(r"\s+", " ", str(arguments.get("target") or "")).strip()[:120]
             if not target:
@@ -6353,7 +6421,7 @@ class Chat:
         else:
             outcome = (f"NOT VERIFIED: I did {doing}, but {result.get('note') or 'nothing visible changed'}. "
                        "Do not say it worked.")
-        logger.info("GUI task step {}/{} in {}: {}", task["steps"], budget, app_name, outcome)
+        logger.info("GUI task step {} in {}: {}", task["steps"], app_name, outcome)
         if action == "close" and result.get("verified"):
             return outcome + " The window is gone."
         if window.get("screen_only"):
@@ -7466,9 +7534,7 @@ class Chat:
             "unfinished task",
             "active task",
         }:
-            task = self.task_ledger.active_task() or self.task_ledger.latest_incomplete(
-                project_slug=self.project_manager.active_slug
-            )
+            task = self._resumable_task()
             if task:
                 request = self._normalize_spaces(str(task.get("original_request", "")))
                 words = request.split()
@@ -7483,9 +7549,7 @@ class Chat:
             return True
 
         if normalized in {"resume task", "continue task", "resume unfinished task"}:
-            task = self.task_ledger.active_task() or self.task_ledger.latest_incomplete(
-                project_slug=self.project_manager.active_slug
-            )
+            task = self._resumable_task()
             if not task:
                 response = "There isn't an unfinished task to resume."
                 self.state = State.RESPONDING
@@ -7499,6 +7563,13 @@ class Chat:
             return True
 
         return False
+
+    def _resumable_task(self):
+        slug = self.project_manager.active_slug
+        task = self.task_ledger.active_task()
+        if task and (not slug or task.get("project_slug") == slug):
+            return task
+        return self.task_ledger.latest_incomplete(project_slug=slug) or task
 
     def _handle_local_command(self, command):
         """BMO's own commands; a second try with the cleaned wording (voice-command plan V3).
@@ -7879,10 +7950,12 @@ class Chat:
     # ------------------------------------------------------------------
     def _older_memory_context(self, user_input):
         try:
+            slug = self.project_manager.active_slug
+            scope = self._project_chat_scope(slug) if slug else {}
             results = self.memory_store.search_messages(
                 user_input,
                 limit=config.MEMORY_RETRIEVAL_COUNT,
-                active_project_slug=self.project_manager.active_slug,
+                active_project_slug=slug,
                 closed_projects_hidden=True,  # a closed project's talk stays out of his answers (2026-11-01)
                 exclude_ids=set(self.chat_history_ids),
                 heat_half_life_days=config.MEMORY_HEAT_HALF_LIFE_DAYS,
@@ -7890,6 +7963,7 @@ class Chat:
                 heat_hot_threshold=config.MEMORY_HEAT_HOT_THRESHOLD,
                 heat_rank_max_boost=config.MEMORY_HEAT_RANK_MAX_BOOST,
                 candidate_multiplier=config.MEMORY_RETRIEVAL_CANDIDATE_MULTIPLIER,
+                **scope,
             )
         except Exception:
             logger.exception("Could not retrieve older conversation memory")
@@ -8875,7 +8949,8 @@ class Chat:
                 "type": "function",
                 "function": {
                     "name": "read_project_file",
-                    "description": "Read a line range from a UTF-8 text file in the active project.",
+                    "description": ("Read a line range in the active project. For an absolute path outside it, "
+                                    "use computer_control read_text with start_line and max_lines."),
                     "parameters": {
                         "type": "object",
                         "required": ["path"],
@@ -8945,18 +9020,23 @@ class Chat:
                 "type": "function",
                 "function": {
                     "name": "run_project_check",
-                    "description": ("Run a safe predefined project check, never an arbitrary shell command. "
+                    "description": ("Run a predefined project check or build, never an arbitrary shell command. "
                                     "python-gui-smoke starts each Tkinter app on a hidden screen and presses every "
-                                    "button once, reporting any crash."),
+                                    "button once. python-unittest discovers and runs standard-library Python tests. "
+                                    "python-package builds the saved Python entry point into a standalone "
+                                    "Linux executable and returns its path. Include any dynamic asset files in data."),
                     "parameters": {
                         "type": "object",
                         "required": ["kind"],
                         "properties": {
                             "kind": {
                                 "type": "string",
-                                "enum": ["python-compile", "python-gui-smoke", "pytest", "npm-test", "cargo-test",
+                                "enum": ["python-compile", "python-unittest", "python-gui-smoke", "python-package", "pytest", "npm-test", "cargo-test",
                                          "go-test"],
-                            }
+                            },
+                            "path": {"type": "string", "description": "Saved Python entry point for python-package."},
+                            "data": {"type": "array", "items": {"type": "string"},
+                                     "description": "Extra files to bundle for python-package, relative to the entry point."},
                         },
                     },
                 },
@@ -8969,9 +9049,13 @@ class Chat:
             if name == "list_project_files":
                 return pm.list_workspace_files(arguments.get("subpath", ""))
             if name == "read_project_file":
+                path = self._moved_name(arguments["path"])
+                if pm.outside_workspace(path):
+                    return ("Tool error: that file is outside the active project. Read its absolute path with "
+                            "computer_control(action='read_text', args={path, start_line, max_lines}).")
                 start = int(arguments.get("start_line", 1))
                 return pm.read_workspace_file(
-                    self._moved_name(arguments["path"]),
+                    path,
                     start,
                     int(arguments.get("end_line", start + 239)),
                     max_chars=int(config.MODEL_TOOL_RESULT_CHAR_BUDGET),
@@ -9009,6 +9093,8 @@ class Chat:
                 return pm.git_diff()
             if name == "run_project_check":
                 kind = str(arguments.get("kind", ""))
+                if kind == "python-package":
+                    return self._build_project_executable(arguments.get("path", ""), arguments.get("data", ()))
                 if not self._project_check_approved(kind):
                     return ("Not run: the owner didn't approve running the project's code this time. The files are "
                             "saved; the check runs when they ask for it.")
@@ -9024,6 +9110,67 @@ class Chat:
         except Exception as exc:
             logger.exception("Project tool {} failed", name)
             return f"Tool error: {type(exc).__name__}: {exc}"
+
+    def _build_project_executable(self, path, data=()):
+        pm = self.project_manager
+        if not pm.active_slug:
+            return "Open the project containing the Python file first."
+        if not str(path or "").strip().lower().endswith(".py"):
+            return "Choose a saved .py file in the open project."
+        if not isinstance(data, (list, tuple)) or not all(isinstance(item, str) for item in data):
+            return "List the extra resource files as paths relative to the Python script."
+        try:
+            path = pm._safe_workspace_path(self._moved_name(path), must_exist=True, writing=True)
+        except (OSError, ValueError) as exc:
+            return f"I couldn't find that Python file in this project. {exc}"
+        if not path.is_file():
+            return "Choose a saved .py file in the open project."
+        if getattr(self, "_project_package_declined", False) or not self._project_check_approved("python-package"):
+            self._project_package_declined = True
+            return "Not run: the executable build was not approved. The Python source is saved."
+        try:
+            digest = _sha256(path)
+        except OSError as exc:
+            return f"I couldn't read the Python source. {exc}"
+        try:
+            options = {"data": data} if data else {}
+            report = pm.run_project_check("python-package", 180, path=str(path), **options)
+        except (OSError, ValueError) as exc:
+            report = f"Executable build failed. {exc}"
+        self._project_package_results = {**getattr(self, "_project_package_results", {}),
+                                         str(path): (report, digest, tuple(data))}
+        return report
+
+    @staticmethod
+    def _wants_project_executable(request):
+        for line in re.split(r"[.!?](?:\s+|$)|\n", str(request)):
+            if (re.search(r"\b(?:build|package|bundle|turn|make|compile|create)\b.{0,90}\bexecutable\b", line, re.I)
+                    and not re.search(r"\b(?:don't|do not|never|without)\b", line, re.I)):
+                return True
+        return False
+
+    def _finish_requested_package(self):
+        if getattr(self, "_project_package_declined", False):
+            return "The executable build was not approved. The Python source is saved."
+        results = getattr(self, "_project_package_results", {})
+        if results:
+            path = next(reversed(results))
+            report, digest, data = results[path]
+            if report.startswith("exit=0\n"):
+                try:
+                    changed = _sha256(Path(path)) != digest
+                except OSError:
+                    changed = True
+                if changed:
+                    report = self._build_project_executable(path, data)
+            return report.removeprefix("exit=0\n")
+        pm = self.project_manager
+        written = getattr(pm, "written", ()) or ()
+        paths = dict.fromkeys(str(path) for path in written if str(path).lower().endswith(".py"))
+        if len(paths) == 1:
+            return self._build_project_executable(next(iter(paths))).removeprefix("exit=0\n")
+        return ("I need the Python entry point to build the executable. "
+                "Say or type build executable followed by its .py path.")
 
     def _into_project(self, path):
         """A file a brain names by a path outside the open project goes in the project under its own name, where
@@ -9150,6 +9297,7 @@ class Chat:
         if not apps or not self._project_check_approved("python-gui-smoke"):
             return ""
         report = pm.run_project_check("python-gui-smoke", config.PROJECT_TOOL_CHECK_TIMEOUT_SECONDS, apps=apps)
+        self._note_tool_for_work_log("run_project_check", {"kind": "python-gui-smoke"}, report)
         if report.startswith("exit="):
             self._gui_checked = {**checked, **apps}
         name = ", ".join(apps)
@@ -9189,12 +9337,50 @@ class Chat:
         if approved and approved["slug"] == slug and time.monotonic() < approved["until"]:
             return True
         name = self.project_manager._read_metadata(slug).get("name") or slug
-        question = f"I'd like to run the tests in the {name} project. That runs its code. Say Hey BMO, yes, or just say no."
+        if kind == "python-package":
+            question = (f"Build the Linux executable in {name}? Building can run project code. "
+                        "Type yes, say Hey BMO, yes, or say no.")
+        else:
+            question = f"I'd like to run the tests in the {name} project. That runs its code. Say Hey BMO, yes, or just say no."
         if not self._confirm_by_voice(question, tag="PROJECT_CHECK_APPROVAL", target=f"{slug}:{kind}",
                                       timeout=float(config.GUI_APPROVAL_TIMEOUT_SECONDS)):
             return False
         self._project_check_ok = {"slug": slug, "until": time.monotonic() + float(config.PROJECT_CHECK_OK_SECONDS)}
         return True
+
+    _PROJECT_VERIFICATION = re.compile(
+        r"(?<!to )\b(?:run|rerun|execute)\s+(?:(?:the|any|a|appropriate|automated|functional|relevant)\s+)*"
+        r"(?:verification|tests?|checks?|regressions?|smoke tests?)\b"
+        r"|\b(?:test|verify)\s+(?:it|them|that|whether|the (?:feature|app|client|relay|program|implementation))\b",
+        re.I,
+    )
+    _FUNCTIONAL_CHECKS = {"python-unittest", "pytest", "npm-test", "cargo-test", "go-test"}
+
+    def _finish_coding_verification(self, request):
+        """Use results for this revision only. Run one discoverable Python test suite after saving if needed."""
+        pm = self.project_manager
+        if not pm.active_slug or not self._PROJECT_VERIFICATION.search(request):
+            return "", ""
+        writes = len(pm.written)
+        checks = {kind: passed for kind, passed, revision in getattr(self, "_project_check_evidence", [])
+                  if revision == writes and kind in self._FUNCTIONAL_CHECKS}
+        report = ""
+        workspace = pm.active_workspace
+        if not checks and workspace and (any(workspace.glob("test_*.py")) or any((workspace / "tests").glob("test_*.py"))):
+            kind = "pytest" if re.search(r"\bpytest\b", request, re.I) else "python-unittest"
+            arguments = {"kind": kind}
+            output = self._execute_project_tool("run_project_check", arguments)
+            self._note_tool_for_work_log("run_project_check", arguments, output)
+            from systems.worklog import check_result
+            result = check_result(output)
+            report = f"[{kind}]\n{output[-3000:]}"
+            if result is not None:
+                checks[kind] = result
+        if not checks:
+            return report, "The requested functional checks still need to run on the saved project files."
+        if not all(checks.values()):
+            return report, "A functional check failed on the current files. The failure still needs to be fixed and retested."
+        return report, ""
 
     def _save_code_blocks(self, request, response):
         """Save the files Coding wrote as code blocks; return a sentence saying where ('' if none).
@@ -10395,8 +10581,11 @@ class Chat:
     def _run_model_agent(self, user_input, *, suppress_handoffs=False):
         """Run one role, with a no-handoff recovery path for rejected routes."""
         self._last_done_reason = None
+        self._coding_work_stalled = False
         self._thinking_notices_said = 0
         self._project_tool_wrote = False
+        self._project_package_results = {}
+        self._project_package_declined = False
         self._agent_request = str(user_input or "")
         self._code_path_redirects = {}
         self._code_turn_created = set()
@@ -10411,6 +10600,8 @@ class Chat:
         self._last_agent_streamed_text = False
         self._last_agent_streamed_speech = False
         execution_required = requires_verified_computer_action(user_input)
+        from systems.code_blocks import wants_files
+        writing_code = bool(self.active_profile.get("project_tools") and wants_files(user_input))
         execution_nudge_sent = False
         use_project_tools = bool(
             config.ENABLE_PROJECT_TOOLS
@@ -10444,29 +10635,48 @@ class Chat:
                     "files only when they help. Local desktop checks are unnecessary for this request."
                 ),
             })
+        if writing_code and use_project_tools and self._PROJECT_VERIFICATION.search(user_input):
+            messages.insert(max(1, len(messages) - 1), {
+                "role": "system",
+                "content": (
+                    "The owner asked to verify the implementation. Supply runnable tests for the requested behavior. "
+                    "For Python, put standard-library unittest tests in tests/test_*.py so BMO can run them after "
+                    "saving your files. Report checks only from actual results."
+                ),
+            })
+        if self.active_profile.get("project_tools") and re.search(
+            r"\bbe?mo(?:['’]s)?\s+(?:repo(?:sitory)?|source(?:\s+code)?|codebase)\b", user_input, re.I
+        ):
+            messages.insert(max(1, len(messages) - 1), {
+                "role": "system",
+                "content": (
+                    f"The running BMO source root is {config.APP_ROOT}. Its entry point is app.py. "
+                    "Use the active project checkout if it contains the BMO source. Otherwise inspect the running "
+                    "checkout via computer_control read_text with absolute paths and small line ranges. Skip broad "
+                    "home searches. Save deliverable files in the active project, with integration changes to an "
+                    "outside checkout supplied as a named unified .patch file. Say which checkout the patch applies to. "
+                    "Verify project files using run_project_check when applicable and report only checks that ran."
+                ),
+            })
         gui_intro = self._gui_preobserve(tools)
         if gui_intro:
             messages.extend(gui_intro)
         gui_nudge_sent = False
         if execution_required:
+            execution_instruction = (
+                "Write the requested files. If they already exist on disk, use computer_control for the requested "
+                "run or launch. BMO saves named code blocks after generation, so report execution as pending if the "
+                "files are only in your reply. Never claim execution without a successful result."
+                if writing_code else
+                "This is a real computer-execution request. Use computer_control to actually run, "
+                "launch, or open the requested item before saying it happened. Never simulate output "
+                "or claim success without the tool result. If confirmation is required, ask for it."
+            )
             instruction = {
                 "role": "system",
-                "content": (
-                    "This is a real computer-execution request. Use computer_control to actually run, "
-                    "launch, or open the requested item before saying it happened. Never simulate output "
-                    "or claim success without the tool result. If confirmation is required, ask for it."
-                ),
+                "content": execution_instruction,
             }
             messages.insert(max(1, len(messages) - 1), instruction)
-        use_engineering_tools = bool(
-            config.ENABLE_ENGINEERING_TOOLS and self.active_profile.get("engineering_tools")
-        )
-        max_rounds = max(
-            1,
-            int(config.SHARED_TOOL_MAX_ROUNDS),
-            int(config.PROJECT_TOOL_MAX_ROUNDS if use_project_tools else 1),
-            int(config.ENGINEERING_TOOL_MAX_ROUNDS if use_engineering_tools else 1),
-        )
         # Heavy Coding may emit large code blocks. Preserve the existing behavior
         # of speaking a compact coding summary after generation instead of
         # streaming raw source code through TTS. All other roles can speak as
@@ -10509,8 +10719,9 @@ class Chat:
             self.state = State.THINKING
         final_response = ""
         calls_made = set()
+        stalled_round = False
         try:
-            for _ in range(max_rounds):
+            while True:
                 if self._turn_cancelled() or getattr(self, "_turn_abort_reason", None):
                     return ""
 
@@ -10534,6 +10745,16 @@ class Chat:
                         assistant_message["content"] = rest
                         assistant_message["tool_calls"] = recovered
                 if not tool_calls:
+                    if not (content or "").strip():
+                        messages.pop()
+                        if stalled_round:
+                            self._coding_work_stalled = writing_code
+                            break
+                        stalled_round = True
+                        messages.append({"role": "system", "content": (
+                            "The previous response was empty. Continue with the available tools or give a factual "
+                            "status with any finished files and the work that remains.")})
+                        continue
                     tool_names = {
                         str(x.get("function", {}).get("name", "")) for x in tools
                         if isinstance(x, dict)
@@ -10558,6 +10779,7 @@ class Chat:
                         continue
                     if (
                         execution_required
+                        and not writing_code
                         and not getattr(self, "_computer_execution_attempted", False)
                         and "computer_control" in tool_names
                         and not execution_nudge_sent
@@ -10583,7 +10805,13 @@ class Chat:
                 for call in tool_calls:
                     name, arguments = self._tool_call_parts(call)
                     denied = firmware_only and name not in offered
-                    key = json.dumps((name, {} if denied else arguments), sort_keys=True, default=str)
+                    # Reads and tests can legitimately be repeated after project files change.
+                    revision = None
+                    if name in {"list_project_files", "read_project_file", "search_project", "run_project_check"}:
+                        revision = len(getattr(self.project_manager, "written", ()))
+                    elif name == "gui" and arguments.get("action") == "observe":
+                        revision = (getattr(self, "_gui_task", None) or {}).get("steps", 0)
+                    key = json.dumps((name, {} if denied else arguments, revision), sort_keys=True, default=str)
                     if key not in calls_made:
                         calls_made.add(key)
                         fresh_calls.append(call)
@@ -10592,12 +10820,22 @@ class Chat:
                         assistant_message.pop("tool_calls", None)
                         if not content:
                             messages.pop()
-                        final_response = content
-                        break
+                        if stalled_round:
+                            self._coding_work_stalled = writing_code
+                            final_response = content
+                            break
+                        stalled_round = True
+                        messages.append({"role": "system", "content": (
+                            "Those calls already ran with the same inputs. Use their results, choose a different "
+                            "action, or report what remains.")})
+                        continue
                     assistant_message["tool_calls"] = [self._tool_call_for_message(call) for call in fresh_calls]
+                stalled_round = False
                 part_saved = None
                 written = []
                 for number, call in enumerate(fresh_calls):
+                    if self._turn_cancelled() or getattr(self, "_turn_abort_reason", None):
+                        return ""
                     name, arguments = self._tool_call_parts(call)
                     logger.info("Bemo tool call: {}({})", name, self._tool_args_summary(arguments))
                     started = time.monotonic()
@@ -10665,17 +10903,6 @@ class Chat:
                 # A vision role may have selected an image during a tool round.
                 self._ensure_selected_images_on_messages(messages)
 
-            if not final_response and not self._turn_cancelled():
-                messages.append({
-                    "role": "system",
-                    "content": (
-                        "Tool budget is exhausted. Give a concise factual status. If another specialist "
-                        "must continue, explain which input or resource is missing. Do not start another model handoff."
-                    ),
-                })
-                _assistant, final_response, _tool_calls = self._stream_chat_round(
-                    messages, [], allow_speech=allow_stream_speech
-                )
         finally:
             self._specialist_chat_turn = False
             if self._project_tool_wrote:
@@ -11310,8 +11537,8 @@ class Chat:
         wall = compaction.load_wall(folder)
         notes, _through = compaction.load_notes(folder)
         # The chat scrolls back to the newest compact wall; before it, the running notes (2026-12-09).
-        talk = (store.load_project_recent(slug, project_screen.TALK_KEPT, since=meta.get("created_at"),
-                                          after_id=(wall or {}).get("through", 0))
+        talk = (store.load_project_recent(slug, project_screen.TALK_KEPT,
+                                          after_id=(wall or {}).get("through", 0), **self._project_chat_scope(slug, meta))
                 if store is not None else [])
         return project_screen.page(meta.get("name") or slug, meta.get("status") or "active",
                                    worked.isoformat() if worked else None, plan.load(workspace),
@@ -11378,13 +11605,17 @@ class Chat:
         self._prompt_ratios = {}
         self._project_read_tools = {}
         self._chat_notes = ""  # chat mode's notes belong to its chat, which starts again here
+        if slug and store is not None:
+            try:
+                self._import_project_talk(slug)
+            except (OSError, ValueError, sqlite3.DatabaseError):
+                logger.exception("Could not restore the project's pending chat import")
         self._load_running_notes(slug)
         self._sync_file_fields(slug)
         if slug and store is not None:
             try:
-                since = (self.project_manager._read_metadata(slug) or {}).get("created_at")
-                rows = store.load_project_recent(slug, int(config.PROJECT_TALK_RESTORE_MESSAGES), since=since,
-                                                 after_id=self._notes.get("through", 0))
+                rows = store.load_project_recent(slug, int(config.PROJECT_TALK_RESTORE_MESSAGES),
+                                                 after_id=self._notes.get("through", 0), **self._project_chat_scope(slug))
             except Exception:
                 logger.exception("Could not read the project's earlier conversation")
                 rows = []
@@ -11670,9 +11901,13 @@ class Chat:
         return ((warned and self._chat_fullness() >= float(config.COMPACT_MUST_AT))
                 or bool(ctx and tokens >= float(config.COMPACT_PROMPT_TOKENS) * ctx))
 
+    def _update_input_locked(self):
+        view = getattr(self, "update_view", None)
+        return bool(view and view.active)
+
     def typing_locked(self):
-        """True while BMO tidies up the chat: the typing box takes nothing until he's done. The window's thread."""
-        return bool(getattr(self, "_compacting_required", False))
+        """Keep the typing box closed during compaction or an update."""
+        return self._update_input_locked() or bool(getattr(self, "_compacting_required", False))
 
     # Leaving a big project chat (2026-12-10, the owner's idea): it's tidied up first, while the brain still holds it (the
     # fold reads only the request), so the project opens again with a short read from scratch. Locked like any tidy-up.
@@ -11986,6 +12221,12 @@ class Chat:
         self.speak(line)
         self.state = State.DONE
 
+    def _project_chat_scope(self, slug, metadata=None, *, since=None):
+        metadata = self.project_manager._read_metadata(slug) if metadata is None else metadata
+        # Old local rows have no ID and retain their date cutoff. Imported projects start with identified rows.
+        return {"project_id": metadata.get("chat_import_key") or metadata.get("project_id"),
+                "since": None if metadata.get("chat_import_key") else since or metadata.get("created_at")}
+
     def _project_talk_for_export(self):
         """The open project's talk since its running notes, from BMO's own database: it goes along with an export."""
         from systems import compaction
@@ -11994,7 +12235,8 @@ class Chat:
             return []
         try:
             _, through = compaction.load_notes(pm.project_dir(pm.active_slug))
-            return store.load_project_recent(pm.active_slug, 100000, after_id=through)
+            return store.load_project_recent(pm.active_slug, 100000, after_id=through,
+                                             **self._project_chat_scope(pm.active_slug))
         except Exception:
             logger.exception("Could not read the project's talk for the export")
             return []
@@ -12007,22 +12249,31 @@ class Chat:
         path = pm.project_dir(slug) / "conversation.jsonl" if slug else None
         if store is None or path is None or not path.is_file():
             return 0
-        ids = []
         try:
-            for line in path.read_text(encoding="utf-8").splitlines():
-                message = json.loads(line) if line.strip() else None
-                if isinstance(message, dict) and message.get("role") in ("user", "assistant") and message.get("content"):
-                    ids.append(int(store.add_message(
-                        session_id=self.session_id, role=message["role"], content=str(message["content"]),
-                        project_slug=slug, model_profile=self.active_profile_name, model_name=self.active_model) or 0))
-            notes, _ = compaction.load_notes(pm.project_dir(slug))
-            if notes:
-                compaction.save_notes(pm.project_dir(slug), notes, min(ids) - 1 if ids else 0)
+            messages = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        except FileNotFoundError:
+            return 0  # a concurrent open may just have finished the import
+        if any(not isinstance(row, dict) or row.get("role") not in ("user", "assistant")
+               or not isinstance(row.get("content"), str) or not row["content"].strip() for row in messages):
+            raise ValueError("Invalid message in imported conversation")
+        metadata = pm._read_metadata(slug)
+        key = metadata.get("chat_import_key") or f"{slug}:{metadata.get('project_id')}:{metadata.get('imported_at')}"
+        count = store.import_project_messages(import_key=key, session_id=self.session_id, project_slug=slug,
+                                              project_id=self._project_chat_scope(slug, metadata)["project_id"],
+                                              model_profile=self.active_profile_name, model_name=self.active_model,
+                                              messages=messages)
+        # Older imports can still have a pending file and a foreign cutoff. A new import resets it before publication.
+        if not metadata.get("chat_import_key"):
+            notes, through = compaction.load_notes(pm.project_dir(slug))
+            if through:
+                wall = compaction.load_wall(pm.project_dir(slug))
+                compaction.save_notes(pm.project_dir(slug), notes, 0, {**wall, "through": 0} if wall else None)
+        try:
             path.rename(path.with_name("conversation.imported.jsonl"))
-        except Exception:
-            logger.exception("Could not bring in the imported project's talk")
-        logger.info("PROJECT import brought {} messages of its talk", len(ids))
-        return len(ids)
+        except FileNotFoundError:
+            pass
+        logger.info("PROJECT import brought {} messages of its talk", count)
+        return count
 
     def _move_chat_to_project(self, name, *, fold_first=False):
         """A new project named `name` with this chat in it (and its notes), opened in project mode, the conversation
@@ -12049,7 +12300,8 @@ class Chat:
         with self._history_guard():
             ids = [int(self.memory_store.add_message(
                 session_id=self.session_id, role=message.get("role", "user"), content=message.get("content", ""),
-                project_slug=slug, model_profile=self.active_profile_name, model_name=self.active_model) or 0)
+                project_slug=slug, project_id=metadata.get("project_id"), model_profile=self.active_profile_name,
+                model_name=self.active_model) or 0)
                 for message in everything]
             kept = len(self.chat_history)
             folded = len(everything) - kept
@@ -12241,7 +12493,7 @@ class Chat:
         tool_chars = len(json.dumps(tools, ensure_ascii=False, default=str)) if tools else 0
         through = int(self._notes.get("through") or 0)
         rows = self.memory_store.messages_after(through, limit=len(self.chat_history_ids) + 1, before_id=cut_id,
-                                                project_slug=slug, since=since)
+                                                project_slug=slug, **self._project_chat_scope(slug, since=since))
         notes_limit = int(config.COMPACT_NOTES_CHARS)
         if len(rows) == 1 and compaction.retain_verbatim(notes, rows, notes_limit):
             return None  # Save the single message verbatim from the archive, without a model pass.
@@ -12311,11 +12563,11 @@ class Chat:
         from systems import compaction
         pm = self.project_manager
         folded = 0
+        scope = self._project_chat_scope(slug, since=since)
         while not cancel.is_set():
             notes = self._running_notes()
             through = int(self._notes.get("through") or 0)
-            rows = self.memory_store.messages_after(through, limit=200, before_id=cut_id, project_slug=slug,
-                                                    since=since)
+            rows = self.memory_store.messages_after(through, limit=200, before_id=cut_id, project_slug=slug, **scope)
             if not rows:
                 break
             limit = int(config.COMPACT_SLICE_CHARS)
@@ -12454,7 +12706,7 @@ class Chat:
             logger.exception("Could not open project")
             line = "I couldn't open that project."
         else:
-            if pm.active_slug != before:
+            if pm.active_slug != before or (pm.project_dir(slug) / "conversation.jsonl").is_file():
                 self._project_changed()
             self._show_projects(mode)
             name = metadata.get("name") or slug
@@ -12617,7 +12869,7 @@ class Chat:
         pm = self.project_manager
         previous = None
         if store is not None and not measurement:
-            rows = store.load_project_recent(slug, 8, since=pm._read_metadata(slug).get("created_at"))
+            rows = store.load_project_recent(slug, 8, **self._project_chat_scope(slug))
             previous = next((row for row in reversed(rows) if row["role"] == "assistant"), None)
         title = "Log a bench test" if measurement else "Save a project fact"
         names = ["Name", "Measured value" if measurement else "Value", "Units", "File or reference: TITLE (optional)"]
@@ -13476,6 +13728,9 @@ class Chat:
             if passed is not None:
                 kind = str((arguments or {}).get("kind", "check")) if isinstance(arguments, dict) else "check"
                 record["checks"].append({"kind": kind, "passed": passed})
+                self.__dict__.setdefault("_project_check_evidence", []).append(
+                    (kind, passed, len(getattr(self.project_manager, "written", ())))
+                )
         if name in ("make_cad_part", "make_cad_model"):
             try:
                 stl = Path(json.loads(output_text).get("stl_path", ""))
@@ -13485,14 +13740,20 @@ class Chat:
             except (ValueError, TypeError, AttributeError):
                 pass
 
-    def _finish_work_log(self, user_input, full_response, *, failed=False):
+    def _finish_work_log(self, user_input, full_response, *, failed=False, incomplete=False):
         """The turn is over and BMO has finished talking: write its entry, off the answer's path."""
         record, self._turn_log = getattr(self, "_turn_log", None), None
         if not record:
             return
         pm = self.project_manager
         files = record["files"] + (pm.take_written() if hasattr(pm, "take_written") else [])
-        outcome = "error" if failed else "stopped" if self._turn_cancelled() else "done"
+        outcome = "done"
+        if failed:
+            outcome = "error"
+        elif self._turn_cancelled():
+            outcome = "stopped"
+        elif incomplete:
+            outcome = "incomplete"
         self._last_work_outcome = outcome
         self._last_work_turn = {"files": list(files), "checks": list(record["checks"]), "tools": list(record["tools"])}
         if not (full_response or files or record["tools"]) and outcome == "done":
@@ -13530,7 +13791,9 @@ class Chat:
         self._computer_execution_last_error = ""
         self._computer_action_pending = False
         self._computer_action_pending_summary = ""
-        # Milestone 3: one plan approval and one step budget per request.
+        self._coding_work_stalled = False
+        self._project_check_evidence = []
+        # A GUI plan's approval and observed controls are scoped to one request.
         escalation = getattr(self, "_gui_escalation", None)
         self._gui_task = {"steps": 0, "escalated": bool(escalation)}
         if isinstance(escalation, dict) and escalation.get("app"):
@@ -13597,6 +13860,8 @@ class Chat:
         task_should_complete = True
         announce = None
         turn_failed = False
+        unfinished_work = ""
+        saved_note = ""
         self._start_work_log()
 
         try:
@@ -13694,8 +13959,11 @@ class Chat:
                                       f"the {name.lower()} brain.")
                     route_label = None
                 if not route_label:
-                    candidate = self._ground_execution_response(user_input, candidate)
                     role = ((getattr(self, "active_profile", None) or {}).get("role") or self.active_profile_name)
+                    package_requested = (role == "coding" and self.project_manager.active_slug
+                                         and self._wants_project_executable(user_input))
+                    source_response = candidate
+                    candidate = self._ground_execution_response(user_input, candidate)
                     if role == "coding":
                         candidate = self._strip_coding_self_recommendation(candidate)
                     full_response = candidate
@@ -13711,13 +13979,22 @@ class Chat:
                             # complete artifact/result is available. Files it wrote as
                             # code blocks are saved first, and said first.
                             from systems.code_blocks import STRAY_TAGS
+                            authored_response = STRAY_TAGS.sub("", source_response).strip()
                             full_response = STRAY_TAGS.sub("", full_response).strip()
-                            saved_note = self._save_code_blocks(user_input, full_response)
+                            saved_note = self._save_code_blocks(user_input, authored_response)
                             if (getattr(self, "_last_done_reason", None) == "length"
-                                    and full_response.count("```") % 2):
+                                    and authored_response.count("```") % 2):
                                 # Cut off inside a code block: that file never closed, so it isn't saved; said, never
                                 # left as a reply that sounds finished (2026-12-13).
                                 saved_note = f"{saved_note} {self.CODE_CUT_OFF}".strip()
+                                unfinished_work = "The response reached its length limit. Finish and verify the remaining files."
+                            if self._coding_work_stalled:
+                                unfinished_work = "The coding run stopped making progress. The task is still open."
+                            verification, verification_pending = self._finish_coding_verification(user_input)
+                            if verification:
+                                full_response = f"{full_response}\n\n{verification}"
+                            if verification_pending:
+                                unfinished_work = f"{unfinished_work} {verification_pending}".strip()
                             moved = [n for n in getattr(self, "_moved_into_project", []) if n not in saved_note]
                             if moved:  # a brain's tool wrote a file named outside the project into it
                                 saved_note = (saved_note + " " if saved_note else "") + self._moved_sentence(moved)
@@ -13737,11 +14014,19 @@ class Chat:
                                 full_response = f"{saved_note}{where}\n\n{full_response}"
                             if saved_note and summary.startswith("All done."):
                                 summary = ""  # the saved note already says what happened and where
+                            if unfinished_work:
+                                summary = unfinished_work
+                                full_response = f"{full_response}\n\n{unfinished_work}"
                             self.speak(
                                 f"{saved_note} {summary}".strip() if saved_note else summary,
                                 display_text=full_response,
                             )
-                            tried = getattr(self, "_try_new_app", lambda: "")()  # (older test harnesses lack it)
+                            if package_requested:
+                                packaged = self._finish_requested_package()
+                                self.speak(packaged)
+                                full_response = f"{full_response}\n\n{packaged}"
+                            tried = ("" if package_requested and getattr(self, "_project_package_declined", False)
+                                     else getattr(self, "_try_new_app", lambda: "")())
                             if tried:  # kept in the chat, so "fix it" has what the check found
                                 full_response = f"{full_response}\n\n{tried}"
                         elif not self._last_agent_streamed_speech:
@@ -13750,7 +14035,11 @@ class Chat:
                             self.speak(full_response, display_text=full_response)
                         self.state = State.THINKING
                     else:
-                        full_response = self._empty_answer_line()
+                        if self._coding_work_stalled:
+                            unfinished_work = "The coding run stopped making progress. The task is still open."
+                            full_response = unfinished_work
+                        else:
+                            full_response = self._empty_answer_line()
                         self.state = State.RESPONDING
                         self.speak(full_response)
                     if manual_tip:
@@ -13881,6 +14170,14 @@ class Chat:
                 self.voice_gate.wake()
                 self.voice_gate.followup_armed_until = time.monotonic() + 20.0
                 full_response = f"{full_response}\n\n{offer}"
+            if unfinished_work:
+                task_should_complete = False
+                if config.ENABLE_TASK_LEDGER:
+                    self.task_ledger.checkpoint(
+                        role=str(self.active_profile.get("route_label") or self.active_profile_name),
+                        summary="Project work is still open.", completed_work=saved_note,
+                        remaining_work=unfinished_work, files=list(getattr(self.project_manager, "written", ())),
+                    )
             if full_response:
                 self._record_message("assistant", full_response)
                 summary_started = time.monotonic()
@@ -13917,7 +14214,7 @@ class Chat:
                 except Exception:
                     logger.exception("Could not checkpoint failed task")
         finally:
-            self._finish_work_log(user_input, full_response, failed=turn_failed)
+            self._finish_work_log(user_input, full_response, failed=turn_failed, incomplete=bool(unfinished_work))
             self._active_user_text = ""
             self._routing_hops_in_turn = 0
             self._recent_routing_context_cache = ""
@@ -14075,6 +14372,7 @@ class Chat:
             cursor,
             limit=config.PROJECT_SUMMARY_BATCH_MESSAGES,
             project_slug=slug,
+            **self._project_chat_scope(slug),
         )
         if len(batch) < config.PROJECT_SUMMARY_BATCH_MESSAGES:
             return

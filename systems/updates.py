@@ -9,7 +9,7 @@ Installing, in BMO's own folder (the previous version is simply the previous com
 checkout and the start-at-login service never moves):
   1. refuse if the folder has changes that aren't committed (a developer's copy, like the owner's);
   2. a small backup of BMO's data (~/.bemo/update-backups, the last three are kept);
-  3. check out the tag; install the package list again only if it changed;
+  3. check out the tag; install missing Linux packages after one desktop authorization, then refresh Python packages;
   4. run the self-test; if it fails, go back at once;
   5. restart BMO. If the new version crashes before it is ready, the Supervisor goes back to the previous
      version and says so. There's no time limit: the first start can sit in the setup screen for hours
@@ -19,6 +19,7 @@ State: ~/.bemo/install/update.json.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -27,9 +28,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
+LOG = logging.getLogger("bemo-updates")
 KEEP_BACKUPS = 3
 BACKUP_SKIP = {"models", "wine-screensavers", "screensavers", "games", "install-cache", "runtime", "logs",
                "update-backups", "source-upgrade-backups", "cache"}
@@ -41,6 +44,19 @@ VERIFYING, STARTED, OK, ROLLED_BACK, FAILED = "verifying", "started", "ok", "rol
 # update that stalls, or is cut off by a crash or the power, is put back (2026-12-13: it was left on the untested
 # version with nothing saved to go back with).
 INSTALLING = "installing"
+UPDATE_ROWS = (("signature", "Verify release signature"), ("backup", "Back up BMO data"),
+               ("checkout", "Install signed release"),
+               ("system", "Linux packages"), ("python", "Python packages"),
+               ("test", "Run self-test"), ("restart", "Restart and verify"), ("downloads", "Queue new downloads"))
+_APT_INSTALL = (
+    '/usr/bin/apt-get -o DPkg::Lock::Timeout=120 -o APT::Update::Error-Mode=any update && '
+    'DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get -y --no-remove -o DPkg::Lock::Timeout=120 '
+    '-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install -- "$@"'
+)
+
+
+def _ignore_progress(key, status, detail=""):
+    pass
 
 
 def version_of(text: str) -> tuple[int, ...] | None:
@@ -125,8 +141,19 @@ class Updater:
     def save(self, data: dict) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, self.state_path)
+        try:
+            with tmp.open("w", encoding="utf-8") as handle:
+                handle.write(json.dumps(data, indent=2) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self.state_path)
+            directory = os.open(self.state_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     # --- installing ---
     def backup(self, label: str) -> Path:
@@ -150,12 +177,30 @@ class Updater:
                     shutil.copy2(item, destination)
             for database in self.data.rglob("*.sqlite3"):
                 relative = database.relative_to(self.data)
-                if relative.parts[0] in BACKUP_SKIP or "backups" in relative.parts:
+                if (relative.parts[0] in BACKUP_SKIP
+                        or (len(relative.parts) > 1 and relative.parts[1] in BACKUP_SKIP_INSIDE.get(relative.parts[0], ()))):
+                    continue
+                # Never write into a directory represented by a symlink in the backup.
+                if any((self.data.joinpath(*relative.parts[:n])).is_symlink() for n in range(1, len(relative.parts))):
                     continue
                 copy = target / relative
                 copy.parent.mkdir(parents=True, exist_ok=True)
-                with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as source, sqlite3.connect(copy) as dest:
-                    source.backup(dest)
+                if database.is_symlink():
+                    copy.symlink_to(database.readlink())
+                    continue
+                try:
+                    with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as source:
+                        with closing(sqlite3.connect(copy)) as dest:
+                            source.backup(dest)
+                except sqlite3.DatabaseError as exc:
+                    if (len(relative.parts) < 4 or relative.parts[0] != "projects" or relative.parts[2] != "workspace"
+                            or (getattr(exc, "sqlite_errorcode", 0) & 0xff) not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)):
+                        raise OSError(f"Could not back up {relative}") from exc
+                    LOG.warning("Preserving unreadable project database as raw files: %s", relative)
+                    for suffix in ("", "-wal", "-shm"):
+                        original = database.with_name(database.name + suffix)
+                        if original.is_file():
+                            shutil.copy2(original, copy.with_name(copy.name + suffix), follow_symlinks=False)
             (target / DONE_MARK).write_text(time.strftime("%Y-%m-%d %H:%M:%S") + "\n", encoding="utf-8")
         except BaseException:
             shutil.rmtree(target, ignore_errors=True)  # never left half made, to pile up on each try
@@ -182,34 +227,72 @@ class Updater:
                              timeout=600, check=False, env=dict(os.environ, BEMO_DATA_DIR=temp))
         return done.returncode == 0
 
-    def install(self, update: Update) -> dict:
+    def install(self, update: Update, progress=_ignore_progress) -> dict:
         """Steps 1-4. On success the caller restarts BMO; the Supervisor watches the first start."""
         if self.git("status", "--porcelain", "--untracked-files=no").stdout.strip():
             return {"ok": False, "reason": "local_changes"}
+        progress("signature", "running")
+        tag = self.git("rev-parse", "--verify", f"refs/tags/{update.tag}").stdout.strip()
+        if not tag or not self.verified(tag):
+            progress("signature", "failed")
+            return {"ok": False, "reason": "unsigned"}
+        progress("signature", "done")
         previous = self.git("rev-parse", "HEAD").stdout.strip()
         previous_version = self.current_version()
+        progress("backup", "running")
         try:
             backup = self.backup(f"before-{update.tag}")
         except OSError:
+            progress("backup", "failed")
             return {"ok": False, "reason": "backup"}  # nothing changed yet
-        if self.git("checkout", "--quiet", "--detach", update.tag).returncode != 0:
-            return {"ok": False, "reason": "checkout failed"}
-        record = {"status": INSTALLING, "from": previous, "from_version": list(previous_version or ()),
+        progress("backup", "done")
+        record = {"status": INSTALLING, "from": previous, "from_version": list(previous_version or ()), "to_ref": tag,
                   "to": update.tag, "to_version": list(update.version), "started_at": self.clock(),
                   "backup": str(backup)}
-        self.save(record)  # the way back, before anything that can stall
+        progress("checkout", "running")
         try:
-            if not self._packages(previous, update.tag):
+            self.save(record)  # Persist the way back before touching the checkout.
+        except OSError:
+            progress("checkout", "failed", "Could not save recovery state")
+            return {"ok": False, "reason": "update-state"}
+        step = "checkout"
+        try:
+            if self.git("checkout", "--quiet", "--detach", tag).returncode != 0:
+                progress(step, "failed")
+                back = self.roll_back(record, "the release checkout failed")
+                return {"ok": False, "reason": "checkout failed", "rolled_back": back}
+            progress(step, "done")
+            step = "system"
+            error = self._install_system_packages(progress)
+            if error:
+                back = self.roll_back(record, error)
+                return {"ok": False, "reason": "system-packages", "detail": error, "rolled_back": back}
+            record["system_packages_checked"] = True
+            step = "python"
+            progress(step, "running")
+            if not self._packages(previous, tag):
+                progress(step, "failed")
                 back = self.roll_back(record, "the new package list didn't install")
                 return {"ok": False, "reason": "packages", "rolled_back": back}
+            progress(step, "done")
+            step = "test"
+            progress(step, "running")
             if not self._self_test():
+                progress(step, "failed")
                 back = self.roll_back(record, "the new version failed its self-test")
                 return {"ok": False, "reason": "self-test", "rolled_back": back}
+            progress(step, "done")
         except (subprocess.TimeoutExpired, OSError):
+            progress(step, "failed")
             back = self.roll_back(record, "a step of it stopped answering")
             return {"ok": False, "reason": "stalled", "rolled_back": back}
         record["status"] = VERIFYING
-        self.save(record)
+        try:
+            self.save(record)
+        except OSError:
+            progress("restart", "failed", "Could not save verification state")
+            back = self.roll_back(record, "I couldn't save the update's verification state")
+            return {"ok": False, "reason": "update-state", "rolled_back": back}
         return {"ok": True, "tag": update.tag}
 
     def roll_back(self, record: dict | None = None, reason: str = "") -> bool:
@@ -217,22 +300,26 @@ class Updater:
         previous = record.get("from")
         if not previous:
             return False
-        current = self.git("rev-parse", "HEAD").stdout.strip()
+        # HEAD may already be the old release if recovery stopped after checkout. Compare against the
+        # attempted release to decide which packages must be restored, even on a later recovery attempt.
+        attempted = record.get("to_ref") or record.get("to") or self.git("rev-parse", "HEAD").stdout.strip()
+        checked_out = False
         # Both steps are checked (2026-10-31): a rollback that didn't happen must not be announced as one.
         try:
             checked_out = self.git("checkout", "--quiet", "--detach", previous).returncode == 0
-            restored = checked_out and self._packages(current, previous)
+            restored = checked_out and self._packages(attempted, previous)
         except (subprocess.TimeoutExpired, OSError):  # going back stalled too: said as failed, never left hanging
-            checked_out = self.git("rev-parse", "HEAD").stdout.strip() != current
             restored = False
         if not restored:
             step = "packages" if checked_out else "checkout"
             record.update(status=FAILED, reason=reason, rollback_failed=step, failed_at=self.clock(), announced=False)
+        else:
+            record.update(status=ROLLED_BACK, reason=reason, rolled_back_at=self.clock(), announced=False)
+        try:
             self.save(record)
-            return False
-        record.update(status=ROLLED_BACK, reason=reason, rolled_back_at=self.clock(), announced=False)
-        self.save(record)
-        return True
+        except OSError:
+            LOG.exception("Could not record the rollback result. The recovery record remains pending.")
+        return restored
 
     def mark_started(self) -> None:
         """The new version is up. Supervisors from 1.31.0 and before put back a version still "verifying"
@@ -260,26 +347,56 @@ class Updater:
         return self.roll_back(record, "the update stopped before it finished")
 
     def missing_system_packages(self) -> list[str]:
-        """Linux packages in this version's list (installer/apt-packages.txt) that the PC doesn't have. An update
-        installs Python packages itself, but these need the owner's password (audit 2026-10-24: OpenSCAD came
-        after the first public version, so an updated BMO would lose 3D parts without a word)."""
-        try:
-            text = (self.app / "installer" / "apt-packages.txt").read_text(encoding="utf-8")
-        except OSError:
-            return []
+        """Return the declared Linux packages that dpkg does not report as installed."""
+        text = (self.app / "installer" / "apt-packages.txt").read_text(encoding="utf-8")
         wanted = [name for line in text.splitlines() for name in line.split("#")[0].split()]
         if not wanted:
             return []
         done = self._run(["dpkg-query", "-W", "-f=${Package} ${Status}\n", *wanted], capture_output=True,
-                         text=True, timeout=60, check=False)
+                         text=True, timeout=60, check=False, env=dict(os.environ, LC_ALL="C"))
         have = {line.split()[0].split(":")[0] for line in str(done.stdout or "").splitlines()
                 if line.strip().endswith("install ok installed")}
         return [name for name in wanted if name not in have]
+
+    def _install_system_packages(self, progress) -> str:
+        """One desktop authorization for APT refresh and install. Only package names cross into the fixed command."""
+        progress("system", "running", "Checking installed packages")
+        try:
+            missing = self.missing_system_packages()
+        except (OSError, UnicodeError, subprocess.TimeoutExpired):
+            error = "I couldn't read or check this release's Linux package list"
+            progress("system", "failed", error)
+            return error
+        if not missing:
+            progress("system", "skipped", "Already installed")
+            return ""
+        if any(not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", name) for name in missing):
+            error = "the Linux package list contains an invalid name"
+        else:
+            progress("system", "running", "Approve the administrator prompt")
+            try:
+                done = self._run(
+                    ["/usr/bin/pkexec", "--disable-internal-agent", "/bin/sh", "-c", _APT_INSTALL,
+                     "BMO system dependencies", *missing], cwd="/", stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=1800, check=False,
+                )
+                if done.returncode in (126, 127):
+                    error = "Linux package installation was not authorized"
+                elif done.returncode or self.missing_system_packages():
+                    error = "some required Linux packages could not be installed"
+                else:
+                    progress("system", "done", ", ".join(missing))
+                    return ""
+            except (subprocess.TimeoutExpired, OSError, UnicodeError):
+                error = "Linux package installation could not complete"
+        progress("system", "failed", error)
+        return error
 
     def new_downloads(self) -> dict:
         """What this version added to download (the vision brain, its engine, memo hearing: 2026-12-12), put on the
         downloader's list and started in the background, if the disks have room: {"new": [...], "short_gb": GB more
         needed, 0 when it fits}. Never in the way of the update's own report."""
+        new, short, what = [], 0.0, "downloads"
         try:
             from systems import downloads
             new = downloads.reopen_for_new_extras()
@@ -297,28 +414,41 @@ class Updater:
                 what = "heavy coding brain"
             return {"new": new, "short_gb": short, "what": what}
         except Exception:
-            return {"new": [], "short_gb": 0.0, "what": "downloads"}
+            LOG.exception("Could not prepare or start the update's downloads")
+            return {"new": new, "short_gb": short, "what": what, "error": True}
 
-    def mark_ready(self) -> str | None:
+    def mark_ready(self, progress=_ignore_progress) -> str | None:
         """BMO reached "ready": confirm a verifying update, or report a switch-back once. The sentence to say."""
         record = self.state()
         if record.get("status") in (VERIFYING, STARTED):
+            progress("restart", "done")
+            # When coming from v1.39 or earlier, the previous updater would have skipped APT.
+            if not record.get("system_packages_checked"):
+                error = self._install_system_packages(progress)
+                if error:
+                    return (f"The update still needs its Linux packages because {error}. "
+                            "I'll try again the next time I start.")
+                record["system_packages_checked"] = True
+            progress("downloads", "running")
             record.update(status=OK, ready_at=self.clock())
-            missing = self.missing_system_packages()
-            record["missing_packages"] = missing
             self.save(record)
             line = f"I'm updated to version {spoken_version(tuple(record.get('to_version') or ()))}."
             added = self.new_downloads()
             what = added.get("what") or "vision brain"
+            if added.get("error"):
+                line += (" I couldn't start the new downloads. I'll retry when I start again." if added["new"]
+                         else " I couldn't check for new downloads. I'll try again when I start.")
+                progress("downloads", "failed", "Could not start" if added["new"] else "Could not check")
+                return line
             if added["new"] and added["short_gb"] > 0:
                 line += (f" My new {what} needs about {added['short_gb']:.0f} more gigabytes of free disk space. "
                          "Please free some space, and I'll try again.")
             elif added["new"]:
                 line += (f" I'm also downloading my new {what} in the background. It takes a while, and you can "
                          "use me meanwhile.")
-            if missing:
-                line += (f" This version also needs {', '.join(missing)}, which I can't install myself. "
-                         f"Open the Terminal and type: sudo apt install {' '.join(missing)}.")
+            progress("downloads", "done" if added["new"] else "skipped",
+                     "Waiting for disk space" if added["short_gb"] > 0 else
+                     "Continues in background" if added["new"] else "No new downloads")
             return line
         if record.get("status") == FAILED and record.get("rollback_failed") and not record.get("announced"):
             record["announced"] = True

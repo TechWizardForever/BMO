@@ -1473,11 +1473,18 @@ class ProjectManager:
         slug = self._active_slug
         if not slug or not self.ensure_git(slug):
             return "[git unavailable]"
-        result = self._git(slug, "diff", "--", ".", check=False)
-        text = result.stdout or result.stderr or "[no uncommitted diff]"
+        diff_args = ("diff", "--no-ext-diff", "--no-textconv")
+        reports = [
+            ("Staged changes", self._git(slug, *diff_args, "--cached", "--", ".", check=False)),
+            ("Unstaged changes", self._git(slug, *diff_args, "--", ".", check=False)),
+            ("Untracked files", self._git(slug, "ls-files", "--others", "--exclude-standard", "--", ".", check=False)),
+        ]
+        sections = [f"[{name}]\n{result.stdout or result.stderr or 'Git could not read this section.'}"
+                    for name, result in reports if result.stdout or result.stderr or result.returncode]
+        text = "\n".join(sections) or "[no uncommitted diff]"
         return text[:max_chars] + ("\n[truncated]" if len(text) > max_chars else "")
 
-    def run_project_check(self, kind: str, timeout_seconds: int = 90, *, apps=None) -> str:
+    def run_project_check(self, kind: str, timeout_seconds: int = 90, *, apps=None, path="", data=()) -> str:
         """Run one of a small fixed set of local project checks, never arbitrary shell."""
         slug = self._active_slug
         if not slug:
@@ -1490,11 +1497,18 @@ class ProjectManager:
             "cargo-test": ["cargo", "test", "--quiet"],
             "go-test": ["go", "test", "./..."],
         }
+        if normalized == "python-unittest":
+            workspace = self._workspace(slug)
+            start = "tests" if (workspace / "tests").is_dir() else "."
+            commands[normalized] = [sys.executable, "-m", "unittest", "discover", "-s", start]
         if normalized == "python-gui-smoke":
             return self._gui_smoke(slug, timeout_seconds, apps=apps)
+        if normalized == "python-package":
+            return self._package_python_script(path, timeout_seconds, data)
         command = commands.get(normalized)
         if command is None:
-            return "Unsupported check. Use python-compile, python-gui-smoke, pytest, npm-test, cargo-test, or go-test."
+            return ("Unsupported check. Use python-compile, python-unittest, python-gui-smoke, python-package, pytest, "
+                    "npm-test, cargo-test, or go-test.")
         if shutil.which(command[0]) is None and command[0] != sys.executable:
             return f"{command[0]} is not installed."
         try:
@@ -1510,9 +1524,101 @@ class ProjectManager:
         except subprocess.TimeoutExpired:
             return f"Check timed out after {timeout_seconds} seconds."
         output = result.stdout.strip()
+        if normalized == "python-unittest" and result.returncode in (0, 5) and re.search(r"(?m)^Ran 0 tests?\b", output):
+            return "Not run: unittest discovery found no tests."
         if len(output) > 10000:
             output = output[-10000:] + "\n[output truncated to final 10000 characters]"
         return f"exit={result.returncode}\n{output or '[no output]'}"
+
+    @staticmethod
+    def _python_resource_literals(source: Path) -> set[str]:
+        """Recognize literal resource paths relative to Path(__file__)."""
+        import ast
+
+        try:
+            tree = ast.parse(source.read_bytes(), filename=str(source))
+        except SyntaxError:
+            return set()  # PyInstaller reports the syntax error during the build.
+
+        def is_entry(node):
+            return (isinstance(node, ast.Call)
+                    and ((isinstance(node.func, ast.Name) and node.func.id == "Path")
+                         or (isinstance(node.func, ast.Attribute) and node.func.attr == "Path"))
+                    and len(node.args) == 1 and isinstance(node.args[0], ast.Name)
+                    and node.args[0].id == "__file__")
+
+        def literal(node):
+            return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+        def relative(node):
+            if isinstance(node, ast.Attribute) and node.attr == "parent" and is_entry(node.value):
+                return Path()
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr == "with_name" and is_entry(node.func.value) and len(node.args) == 1:
+                    name = literal(node.args[0])
+                    if name and Path(name).name == name and name not in (".", ".."):
+                        return Path(name)
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+                parent, name = relative(node.left), literal(node.right)
+                if parent is not None and name:
+                    return parent / name
+            return None
+
+        return {path.as_posix() for node in ast.walk(tree) if (path := relative(node)) is not None and path.parts}
+
+    def _python_package_data(self, source: Path, data) -> list[Path]:
+        resources = set()
+        for paths, explicit in ((self._python_resource_literals(source), False), (data, True)):
+            for name in paths:
+                relative = Path(name)
+                path = source.parent / relative
+                valid = (not relative.is_absolute() and ".." not in relative.parts and ".git" not in relative.parts
+                         and path.resolve().is_relative_to(source.parent) and path.is_file())
+                if not valid and explicit:
+                    raise ValueError(f"Choose an existing resource file beside the script or in a subfolder. {name}")
+                if valid and path.resolve() != source:
+                    resources.add(path)
+        return sorted(resources)
+
+    def _package_python_script(self, path: str, timeout_seconds: int, data=()) -> str:
+        """Publish the compiled executable only after PyInstaller succeeds."""
+        from importlib.util import find_spec
+        from tempfile import TemporaryDirectory
+        from systems.code_blocks import alternative_name
+
+        source = self._safe_workspace_path(path, must_exist=True, writing=True)
+        if not source.is_file() or source.suffix.lower() != ".py":
+            return "Not run: choose a saved .py file in the open project."
+        if find_spec("PyInstaller") is None:
+            return "Not run: PyInstaller is missing from BMO's Python environment."
+
+        resources = self._python_package_data(source, data)
+        dist = self._safe_workspace_path(str(source.parent / "dist"), writing=True)
+        dist.mkdir(exist_ok=True)
+        name = source.stem.replace("_", "-")
+        with TemporaryDirectory(prefix=".bmo-package-", dir=dist) as temporary:
+            stage = Path(temporary)
+            command = [sys.executable, "-I", "-m", "PyInstaller", "--onefile", f"--name={name}",
+                       "--distpath", str(stage / "dist"), "--workpath", str(stage / "build"),
+                       "--specpath", str(stage)]
+            for resource in resources:
+                parent = resource.relative_to(source.parent).parent
+                command.extend(["--add-data", f"{resource}:{parent.as_posix()}"])
+            command.append(str(source))
+            output, code = self._run_gui_smoke_program(command, source.parent, None, timeout_seconds)
+            if code:
+                return f"exit={code}\nPyInstaller build failed.\n{output[-4000:]}"
+            executable = stage / "dist" / name
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                return "exit=1\nPyInstaller did not produce a runnable file."
+            destination = dist / name
+            while True:
+                try:
+                    os.link(executable, destination)
+                    break
+                except FileExistsError:
+                    destination = Path(alternative_name(str(dist / name), os.path.lexists))
+        return f"exit=0\nExecutable built at {destination}"
 
     def gui_smoke_apps(self, slug, candidates=None, *, limit=3):
         """Return up to three Tkinter entry points, newest first, with their modification times."""
@@ -1974,10 +2080,18 @@ class ProjectManager:
                     "import_source": str(source),
                     "import_verified": True,
                     "imported_bemo_bundle": True,
+                    "chat_import_key": uuid.uuid4().hex,
+                    "project_summary_last_message_id": 0,
                     "git_made_by_bemo": False,  # set when BMO starts its git; never taken from the stick
                 })
                 metadata.setdefault("created_at", _utc_now())
-                metadata.setdefault("project_summary_last_message_id", 0)
+                # Imported notes cover the source archive, whose message IDs do not exist locally.
+                from systems import compaction, handoff
+                if (stage / compaction.NOTES_FILE).is_file():
+                    notes, _ = compaction.load_notes(stage)
+                    wall = compaction.load_wall(stage)
+                    compaction.save_notes(stage, notes, 0, {**wall, "through": 0} if wall else None)
+                (stage / handoff.HANDOFF_FILE).unlink(missing_ok=True)
                 self._write_new_project_scaffold(stage, name=imported_name, slug=slug, extra=metadata)
             else:
                 stage.mkdir(parents=True, exist_ok=False)
@@ -2490,10 +2604,13 @@ class ProjectManager:
 
     @staticmethod
     def _export_ignore(project_dir: Path, include_git: bool):
-        ignored_names = {"index.sqlite3", "index.sqlite3-wal", "index.sqlite3-shm"}
+        ignored_names = {"index.sqlite3", "index.sqlite3-wal", "index.sqlite3-shm", "conversation.imported.jsonl"}
 
         def ignore(directory: str, names: list[str]):
-            ignored = ignored_names.intersection(names) if Path(directory) == project_dir else set()
+            ignored = set()
+            if Path(directory) == project_dir:
+                ignored = ignored_names.intersection(names)
+                ignored.update(name for name in names if name.startswith(".bemo-drop-"))
             if not include_git and ".git" in names:
                 ignored.add(".git")
             return ignored

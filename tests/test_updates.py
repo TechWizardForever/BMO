@@ -60,11 +60,12 @@ class UpdateTests(unittest.TestCase):
         sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(path))
         return path
 
-    def write(self, version, *, signers=False, self_test_ok=True, lock="numpy==1.26.4\n"):
+    def write(self, version, *, signers=False, self_test_ok=True, lock="numpy==1.26.4\n", apt=""):
         (self.pub / "installer").mkdir(exist_ok=True)
         (self.pub / "config.py").write_text(f'APP_VERSION = "supervisor-v{version}-test"\n')
         (self.pub / "self_test.py").write_text("raise SystemExit(0)\n" if self_test_ok else "raise SystemExit(1)\n")
         (self.pub / "installer" / "requirements.lock").write_text(lock)
+        (self.pub / "installer" / "apt-packages.txt").write_text(apt)
         if signers:
             public = (self.release_key.with_suffix(".pub")).read_text().strip()
             (self.pub / "installer" / "allowed_signers").write_text(f'bmo-release namespaces="git" {public}\n')
@@ -152,18 +153,137 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(updater.mark_ready(), "I'm updated to version 1.1.0.")
         self.assertIsNone(updater.mark_ready())
 
-    def test_missing_linux_packages_are_named_after_an_update(self):
-        # Audit 2026-10-24: an update can't apt-install (that needs the owner's password), so OpenSCAD, added
-        # after the first public version, would just be missing. BMO now says what to type.
+    def test_disk_full_writing_recovery_state_leaves_old_checkout_active(self):
+        self.release("1.1.0")
+        before = self.head()
+        updater = self.updater()
+        found = updater.check()
+        with unittest.mock.patch.object(updater, "save", side_effect=OSError(28, "No space left on device")):
+            self.assertEqual(updater.install(found.update), {"ok": False, "reason": "update-state"})
+        self.assertEqual(self.head(), before)
+        self.assertEqual(self.pip_calls, [])
+
+    def test_disk_full_writing_verification_state_restores_old_checkout(self):
+        self.release("1.1.0")
+        before = self.head()
+        updater = self.updater()
+        found = updater.check()
+        save = updater.save
+
+        def save_until_full(record):
+            if record["status"] != up.INSTALLING:
+                raise OSError(28, "No space left on device")
+            save(record)
+
+        with unittest.mock.patch.object(updater, "save", side_effect=save_until_full):
+            self.assertEqual(updater.install(found.update),
+                             {"ok": False, "reason": "update-state", "rolled_back": True})
+        self.assertEqual(self.head(), before)
+        self.assertEqual(updater.state()["status"], up.INSTALLING)
+        self.assertTrue(updater.roll_back_unfinished())
+
+    def test_unreadable_release_package_list_blocks_update(self):
+        self.release("1.1.0")
+        before = self.head()
+        updater = self.updater()
+        found = updater.check()
+        read_text = Path.read_text
+
+        def read(path, *args, **kwargs):
+            if path.name == "apt-packages.txt":
+                raise PermissionError("Package list unreadable")
+            return read_text(path, *args, **kwargs)
+
+        progress = unittest.mock.Mock()
+        with unittest.mock.patch.object(Path, "read_text", read):
+            result = updater.install(found.update, progress)
+        self.assertEqual(result["reason"], "system-packages")
+        self.assertTrue(result["rolled_back"])
+        self.assertEqual(self.head(), before)
+        progress.assert_any_call("system", "failed", "I couldn't read or check this release's Linux package list")
+
+    def test_download_launch_failure_is_reported_as_failed(self):
+        from systems import downloads
+
+        updater = self.updater()
+        updater.save({"status": up.STARTED, "to_version": [1, 1, 0], "system_packages_checked": True})
+        progress = unittest.mock.Mock()
+        with unittest.mock.patch.object(downloads, "reopen_for_new_extras", return_value=[downloads.VISION_BRAIN]), \
+                unittest.mock.patch.object(downloads, "DownloadState"), \
+                unittest.mock.patch.object(downloads, "space_short_gb", return_value=0), \
+                unittest.mock.patch.object(downloads, "start_in_background", side_effect=OSError("can't launch")):
+            self.assertIn("I couldn't start the new downloads", updater.mark_ready(progress))
+        progress.assert_any_call("downloads", "failed", "Could not start")
+        self.assertEqual(updater.state()["status"], up.OK)
+
+    def test_legacy_updater_installs_missing_packages_before_announcing_ready(self):
         updater = self.updater()
         (self.app / "installer").mkdir(exist_ok=True)
         (self.app / "installer" / "apt-packages.txt").write_text(
             "# comment\ngit coreutils\nbmo-test-not-a-real-package  # never installed\n")
         updater.save({"status": up.VERIFYING, "to_version": [1, 1, 0], "started_at": updater.clock()})
         self.assertEqual(updater.missing_system_packages(), ["bmo-test-not-a-real-package"])
-        self.assertEqual(updater.mark_ready(), "I'm updated to version 1.1.0. This version also needs "
-                         "bmo-test-not-a-real-package, which I can't install myself. Open the Terminal and type: "
-                         "sudo apt install bmo-test-not-a-real-package.")
+        approved = subprocess.CompletedProcess([], 0, "", "")
+        with unittest.mock.patch.object(updater, "_run", return_value=approved) as run, \
+                unittest.mock.patch.object(updater, "missing_system_packages",
+                                           side_effect=[["cmake", "build-essential"], []]):
+            self.assertEqual(updater.mark_ready(), "I'm updated to version 1.1.0.")
+            self.assertIsNone(updater.mark_ready())
+        run.assert_called_once()
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:2], ["/usr/bin/pkexec", "--disable-internal-agent"])
+        self.assertEqual(argv[-2:], ["cmake", "build-essential"])
+
+    def test_declined_linux_package_authorization_rolls_back(self):
+        self.release("1.1.0", apt="bmo-test-not-a-real-package\n")
+        before = self.head()
+        updater = self.updater()
+        found = updater.check()
+        calls = []
+
+        def run(argv, **kwargs):
+            if argv[0] == "/usr/bin/pkexec":
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, 126, "", "")
+            return self.run_fake_pip(argv, **kwargs)
+
+        progress = unittest.mock.Mock()
+        with unittest.mock.patch.object(updater, "_run", side_effect=run):
+            result = updater.install(found.update, progress)
+        self.assertEqual(result["reason"], "system-packages")
+        self.assertTrue(result["rolled_back"])
+        self.assertEqual(self.head(), before)
+        self.assertEqual(len(calls), 1)
+        progress.assert_any_call("system", "failed", "Linux package installation was not authorized")
+        self.assertFalse(any(item.args[0] == "test" for item in progress.call_args_list))
+
+    def test_one_authorization_then_verification_and_restart(self):
+        self.release("1.1.0", apt="cmake build-essential\n", lock="numpy==2.0.0\n")
+        updater = self.updater()
+        calls = []
+        installed = False
+
+        def run(argv, **kwargs):
+            nonlocal installed
+            if argv[0] == "dpkg-query":
+                status = "cmake install ok installed\nbuild-essential install ok installed\n" if installed else ""
+                return subprocess.CompletedProcess(argv, 0, status, "")
+            if argv[0] == "/usr/bin/pkexec":
+                self.assertFalse(self.pip_calls)
+                calls.append(argv)
+                installed = True
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return self.run_fake_pip(argv, **kwargs)
+
+        progress = unittest.mock.Mock()
+        with unittest.mock.patch.object(updater, "_run", side_effect=run):
+            self.assertTrue(updater.install(updater.check().update, progress)["ok"])
+            self.assertEqual(updater.state()["status"], up.VERIFYING)
+            self.assertEqual(updater.mark_ready(progress), "I'm updated to version 1.1.0.")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][-2:], ["cmake", "build-essential"])
+        self.assertEqual([item.args[0] for item in progress.call_args_list if item.args[1] == "done"],
+                         ["signature", "backup", "checkout", "system", "python", "test", "restart"])
 
     def test_a_changed_package_list_is_installed(self):
         self.release("1.1.0", lock="numpy==1.26.4\nrequests==2.34.2\n")
@@ -304,6 +424,35 @@ class StuckUpdates(UpdateTests):
         self.assertEqual(self.head(), before)
         self.assertFalse(updater.roll_back_unfinished())  # once
         self.assertIn("the update stopped before it finished", updater.mark_ready())
+
+    def test_rollback_retries_python_after_checkout_already_succeeded(self):
+        self.release("1.1.0", lock="numpy==2.0.0\n")
+        updater = self.updater()
+        before = self.head()
+        self.assertTrue(updater.install(updater.check().update)["ok"])
+        with unittest.mock.patch.object(updater, "_packages", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                updater.roll_back_after_crash()
+        self.assertEqual(self.head(), before)
+        self.pip_calls.clear()
+        self.assertTrue(updater.roll_back_after_crash())
+        self.assertTrue(any(str(self.app / "installer" / "requirements.lock") in argv for argv in self.pip_calls))
+
+    def test_backup_keeps_nested_databases_and_preserves_damaged_ones(self):
+        nested = Path("projects/work/workspace/backups")
+        folder = self.data / nested
+        folder.mkdir(parents=True)
+        with sqlite3.connect(folder / "good.sqlite3") as db:
+            db.execute("create table kept (value text)")
+            db.execute("insert into kept values ('project row')")
+        (folder / "broken.sqlite3").write_bytes(b"damaged sqlite file")
+        self.release("1.1.0")
+        updater = self.updater()
+        self.assertTrue(updater.install(updater.check().update)["ok"])
+        backup = Path(updater.state()["backup"])
+        with sqlite3.connect(backup / nested / "good.sqlite3") as db:
+            self.assertEqual(db.execute("select value from kept").fetchall(), [("project row",)])
+        self.assertEqual((backup / nested / "broken.sqlite3").read_bytes(), b"damaged sqlite file")
 
     def test_a_failed_backup_leaves_nothing_and_changes_nothing(self):
         self.release("1.1.0")

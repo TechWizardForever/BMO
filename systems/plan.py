@@ -13,9 +13,7 @@ edit, which BMO reads and changes line by line, so anything written by hand stay
 
 A step is "[ ]" to do, "[x]" done, "[-]" skipped, "[~]" being worked on. The brain after the dash is who does it.
 
-The owner's one "Hey BMO, yes" for a plan lets BMO load the brains its steps need without asking each time (workbench
-W3, decided 2026-12-06). It's kept beside the work log, not in PLAN.md, and holds for that goal only: a new plan, or
-a goal changed by hand, asks again.
+The owner's approval covers the plan's goal, steps and assigned brains. Step progress does not require a new approval.
 """
 from __future__ import annotations
 
@@ -23,6 +21,8 @@ from dataclasses import dataclass, field
 from datetime import date
 import json
 from pathlib import Path
+import shutil
+import tempfile
 import re
 
 FILE_NAME = "PLAN.md"
@@ -118,22 +118,32 @@ def _parse(path: Path, lines: list[str]) -> Plan:
 def write_new(workspace: Path, goal: str, steps: list[tuple[str, str]], today: date | None = None) -> Path:
     """A fresh PLAN.md; an earlier one is kept beside it as PLAN-<date>.md."""
     path = path_for(workspace)
-    if path.exists():
-        stamp = (today or date.today()).isoformat()
-        keep = path.with_name(f"PLAN-{stamp}.md")
-        n = 2
-        while keep.exists():
-            keep = path.with_name(f"PLAN-{stamp}-{n}.md")
-            n += 1
-        path.replace(keep)
     lines = [f"# Plan: {goal}", "",
              "BMO reads this file back and ticks steps off. You can edit it in any text editor.", "", "## Steps"]
     lines += [f"{n}. [ ] {text} - {brain}" for n, (text, brain) in enumerate(steps, 1)]
     lines += ["", "## Decisions", "", "## Open questions", ""]
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(FILE_NAME + ".tmp")
-    tmp.write_text("\n".join(lines), encoding="utf-8")
-    tmp.replace(path)
+    with tempfile.TemporaryDirectory(prefix=".bemo-plan-", dir=path.parent) as staged:
+        new = Path(staged) / FILE_NAME
+        new.write_text("\n".join(lines), encoding="utf-8")
+        archive = None
+        if path.exists():
+            stamp = (today or date.today()).isoformat()
+            keep = path.with_name(f"PLAN-{stamp}.md")
+            n = 2
+            while keep.exists():
+                keep = path.with_name(f"PLAN-{stamp}-{n}.md")
+                n += 1
+            old = Path(staged) / keep.name
+            shutil.copy2(path, old)
+            old.replace(keep)
+            archive = keep
+        try:
+            new.replace(path)
+        except OSError:
+            if archive is not None:
+                archive.unlink(missing_ok=True)
+            raise
     return path
 
 
@@ -208,8 +218,13 @@ def approve(project_dir: Path, plan: Plan, today: date | None = None) -> None:
     path = Path(project_dir) / APPROVAL_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(APPROVAL_FILE + ".tmp")
-    tmp.write_text(json.dumps({"goal": plan.goal, "on": (today or date.today()).isoformat()}), encoding="utf-8")
+    tmp.write_text(json.dumps({"goal": plan.goal, "steps": _approval_steps(plan),
+                               "on": (today or date.today()).isoformat()}), encoding="utf-8")
     tmp.replace(path)
+
+
+def _approval_steps(plan: Plan) -> list[list]:
+    return [[step.number, step.text, step.brain] for step in plan.steps]
 
 
 def approved(project_dir: Path, plan: Plan) -> bool:
@@ -217,8 +232,8 @@ def approved(project_dir: Path, plan: Plan) -> bool:
         saved = json.loads((Path(project_dir) / APPROVAL_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    # A plan with no "# Plan:" heading has no goal; its yes holds as well (2026-12-13: it was asked before every step).
-    return isinstance(saved, dict) and saved.get("goal") == plan.goal
+    return (isinstance(saved, dict) and saved.get("goal") == plan.goal
+            and saved.get("steps") == _approval_steps(plan))
 
 
 # --- What BMO says ---------------------------------------------------------------------------------------------

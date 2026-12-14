@@ -29,6 +29,11 @@ def _atomic_text(path: Path, text: str) -> None:
 
 
 class FullBackupManager:
+    MANIFEST = "SHA256SUMS.txt"
+    SEAL = "SHA256SUMS.digest"
+    REQUIRED_FILES = {"RESTORE_README.txt", "data/memory/conversation.sqlite3"}
+    SEALED_FORMAT = "Manifest format: sealed SHA256SUMS.txt\n"
+
     def __init__(self, *, data_root: str | Path, app_root: str | Path, removable_provider):
         self.data_root = Path(data_root).expanduser()
         self.app_root = Path(app_root).resolve()
@@ -77,7 +82,7 @@ class FullBackupManager:
         return ignored
 
     def _write_manifest(self, root: Path) -> dict[str, str]:
-        manifest = root / "SHA256SUMS.txt"
+        manifest = root / self.MANIFEST
         hashes: dict[str, str] = {}
         lines = []
         for path in sorted(root.rglob("*")):
@@ -89,6 +94,7 @@ class FullBackupManager:
                 marker = "\\" if escaped != rel else ""
                 lines.append(f"{marker}{digest}  {escaped}\n")
         _atomic_text(manifest, "".join(lines))
+        _atomic_text(root / self.SEAL, _sha256(manifest) + "\n")
         return hashes
 
     @staticmethod
@@ -98,11 +104,19 @@ class FullBackupManager:
     @staticmethod
     def verify_folder(folder: str | Path) -> dict:
         folder = Path(folder)
-        manifest = folder / "SHA256SUMS.txt"
+        manifest = folder / FullBackupManager.MANIFEST
         if not manifest.is_file():
             return {"ok": False, "reason": "missing-manifest"}
         hashes = {}
         try:
+            seal = folder / FullBackupManager.SEAL
+            paths = list(folder.rglob("*"))
+            if any(path.is_symlink() for path in paths):
+                return {"ok": False, "reason": "unexpected-symlink"}
+            readme = folder / "RESTORE_README.txt"
+            sealed = readme.is_file() and readme.read_bytes().startswith(FullBackupManager.SEALED_FORMAT.encode("ascii"))
+            if (sealed or seal.exists()) and (not seal.is_file() or seal.read_text(encoding="ascii").strip() != _sha256(manifest)):
+                return {"ok": False, "reason": "manifest-checksum"}
             content = manifest.read_bytes().decode("utf-8", errors="surrogateescape")
             for line in content.removesuffix("\n").split("\n"):
                 line = line.removesuffix("\r")
@@ -112,9 +126,14 @@ class FullBackupManager:
                     endings = {"n": "\n", "r": "\r", "\\": "\\"}
                     rel = re.sub(r"\\([\\nr])|\\", lambda match: endings[match[1]], rel)
                 path = Path(rel)
-                if not rel or path.is_absolute() or ".." in path.parts or rel in hashes:
+                if (not re.fullmatch(r"[0-9a-f]{64}", digest) or not rel or path.as_posix() != rel
+                        or path.is_absolute() or ".." in path.parts or rel in hashes):
                     raise ValueError("Invalid manifest path")
                 hashes[rel] = digest
+            files = {path.relative_to(folder).as_posix() for path in paths if path.is_file() and path not in (manifest, seal)}
+            if (files != hashes.keys() or not FullBackupManager.REQUIRED_FILES <= files
+                    or not (folder / "app").is_dir() or not (folder / "data").is_dir()):
+                return {"ok": False, "reason": "incomplete-backup"}
             return {"ok": FullBackupManager._verify(folder, hashes), "files": len(hashes)}
         except (OSError, ValueError, KeyError):
             return {"ok": False, "reason": "invalid-manifest"}
@@ -127,35 +146,32 @@ class FullBackupManager:
         stopped. Requiring an empty destination avoids accidental in-place merge
         corruption; the CLI/user can rename the old data root first.
         """
-        folder = Path(folder)
-        verified = FullBackupManager.verify_folder(folder)
-        if not verified.get("ok"):
-            return {"ok": False, "reason": "verification-failed"}
-        source = folder / "data"
-        if not source.is_dir():
-            return {"ok": False, "reason": "missing-data"}
-        destination = Path(destination)
-        if destination.exists() and any(destination.iterdir()):
-            return {"ok": False, "reason": "destination-not-empty"}
-        destination.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(source, destination, dirs_exist_ok=True, symlinks=False)
-        return {"ok": True, "destination": str(destination)}
+        return FullBackupManager._restore_tree(folder, destination, "data")
 
     @staticmethod
     def restore_app_to(folder: str | Path, destination: str | Path) -> dict:
         """Restore the backed-up Bemo application tree into an empty directory."""
+        return FullBackupManager._restore_tree(folder, destination, "app")
+
+    @staticmethod
+    def _restore_tree(folder: str | Path, destination: str | Path, tree: str) -> dict:
         folder = Path(folder)
-        verified = FullBackupManager.verify_folder(folder)
-        if not verified.get("ok"):
+        if not FullBackupManager.verify_folder(folder).get("ok"):
             return {"ok": False, "reason": "verification-failed"}
-        source = folder / "app"
-        if not source.is_dir():
-            return {"ok": False, "reason": "missing-app"}
         destination = Path(destination)
-        if destination.exists() and any(destination.iterdir()):
-            return {"ok": False, "reason": "destination-not-empty"}
-        destination.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(source, destination, dirs_exist_ok=True, symlinks=False)
+        try:
+            if destination.resolve().is_relative_to(folder.resolve()):
+                return {"ok": False, "reason": "destination-inside-backup"}
+            if destination.is_symlink() or (destination.exists() and
+                                             (not destination.is_dir() or any(destination.iterdir()))):
+                return {"ok": False, "reason": "destination-not-empty"}
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".bemo-restore-", dir=destination.parent) as temp:
+                staged = Path(temp) / tree
+                shutil.copytree(folder / tree, staged, symlinks=False)
+                os.replace(staged, destination)
+        except OSError as exc:
+            return {"ok": False, "reason": "restore-failed", "error": str(exc)}
         return {"ok": True, "destination": str(destination)}
 
     def create(self, *, memory_store, create_zip: bool = True) -> dict:
@@ -208,7 +224,7 @@ class FullBackupManager:
 
         _atomic_text(
             partial / "RESTORE_README.txt",
-            "This is a verified full Bemo backup. data/ contains BEMO_DATA_DIR and app/ contains the Bemo application tree.\n"
+            self.SEALED_FORMAT + "This is a verified full Bemo backup. data/ contains BEMO_DATA_DIR and app/ contains the Bemo application tree.\n"
             "Restore only while Bemo is stopped. Restore data/ to the desired BEMO_DATA_DIR and app/ to a new/empty\n"
             "application directory, then reinstall/update the Python environment if needed. Model weights are intentionally\n"
             "not duplicated (Ollama's store and data/models/): reinstall them with model_installer.py and\n"

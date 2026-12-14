@@ -41,6 +41,7 @@ class ParseTests(unittest.TestCase):
 
     def test_questions_and_cancelling(self):
         self.assertEqual(r.parse("how much time is left?", NOW), {"action": "list", "kind": r.TIMER})
+        self.assertEqual(r.parse("Is my timer done?", NOW), {"action": "list", "kind": r.TIMER})
         self.assertEqual(r.parse("what reminders do I have?", NOW), {"action": "list", "kind": r.REMINDER})
         self.assertEqual(r.parse("cancel all timers", NOW)["all"], True)
         self.assertEqual(r.parse("cancel the reminder to water the basil", NOW)["task"], "water the basil")
@@ -130,6 +131,31 @@ class KeeperTests(unittest.TestCase):
         self.assertEqual(self.ask("cancel the timer"), "There's no timer like that running.")
         self.ask("remind me at 5 pm to water the basil")
         self.assertEqual(self.ask("cancel the reminder to water the basil"), "Cancelled the reminder to water the basil.")
+
+    def test_named_and_combined_lists_and_exact_cancellation(self):
+        self.ask("set a tea timer for 8 minutes")
+        self.ask("set a pasta timer for 20 minutes")
+        self.ask("remind me at 5 pm to call the plumber")
+        both = self.ask("what timers and reminders do I have?")
+        for text in ("Tea timer", "pasta timer", "call the plumber"):
+            self.assertIn(text.lower(), both.lower())
+        self.assertEqual(self.ask("how much time is left on my tea timer?"), "The tea timer has 8 minutes left.")
+        self.assertEqual(self.ask("cancel the reminder to call the dentist"), "I couldn't find that reminder.")
+        self.assertIn("call the plumber", self.ask("what reminders do I have?"))
+
+    def test_failed_audio_leaves_the_timer_for_retry_after_restart(self):
+        self.ask("set a tea timer for 1 minute")
+        self.now += 60
+
+        def busy(_text):
+            raise OSError("audio busy")
+
+        self.keeper._say = busy
+        self.assertEqual(self.keeper.check_once(), [])
+        self.now += 180
+        restarted = r.ReminderKeeper(self.keeper.book.path, say=self.said.append, clock=lambda: self.now)
+        self.assertEqual(restarted.check_once(), ["Ding ding! Your tea timer is done."])
+        self.assertEqual(restarted.check_once(), [])
 
     def test_while_the_pc_was_off(self):
         self.ask("set a timer for 10 minutes")

@@ -32,6 +32,53 @@ class CodingRoom(unittest.TestCase):
         self.assertEqual(config.ENGINE_MODELS[config.MODEL_PROFILES["coding"]["model"]]["ctx"], 49152)
         self.assertEqual(config.MODEL_PROFILES["coding"]["num_predict"], 32768)  # two thirds of its room
 
+    def test_executable_request_builds_saved_source_and_reports_actual_path(self):
+        self.pm.write_workspace_file("scout/folder_size_scout.py", "print('hello')\n")
+        self.c._confirm_by_voice = mock.Mock(return_value=True)
+        build_report = f"exit=0\nExecutable built at {self.ws / 'scout/dist/folder-size-scout'}"
+        with mock.patch.object(self.pm, "run_project_check", return_value=build_report) as run:
+            self.assertTrue(self.c._wants_project_executable("Turn scout.py into a standalone Linux executable."))
+            self.assertFalse(self.c._wants_project_executable("Don't build an executable."))
+            self.assertEqual(self.c._finish_requested_package(), build_report.split("\n", 1)[1])
+            self.assertEqual(self.c._finish_requested_package(), build_report.split("\n", 1)[1])
+        run.assert_called_once_with("python-package", 180, path=str(self.ws / "scout/folder_size_scout.py"))
+        self.assertIn("Type yes", self.c._confirm_by_voice.call_args.args[0])
+
+    def test_cancelled_executable_request_does_not_ask_again(self):
+        self.pm.write_workspace_file("app.py", "print('hello')\n")
+        self.c._confirm_by_voice = mock.Mock(return_value=False)
+        with mock.patch.object(self.pm, "run_project_check") as run:
+            self.assertIn("not approved", self.c._execute_project_tool(
+                "run_project_check", {"kind": "python-package", "path": "app.py"}))
+            self.assertIn("not approved", self.c._finish_requested_package())
+        run.assert_not_called()
+        self.c._confirm_by_voice.assert_called_once()
+
+    def test_edit_after_packaging_rebuilds_before_reporting_completion(self):
+        self.pm.write_workspace_file("app.py", "print('first')\n")
+        self.c._confirm_by_voice = mock.Mock(return_value=True)
+        with mock.patch.object(self.pm, "run_project_check", side_effect=[
+            "exit=0\nExecutable built at dist/app",
+            "exit=0\nExecutable built at dist/app_2",
+        ]) as run:
+            self.c._build_project_executable("app.py")
+            self.pm.replace_workspace_text("app.py", "first", "second")
+            self.assertEqual(self.c._finish_requested_package(), "Executable built at dist/app_2")
+        self.assertEqual(run.call_count, 2)
+        self.c._confirm_by_voice.assert_called_once()
+
+    def test_python_packager_includes_literal_and_explicit_resources(self):
+        self.pm.write_workspace_file("scripts/app.py", "from pathlib import Path\n"
+                                     "message = Path(__file__).with_name('message.txt')\n"
+                                     "icon = Path(__file__).parent / 'assets' / 'icon.txt'\n")
+        for name in ("message.txt", "assets/icon.txt", "assets/extra.txt", "unrelated.txt"):
+            self.pm.write_workspace_file(f"scripts/{name}", "hello\n")
+        src = self.ws / "scripts"
+        resources = self.pm._python_package_data(src / "app.py", ["assets/extra.txt"])
+        self.assertEqual(resources, [src / "assets/extra.txt", src / "assets/icon.txt", src / "message.txt"])
+        with self.assertRaises(ValueError):
+            self.pm._python_package_data(src / "app.py", ["../outside.txt"])
+
     def test_project_files_use_the_projects_tools(self):
         c, ws = self.c, self.ws
         path = str(ws / "task_manager.py")
@@ -273,7 +320,7 @@ class NothingLostAtTheEdges(unittest.TestCase):
         self.assertEqual(Chat.CODE_CUT_OFF,
                          "My answer hit its length limit, so the last file wasn't finished, and it isn't saved.")
         source = (Path(__file__).resolve().parents[1] / "systems" / "chat.py").read_text()
-        self.assertIn('== "length"\n                                    and full_response.count("```") % 2', source)
+        self.assertIn('== "length"\n                                    and authored_response.count("```") % 2', source)
 
 
 class DeletesStayUndoable(unittest.TestCase):
@@ -394,8 +441,10 @@ class AppCheck(unittest.TestCase):
     def test_offered_to_the_brains(self):
         self.assertIn("python-gui-smoke", (Path(__file__).resolve().parents[1] / "policies" / "heavy_coding.md")
                       .read_text())
-        source = (Path(__file__).resolve().parents[1] / "systems" / "chat.py").read_text()
-        self.assertIn('"python-compile", "python-gui-smoke", "pytest"', source)
+        schema = next(tool["function"] for tool in Chat._project_tool_schemas()
+                      if tool["function"]["name"] == "run_project_check")
+        kinds = schema["parameters"]["properties"]["kind"]["enum"]
+        self.assertTrue({"python-compile", "python-gui-smoke", "python-package", "pytest"} <= set(kinds))
 
 
 

@@ -91,10 +91,9 @@ class HeavyCoding(unittest.TestCase):
             self.assertEqual(config.MODEL_PROFILES["heavy-coding"]["keep_alive"], -1)
         self.assertIn('"keep_alive": -1,', (ROOT / "config.py").read_text())
         c = Chat.__new__(Chat)
-        with mock.patch("hardware.available_ram_gb", return_value=18.04):
-            line = c._heavy_short_line(RuntimeError("Heavy Coding needs 22.5 GiB available before loading; 18.0 GiB"))
-        if "heavy-coding" in config.MODEL_PROFILES:
-            self.assertEqual(line, "Heavy Coding needs about 22.5 gigabytes free to load, and 18.0 are free right now.")
+        line = c._heavy_short_line(RuntimeError("Heavy Coding needs 22.5 GiB available before loading; 18.0 GiB"))
+        self.assertEqual(line, "Heavy Coding needs about 22.5 gigabytes free to load, and 18.0 were available "
+                               "after unloading the previous brain. That's about 4.5 gigabytes short.")
         self.assertEqual(c._heavy_short_line(RuntimeError("connection refused")), "")
         self.assertIn("announce = (self._heavy_short_line(exc)", (ROOT / "systems" / "chat.py").read_text())
 

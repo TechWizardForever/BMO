@@ -413,7 +413,7 @@ def load_wall(folder: Path | None) -> dict | None:
     """The newest compact wall: {"through", "at", "messages", "summary"}, or None before the chat ever compacted."""
     try:
         wall = json.loads((Path(folder) / NOTES_FILE).read_text(encoding="utf-8")).get("wall")
-        return wall if isinstance(wall, dict) and wall.get("through") else None
+        return wall if isinstance(wall, dict) and "through" in wall else None
     except (OSError, ValueError, TypeError, AttributeError):
         return None
 

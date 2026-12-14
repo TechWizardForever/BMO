@@ -33,8 +33,19 @@ IMAGE = re.compile(r"\b(image|photo|picture|screenshot|diagram|drawing|schematic
 
 # Requests that must produce real Supervisor evidence before Bemo may say the
 # program/app/window actually ran or opened. Capability questions are excluded.
-_EXECUTION_VERB = re.compile(r"\b(run|launch|start|boot|execute|open)\b", re.I)
-_EXECUTION_OBJECT = re.compile(r"\b(program|script|app|application|clock|window|file|tool|game|terminal|browser|it|that|this)\b|\.py\b", re.I)
+_EXECUTION_COMMAND = re.compile(
+    r"(?:^|(?<=[.!?;])\s+|\n)"
+    r"[ \t]*(?:(?:hey\s+)?(?:bmo|bemo)[, ]+)?"
+    r"(?:then\s+)?"
+    r"(?:(?:can|could|will|would)\s+you\s+|i\s+(?:want|need)\s+you\s+to\s+)?"
+    r"(?:please\s+)?(?:try\s+to\s+)?"
+    r"(?:run|launch|start|boot|execute|open)\s+"
+    r"(?:(?:the|my|our|a|an|this|that)\s+)?"
+    r"(?:[\"'`~/]|[\w./-]+\.py\b|"
+    r"(?:[\w-]+[ \t]+){0,2}(?:program|script|app|application|clock|window|file|tool|game|terminal|browser)\b|"
+    r"(?:it|that|this)(?=$|[.!?,;]|\s+(?:now|please|for me|in|on|with)\b))",
+    re.I,
+)
 _CAPABILITY_ONLY = re.compile(r"^\s*(?:can|could|are|would)\s+you\s+(?:ever\s+)?(?:run|launch|start|boot|execute|open)\s+(?:programs?|apps?|files?)\s*[?.!]*$", re.I)
 _CODE_CONTEXT = re.compile(r"\b(python|script|program|code|coding|software|function|tkinter|repository|source file|animated clock)\b|\.py\b", re.I)
 _CODE_CONTINUATION = re.compile(r"\b(make|change|modify|edit|update|add|remove|animate|animated|display|show|turn|convert|rewrite|fix)\b", re.I)
@@ -44,7 +55,7 @@ def requires_verified_computer_action(query: str) -> bool:
     q = str(query or "")
     if _CAPABILITY_ONLY.search(q) or firmware_authoring_only(q):
         return False
-    return bool(_EXECUTION_VERB.search(q) and _EXECUTION_OBJECT.search(q))
+    return bool(_EXECUTION_COMMAND.search(q.strip()))
 
 def coding_continuation(query: str, recent_context: str = "") -> bool:
     q = str(query or "")

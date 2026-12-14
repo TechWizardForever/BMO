@@ -99,6 +99,39 @@ class Finding(unittest.TestCase):
 
 
 class Copying(unittest.TestCase):
+    def test_a_conflicting_folder_is_published_whole_under_a_free_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, workspace = root / "source" / "tool", root / "workspace"
+            (source / "assets").mkdir(parents=True)
+            (source / "assets" / "icon.txt").write_text("icon")
+            (source / "main.py").write_text("main")
+            (workspace / "tool").mkdir(parents=True)
+            (workspace / "tool" / "assets").write_text("existing asset entry")
+            destination, = pf.copy_in([source], workspace)
+            self.assertNotEqual(destination, workspace / "tool")
+            self.assertEqual((destination / "assets" / "icon.txt").read_text(), "icon")
+            self.assertEqual((destination / "main.py").read_text(), "main")
+            self.assertFalse((workspace / "tool" / "main.py").exists())
+
+    def test_a_copy_failure_does_not_publish_part_of_a_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, workspace = root / "tool", root / "workspace"
+            source.mkdir()
+            (source / "a.txt").write_text("a")
+            (source / "b.txt").write_text("b")
+            copy_file = pf._copy_file
+
+            def fail_second(item, destination):
+                if item.name == "b.txt":
+                    raise OSError("disk full")
+                return copy_file(item, destination)
+
+            with mock.patch.object(pf, "_copy_file", side_effect=fail_second), self.assertRaises(OSError):
+                pf.copy_in([source], workspace)
+            self.assertEqual(list(workspace.iterdir()), [])
+
     def test_copied_checked_and_never_over_another(self):
         home = home_with({"Downloads/notes.txt": "new words", "Downloads/plans/a.txt": "a", "Downloads/plans/.hidden": "h"})
         workspace = Path(tempfile.mkdtemp())

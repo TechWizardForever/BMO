@@ -66,7 +66,7 @@ PERSONAL_NOTES_PATH = DATA_ROOT / "memory" / "notes.json"
 BMO_CREATOR = "Tech Wizard"  # who made him: every brain is told, and he says it himself when asked
 PROJECTS_ROOT = DATA_ROOT / "projects"
 TASKS_ROOT = DATA_ROOT / "tasks"
-APP_VERSION = "supervisor-v1.39.0-heavy-coding"
+APP_VERSION = "supervisor-v1.39.1-heavy-coding"
 
 # Raw messages stay indefinitely on disk. New sessions start with an empty
 # live prompt. Historical summary and archive hits are retrieved on recall.
@@ -283,11 +283,6 @@ COMPUTER_TEXT_READ_MAX_BYTES = 2_000_000
 COMPUTER_CONFIRMATION_TTL_SECONDS = 600
 COMPUTER_PENDING_ACTION_LIMIT = 8
 
-# All current model roles can use shared tools (task checkpoints, file discovery,
-# full computer control, project facts/assets). Project-editing tools remain
-# separately available to the coding profile for Git-backed project changes.
-SHARED_TOOL_MAX_ROUNDS = 10
-
 # Git is completely local/offline. Bemo uses it as the project safety net.
 AUTO_GIT_SNAPSHOTS = True
 GIT_AUTHOR_NAME = "Bemo"
@@ -307,7 +302,6 @@ FULL_BACKUP_CREATE_ZIP = True
 # tools, not an unrestricted shell. Every editing turn gets a pre-change Git
 # baseline and a post-change Bemo commit when files actually changed.
 ENABLE_PROJECT_TOOLS = True
-PROJECT_TOOL_MAX_ROUNDS = 8
 PROJECT_TOOL_CHECK_TIMEOUT_SECONDS = 90
 PROJECT_CHECK_OK_SECONDS = 600.0  # one spoken yes lets the coding brain re-run a project's tests this long
 CODING_SPOKEN_MAX_WORDS = 24  # whole sentences only; never cut mid-sentence
@@ -336,7 +330,6 @@ SPECIALIST_WORK_STARTED_CUE = "On it."
 # APIs rather than arbitrary shell/Python execution. Generated plots live under
 # the persistent Bemo data root so upgrades do not erase them.
 ENABLE_ENGINEERING_TOOLS = True
-ENGINEERING_TOOL_MAX_ROUNDS = 10
 ENGINEERING_OUTPUT_ROOT = DATA_ROOT / "engineering"
 ENGINEERING_FILE_MAX_BYTES = 50 * 1024 * 1024
 ENGINEERING_TEXT_MAX_CHARS = 30_000
@@ -495,7 +488,6 @@ GUI_VISION_MIN_TOTAL_GIB = float(os.environ.get("BEMO_GUI_VISION_MIN_TOTAL_GIB",
 # (5.3-5.8 GiB free in normal use). 4.5 then refused it live on 2026-10-20 with 4.1 GiB free (Main + Chrome +
 # Firefox open), although the helper takes only ~0.5 GiB of free memory: 3.5 leaves ~3 GiB to spare.
 GUI_VISION_MIN_AVAILABLE_GIB = float(os.environ.get("BEMO_GUI_VISION_MIN_AVAILABLE_GIB", "3.5"))
-GUI_TASK_MAX_STEPS = 8
 APP_LAUNCH_VERIFY_SECONDS = 20.0
 APP_CLOSE_VERIFY_SECONDS = 6.0  # graceful close; a save prompt keeps the window open
 
@@ -1155,8 +1147,10 @@ ENGINE_MODELS = {
 HEAVY_CODING_FILE = ENGINE_ROOT / "models/qwen3.6-35b-a3b/Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf"
 if ENGINE_READY and HEAVY_CODING_FILE.is_file():
     fast = MODEL_PROFILES["coding"]
-    # About 90,000 tokens of room (the owner, 2026-12-13); its answer and tidy point follow the coding rule below.
-    # Its working memory is small (680 MiB for 65,536 tokens): measured peak 22.1 GiB at a 122,880 room with 49,152 read.
+    heavy_context = 66000
+    heavy_compact_tokens = 30720
+    heavy_reply_tokens = heavy_context - heavy_compact_tokens
+    COMPACT_TOKENS_BY_BRAIN["heavy-coding"] = heavy_compact_tokens
     MODEL_PROFILES["heavy-coding"] = {
         **fast, "model": "qwen3.6-heavy:35b", "benchmark_model": "Qwen3.6-35B-A3B",
         "role": "coding", "manual_selection_only": True, "menu_name": "Heavy Coding",
@@ -1173,7 +1167,8 @@ if ENGINE_READY and HEAVY_CODING_FILE.is_file():
             "heavily coding", "heavy and coding", "have coding", "heavier coding", "hevy coding", "levy coding",
             "heavy coda", "heavy kodi", "queen 3.6", "quinn 3.6", "when 3.6", "kevin 3.6", "gwen 3.6",
         ),
-        "does": "detail-heavy coding with thinking enabled", "num_ctx": 92160, "temperature": 0.6,
+        "does": "detail-heavy coding with thinking enabled", "num_ctx": heavy_context, "temperature": 0.6,
+        "num_predict": heavy_reply_tokens, "reply_reserve": heavy_reply_tokens,
         # Its tidy-up is written without thinking: a 3,072-token think would fill the summary's 2,048 tokens.
         "tidy_without_thinking": True,
         # Small talk off a project gets a short answer (SPECIALIST_CHAT_NUM_PREDICT, 320 tokens), which its thinking
@@ -1190,9 +1185,8 @@ if ENGINE_READY and HEAVY_CODING_FILE.is_file():
         "vast coding", "fast cutting", "fast goading", "fasted coding", "fast and coding", "fast coda",
     )
     ENGINE_MODELS["qwen3.6-heavy:35b"] = {
-        # Free memory it needs to load: about 21.9 GiB at its full room (measured 22.1 at 122,880), and a little to spare.
-        # 24 asked to close Chrome with 22.8 free, where it fits (voice test 2026-12-13).
-        "ctx": 92160, "max_ctx": 92160, "min_available_gib": 22.5, "files": [str(HEAVY_CODING_FILE)],
+        # Startup cutoff selected by the owner (2026-12-14).
+        "ctx": heavy_context, "max_ctx": heavy_context, "min_available_gib": 22.0, "files": [str(HEAVY_CODING_FILE)],
         # Its saved readings carry 8 restore points (0.3-0.75 GB each on disk): three kept, not five.
         "saved_per_brain": 3,
         # Qwen's settings for careful coding with thinking (temperature 0 can loop while thinking).
@@ -1209,15 +1203,11 @@ FAST_CODING_FOCUS = ("Work quickly: keep explanations to a sentence or two, don'
                      "the task needs, including error handling and edge cases.")
 MODEL_PROFILES["coding"]["system_prompt"] += "\n\n" + FAST_CODING_FOCUS
 
-# The coding brains' rule (the owner, 2026-12-13): of the room, two thirds are kept free for an answer (thinking
-# included), so an answer is never cut off, and the chat is tidied once it holds a third (Heavy Coding) or a quarter
-# (Fast Coding, which slows sooner as it holds more), after a job, never during one. Heavy Coding wrote 14,399 tokens
-# in one step in the benchmark; Fast Coding's biggest answers were 4,000-8,000.
-for _name, _tidy_share in (("coding", 4), ("heavy-coding", 3)):
-    if _name in MODEL_PROFILES and ENGINE_READY:
-        _room = int(MODEL_PROFILES[_name]["num_ctx"])
-        MODEL_PROFILES[_name]["num_predict"] = MODEL_PROFILES[_name]["reply_reserve"] = _room * 2 // 3
-        COMPACT_TOKENS_BY_BRAIN[_name] = _room // _tidy_share
+# Fast Coding reserves two thirds of its context for an answer and tidies at one quarter.
+if ENGINE_READY:
+    _room = int(MODEL_PROFILES["coding"]["num_ctx"])
+    MODEL_PROFILES["coding"]["num_predict"] = MODEL_PROFILES["coding"]["reply_reserve"] = _room * 2 // 3
+    COMPACT_TOKENS_BY_BRAIN["coding"] = _room // 4
 
 # Every brain keeps room in its context for its whole answer (2026-12-13, the owner's rule: an answer is never cut
 # off because the chat ran long). The tidy-up points are all below each room less its answer, so the chat still fits.

@@ -106,7 +106,10 @@ def closable_apps(adapter=None):
 
 
 def pick(apps, short_bytes):
-    """The fewest apps, biggest first, that free `short_bytes`; [] if even all of them wouldn't."""
+    """Prefer the smallest app that covers the gap, or the fewest apps if it takes several."""
+    single = min((app for app in apps if app[1] >= short_bytes), key=lambda app: app[1], default=None)
+    if single is not None:
+        return [single]
     chosen, freed = [], 0
     for app in apps:
         if freed >= short_bytes:
@@ -117,16 +120,18 @@ def pick(apps, short_bytes):
 
 
 def gb(n_bytes):
-    return f"{n_bytes / 1e9:.1f} GB"
+    size = n_bytes / GIB
+    return "less than 0.1 gigabytes" if 0 < size < 0.05 else f"{size:.1f} gigabytes"
 
 
-def question(chosen):
+def question(chosen, short_bytes):
     names = [a[0] for a in chosen]
     listed = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
     using = gb(sum(a[1] for a in chosen))
     them = "it" if len(names) == 1 else "them"
     verb = "is" if len(names) == 1 else "are"
-    return (f"Heavy Coding needs more memory. {listed} {verb} using {using}. Close {them}? "
+    return (f"Heavy Coding needs about {gb(short_bytes)} more available memory. "
+            f"{listed} {verb} using about {using}. Close {them}? "
             "Say Hey BMO, yes, or just say no.")
 
 
@@ -205,7 +210,7 @@ def make_room(required_gib, confirm, *, sleep=time.sleep, clock=time.monotonic):
         chosen = []
     if not chosen:
         return False, "", []
-    if not confirm(question(chosen)):
+    if not confirm(question(chosen, short)):
         return False, "Okay, I'll leave them open. Heavy Coding stays unloaded until there's room.", []
     closed = []
     for app in chosen:

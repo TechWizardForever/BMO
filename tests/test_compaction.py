@@ -867,13 +867,12 @@ class TokenLimit(unittest.TestCase):
     def test_each_brains_limit_is_where_it_writes_a_third_slower(self):
         # Measured 2026-12-10 for each brain on ik_llama.cpp; every limit leaves room for its longest answer.
         rooms = {"normal": 16384 - 3072, "coding": 49152 - 32768, "engineering": 32768 - 12288,
-                 "emergency": 16384 - 2048, "deep-vision": 16384 - 4096, "heavy-coding": 92160 - 61440}
+                 "emergency": 16384 - 2048, "deep-vision": 16384 - 4096, "heavy-coding": 66000 - 35280}
         self.assertEqual(set(config.COMPACT_TOKENS_BY_BRAIN), set(config.MODEL_PROFILES))
         for profile, limit in config.COMPACT_TOKENS_BY_BRAIN.items():
             self.assertLessEqual(limit, rooms[profile], profile)
             self.assertGreater(limit, config.COLD_READ_MINUTE_TOKENS, profile)  # a tidied chat has room to work
-        # Where each curve flattens, still about 10 tokens a second here (the owner's call, 2026-12-10); the coding
-        # brains at a quarter (Fast) or a third (Heavy) of their room (the owner's rule, 2026-12-13).
+        # Fast Coding tidies at one quarter of its context. Heavy Coding keeps its fixed 30,720-token point.
         coding = {"coding": 12288, "heavy-coding": 30720} if config.ENGINE_READY else {"coding": 8500}
         coding = {k: v for k, v in coding.items() if k in config.MODEL_PROFILES}
         self.assertEqual(config.COMPACT_TOKENS_BY_BRAIN, {"normal": 12000, "engineering": 9500,

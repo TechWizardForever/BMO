@@ -1,8 +1,10 @@
 """The code review of 2026-12-12: each case it found, as it found it, so it stays fixed."""
 from datetime import date, datetime
+import json
 import os
 from pathlib import Path
 import subprocess
+import sqlite3
 import sys
 import tempfile
 import time
@@ -288,6 +290,87 @@ class LocalBrains(unittest.TestCase):
 class ExportToAnotherBmo(unittest.TestCase):
     """A project exported from one BMO and imported into another, with its own data and database (review 2026-12-12:
     its talk stayed behind, and a link into another project showed "The linked project is gone")."""
+    def test_export_filters_out_a_previous_project_with_the_same_slug_and_date(self):
+        from systems.persistence import MemoryStore
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pm = manager(base)
+            old = pm.create_project("Test")
+            pm.project_dir(old["slug"]).rename(base / "removed-project")
+            new = pm.create_project("Test")
+            self.assertEqual(old["slug"], new["slug"])
+            chat = Chat.__new__(Chat)
+            chat.project_manager = pm
+            chat.memory_store = store = MemoryStore(base / "talk.sqlite3")
+            session = store.start_session()
+            with mock.patch("systems.persistence._utc_now", return_value=new["created_at"]):
+                for project, words in ((old, "previous project"), (new, "new project")):
+                    store.add_message(session_id=session, role="user", project_slug=project["slug"],
+                                      project_id=project["project_id"], content=words, model_profile="normal", model_name="m")
+            self.assertEqual([row["content"] for row in chat._project_talk_for_export()], ["new project"])
+            for use_fts in (store._fts_enabled, False):
+                store._fts_enabled = use_fts
+                found = store.search_messages("project", active_project_slug=new["slug"],
+                                              **chat._project_chat_scope(new["slug"]))
+                self.assertEqual([row["content"] for row in found], ["new project"])
+
+    def test_notes_only_import_resets_foreign_cursors_before_new_messages(self):
+        from systems import compaction
+        from systems.persistence import MemoryStore
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            usb = base / "usb"
+            usb.mkdir()
+            sender = manager(base / "sender")
+            slug = sender.create_project("Notes Only")["slug"]
+            compaction.save_notes(sender.project_dir(slug), "Old facts", 9999, compaction.wall_for("Old facts", 9999, 9))
+            with mock.patch.object(sender, "removable_drives", return_value=[usb]):
+                self.assertTrue(sender.export_active_project([])["ok"])
+            receiver = manager(base / "receiver")
+            imported = receiver.import_project_from_removable([usb])
+            self.assertTrue(imported["ok"], imported)
+            slug = imported["slug"]
+            folder = receiver.project_dir(slug)
+            notes, through = compaction.load_notes(folder)
+            self.assertEqual((notes, through), ("Old facts", 0))
+            self.assertEqual(compaction.load_wall(folder)["through"], 0)
+            chat = Chat.__new__(Chat)
+            chat.project_manager = receiver
+            chat.memory_store = store = MemoryStore(base / "receiver" / "talk.sqlite3")
+            store.add_message(session_id=store.start_session(), role="user", content="New question", project_slug=slug,
+                              project_id=chat._project_chat_scope(slug)["project_id"], model_profile="normal", model_name="m")
+            self.assertEqual([row["content"] for row in chat._project_talk_for_export()], ["New question"])
+
+    def test_failed_batch_and_failed_final_rename_retry_without_losing_dates(self):
+        from systems.persistence import MemoryStore
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            chat = Chat.__new__(Chat)
+            chat.project_manager = pm = manager(base)
+            slug = pm.create_project("Test")["slug"]
+            source = pm.project_dir(slug) / "conversation.jsonl"
+            dates = ["2026-02-02T12:00:00+00:00", "2026-02-03T12:00:00+00:00"]
+            source.write_text("\n".join(json.dumps({"role": "user", "content": words, "created_at": when})
+                                        for words, when in zip(("first", "second"), dates)))
+            chat.memory_store = store = MemoryStore(base / "talk.sqlite3")
+            chat.session_id = store.start_session()
+            chat.active_profile_name = "normal"
+            with store._conn:
+                store._conn.execute("CREATE TRIGGER break_import BEFORE INSERT ON messages WHEN NEW.content = 'second' "
+                                    "BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END")
+            with self.assertRaises(sqlite3.DatabaseError):
+                chat._import_project_talk(slug)
+            self.assertEqual(store.load_project_recent(slug, 10), [])
+            self.assertTrue(source.exists())
+            with store._conn:
+                store._conn.execute("DROP TRIGGER break_import")
+            with mock.patch.object(Path, "rename", side_effect=OSError("I/O error")), self.assertRaises(OSError):
+                chat._import_project_talk(slug)
+            self.assertTrue(source.exists())
+            self.assertEqual(chat._import_project_talk(slug), 2)
+            rows = store.load_project_recent(slug, 10, **chat._project_chat_scope(slug))
+            self.assertEqual([(row["content"], row["created_at"]) for row in rows], list(zip(("first", "second"), dates)))
+
     def test_talk_and_linked_passages_go_along(self):
         from systems import compaction, project_information as info
         from systems.persistence import MemoryStore
@@ -327,6 +410,32 @@ class ExportToAnotherBmo(unittest.TestCase):
 
 
 class FileHistory(unittest.TestCase):
+    def test_diff_includes_staged_unstaged_and_untracked_work(self):
+        workspace = self.pm._workspace(self.slug)
+        (workspace / "tracked.txt").write_text("initial")
+        commit(workspace, datetime(2026, 12, 12), "Initial")
+        (workspace / "tracked.txt").write_text("staged update")
+        self.pm._git(self.slug, "add", "tracked.txt")
+        (workspace / "tracked.txt").write_text("working update")
+        (workspace / "new.txt").write_text("untracked")
+        diff = self.pm.git_diff()
+        for snippet in ("+staged update", "+working update", "[Untracked files]\nnew.txt"):
+            self.assertIn(snippet, diff)
+
+    def test_custom_template_retains_executable_mode_after_expansion(self):
+        from systems import project_templates
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            template = base / "templates" / "example"
+            template.mkdir(parents=True)
+            script = template / "run.sh"
+            script.write_text("#!/bin/sh\necho {{name}}\n")
+            script.chmod(0o755)
+            workspace = base / "new"
+            project_templates.apply("example", workspace, "New Thing", template.parent)
+            self.assertEqual((workspace / "run.sh").stat().st_mode & 0o777, 0o755)
+            self.assertIn("echo New Thing", (workspace / "run.sh").read_text())
+
     def setUp(self):
         self.pm = manager(Path(tempfile.mkdtemp()), auto_git=True)
         self.slug = self.pm.create_project("Heat Pump")["slug"]

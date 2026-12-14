@@ -321,14 +321,19 @@ def parse(request: str, now: datetime | None = None) -> dict | None:
                 "connector": task_match.group(1), "seconds": relative}
 
     # Questions and cancelling
+    named = re.fullmatch(r"(?:how (?:much time|long) (?:is |s )?(?:left|remaining) on|whats left on|"
+                         r"how long until|is|what about) (?:the |my )?"
+                         r"(?P<name>(?!(?:my|the) )[a-z]+) timer(?: is done| done)?", text)
+    if named:
+        return {"action": "list", "kind": TIMER, "name": named["name"]}
     if re.fullmatch(r"(?:how (?:much time|long) (?:is |s )?(?:left|remaining)(?: on (?:the |my )?(?:[a-z]+ )?timers?)?|"
                     r"time left|whats left on (?:the |my )?timers?|how long until (?:the |my )?timer(?: is done)?|"
                     r"is my timer done)", text):
         return {"action": "list", "kind": TIMER}
-    if re.fullmatch(r"(?:what|which) (?:timers|reminders|timers and reminders) (?:do i have|are (?:set|there)|"
-                    r"have i (?:got|set))|(?:list|read) (?:my |the )?(?:timers|reminders)|"
-                    r"do i have any (?:timers|reminders)|any reminders|my reminders", text):
-        kind = TIMER if "timer" in text and "reminder" not in text else REMINDER if "reminder" in text else None
+    nouns = r"(?:timers and reminders|reminders and timers|timers|reminders)"
+    if re.fullmatch(rf"(?:what|which) {nouns} (?:do i have|are (?:set|there)|have i (?:got|set))|"
+                    rf"(?:list|read) (?:my |the )?{nouns}|(?:do i have any|any|my) {nouns}", text):
+        kind = (TIMER if "reminders" not in text else REMINDER if "timers" not in text else None)
         return {"action": "list", "kind": kind}
     found = re.fullmatch(r"(?:cancel|stop|delete|remove|clear|turn off) (?:the |my |all (?:the |my )?|all )?"
                          r"(?:(?P<name>[a-z]+) )?(?P<kind>timers?|reminders?)(?: (?:to|about) (?P<task>.+))?", text)
@@ -384,26 +389,34 @@ class ReminderBook:
             if name:
                 chosen = [i for i in mine if i.get("name") == name]
             elif task:
-                words = set(task.split())
-                chosen = [max(mine, key=lambda i: len(words & set(i.get("task", "").split())))] if mine else []
-                chosen = [i for i in chosen if words & set(i.get("task", "").split())]
+                chosen = [i for i in mine if plain(i.get("task", "")) == plain(task)][:1]
             elif everything:
                 chosen = mine
             else:
                 chosen = mine[:1]
             ids = {i["id"] for i in chosen}
-            self._save([i for i in items if i["id"] not in ids])
+            if ids:
+                self._save([i for i in items if i["id"] not in ids])
             return chosen
 
-    def take_due(self, now: float | None = None) -> list[dict]:
-        """Items whose time has come, removed from the book."""
-        now = self.clock() if now is None else now
+    def mark_delivery(self, item_id: str) -> bool:
+        """Remember that delivery started so an audio failure can be retried after a restart."""
         with self._lock:
             items = self._load()
-            due = [i for i in items if i["due"] <= now]
-            if due:
-                self._save([i for i in items if i["due"] > now])
-            return sorted(due, key=lambda i: i["due"])
+            for item in items:
+                if item["id"] == item_id:
+                    if not item.get("delivery_pending"):
+                        item["delivery_pending"] = True
+                        self._save(items)
+                    return True
+            return False
+
+    def discard(self, item_id: str) -> None:
+        with self._lock:
+            items = self._load()
+            remaining = [item for item in items if item["id"] != item_id]
+            if len(remaining) != len(items):
+                self._save(remaining)
 
 
 # --- what BMO says ----------------------------------------------------------------------------------------------
@@ -471,6 +484,7 @@ class ReminderKeeper:
         self.clock, self.poll_seconds = clock, float(poll_seconds)
         self._say = say or self._say_aloud
         self._stop = threading.Event()
+        self._delivery_lock = threading.Lock()
         self.log = logging.getLogger("bemo-reminders")
 
     @staticmethod
@@ -479,7 +493,7 @@ class ReminderKeeper:
         import sys
         app = Path(__file__).resolve().parents[1]
         subprocess.run([sys.executable, str(app / "say_cli.py"), text], cwd=str(app), timeout=120,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
     def handle(self, request: dict) -> dict:
         op, kind = request.get("op"), request.get("kind")
@@ -494,7 +508,17 @@ class ReminderKeeper:
             self.log.info("%s set, due in %.0f s", kind.capitalize(), due - now.timestamp())
             return {"ok": True, "say": confirmation(item, now)}
         if op == "list":
-            return {"ok": True, "say": listing(self.book.items(kind), kind, now)}
+            items = self.book.items(kind)
+            name = str(request.get("name") or "")
+            if kind == TIMER and name:
+                items = [item for item in items if item.get("name") == name]
+                if not items:
+                    return {"ok": True, "say": "There's no timer like that running."}
+            if kind is None and items:
+                text = " ".join(listing([i for i in items if i["kind"] == group], group, now)
+                                for group in (TIMER, REMINDER))
+                return {"ok": True, "say": text}
+            return {"ok": True, "say": listing(items, kind, now)}
         if op == "cancel" and kind in (TIMER, REMINDER):
             chosen = self.book.cancel(kind, name=str(request.get("name") or ""), task=str(request.get("task") or ""),
                                       everything=bool(request.get("all")))
@@ -506,21 +530,26 @@ class ReminderKeeper:
         """Say everything that is due; returns what was said (for tests and logs)."""
         said = []
         now = self.clock()
-        for item in self.book.take_due(now):
-            late = now - item["due"]
-            if item["kind"] == TIMER and late > 120:
-                self.log.info("A timer finished while BMO was off (%.0f s ago); not said", late)
-                continue
-            if item["kind"] == REMINDER and late > MISSED_REMINDER_HOURS * 3600:
-                self.log.info("A reminder came due %.1f h ago, while BMO was off; not said", late / 3600)
-                continue
-            text = alert(item, late_minutes=late / 60, now=datetime.fromtimestamp(now))
-            self.log.info("%s came due; saying it", item["kind"].capitalize())
-            try:
-                self._say(text)
-            except Exception:
-                self.log.exception("Could not say a %s", item["kind"])
-            said.append(text)
+        with self._delivery_lock:
+            for item in self.book.items():
+                late = now - item["due"]
+                if late < 0:
+                    break
+                expiry = 120 if item["kind"] == TIMER else MISSED_REMINDER_HOURS * 3600
+                if late > expiry and not item.get("delivery_pending"):
+                    self.log.info("A %s came due %.0f seconds ago while BMO was away", item["kind"], late)
+                    self.book.discard(item["id"])
+                    continue
+                if not self.book.mark_delivery(item["id"]):
+                    continue
+                text = alert(item, late_minutes=late / 60, now=datetime.fromtimestamp(now))
+                try:
+                    self._say(text)
+                except Exception:
+                    self.log.exception("Could not say a %s; will retry", item["kind"])
+                    continue
+                self.book.discard(item["id"])
+                said.append(text)
         return said
 
     def start(self) -> threading.Thread:

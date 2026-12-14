@@ -540,6 +540,17 @@ class SetupView:
         self.selected = 0
         self.problems: list[str] = []
         self.frame = False
+        self.title = "BMO SETUP"
+
+    def open_update(self, rows, version: str) -> None:
+        with self._lock:
+            self.title = "BMO UPDATE"
+            self._rows = [{"key": key, "label": label, "status": PENDING, "detail": "", "progress": None}
+                          for key, label in rows]
+            self._weights = dict.fromkeys((key for key, _ in rows), 1.0)
+            self.text = f"Installing BMO {version}"
+            self.hint = "Commands are paused during the update."
+            self.active = True
 
     def open(self) -> None:
         """Every row, in order; the statuses come from what's saved (Setup.show)."""
@@ -603,6 +614,7 @@ class SetupView:
     def snapshot(self) -> dict:
         with self._lock:
             return {"rows": [dict(row) for row in self._rows], "overall": self._overall(), "text": self.text,
+                    "title": self.title,
                     "hint": self.hint, "choices": list(self.choices), "selected": self.selected,
                     "problems": list(self.problems), "frame": self.frame,
                     "done": sum(row["status"] in (DONE, SKIPPED) for row in self._rows), "total": len(self._rows)}

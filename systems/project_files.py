@@ -15,6 +15,7 @@ from pathlib import Path
 from systems import ocr_cache
 import re
 import shutil
+import tempfile
 import threading
 import uuid
 
@@ -217,22 +218,30 @@ def copy_in(sources: list[Path], workspace: Path) -> list[Path]:
         if source.is_dir():
             if workspace.resolve().is_relative_to(source.resolve()):
                 raise ValueError("The destination project is inside the folder being imported")
-            target = workspace / source.name
-            if target.is_symlink() or (target.exists() and not target.is_dir()):
-                target = _free_name(target)
-            for directory, dirs, files in os.walk(source):
-                dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(directory) / d).is_symlink()]
-                into = target / Path(directory).relative_to(source)
-                if into.is_symlink():
-                    raise ValueError("A destination folder is a symbolic link")
-                into.mkdir(parents=True, exist_ok=True)
-                for name in sorted(files):
-                    item = Path(directory) / name
-                    if not name.startswith(".") and not item.is_symlink() and item.is_file():
-                        _copy_file(item, into / name)
-            placed.append(target)
+            workspace.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".bemo-drop-", dir=workspace.parent) as temp:
+                stage = Path(temp) / source.name
+
+                def unreadable(error):
+                    raise error
+
+                for directory, dirs, files in os.walk(source, onerror=unreadable):
+                    dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(directory) / d).is_symlink()]
+                    into = stage / Path(directory).relative_to(source)
+                    into.mkdir(parents=True, exist_ok=True)
+                    for name in sorted(files):
+                        item = Path(directory) / name
+                        if not name.startswith(".") and not item.is_symlink() and item.is_file():
+                            _copy_file(item, into / name)
+                # Publishing the whole folder at once also avoids collisions in its descendants.
+                with _COPY_LOCK:
+                    target = _free_name(workspace / source.name)
+                    stage.rename(target)
+                placed.append(target)
         elif source.is_file():
             placed.append(_copy_file(source, workspace / source.name))
+        else:
+            raise FileNotFoundError(source)
     return placed
 
 

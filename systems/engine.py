@@ -369,10 +369,24 @@ class Engine:
             self._unload_ollama()
             if spec.get("min_available_gib"):
                 from hardware import available_ram_gb
-                available = available_ram_gb()
                 required = spec["min_available_gib"]
+                available = available_ram_gb()
+                if 0 < required - available <= 1.5 and available > 0:
+                    # The previous brain has exited. Give Linux a moment to reclaim its memory
+                    # before suggesting that the owner close another app.
+                    for _ in range(8):
+                        time.sleep(0.25)
+                        available = available_ram_gb()
+                        if available >= required or available <= 0:
+                            break
                 if available < required:
-                    detail = f"{available:.1f} GiB is available" if available > 0 else "the RAM reading is unavailable"
+                    if available > 0:
+                        reading = f"{available:.3f}".rstrip("0").rstrip(".")
+                        if "." not in reading:
+                            reading += ".0"
+                        detail = f"{reading} GiB is available"
+                    else:
+                        detail = "the RAM reading is unavailable"
                     self._reload_after_refusal(previous)
                     raise EngineUnavailable(f"Heavy Coding needs {required:g} GiB available before loading; {detail}.")
             self.loaded = self._start(model, spec, want)

@@ -255,6 +255,9 @@ class App:
         self.face_renderer.render()
 
     def on_event(self, event):
+        update = getattr(self.chat, "update_view", None)
+        if update is not None and update.active:
+            return
         if event.type == pygame.MOUSEMOTION and self._pointer is not None:
             self._pointer.moved()
         if event.type == pygame.MOUSEMOTION and self.face_renderer is not None:
@@ -348,6 +351,8 @@ class App:
         self._pointer = PointerHider(pygame.mouse.set_visible)
         try:
             while self._running:
+                if getattr(self.chat, "_update_restart_requested", False):
+                    break
                 if self.chat.worker_failed:
                     raise RuntimeError("BMO stopped listening; leaving so the Supervisor starts him again")
                 # Timeout rollback is owned by the UI loop, so it still happens

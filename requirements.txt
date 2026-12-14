@@ -4,6 +4,7 @@
 # Epoch-23 local ONNX voice; install via install.sh or piper_deploy.py prerequisites.
 piper-tts==1.8.0
 pygame>=2.5,<3
+pyinstaller==6.22.3
 numpy==1.26.4
 loguru>=0.7,<1
 psutil>=5.9,<8

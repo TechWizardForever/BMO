@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import time
 import unittest
+from unittest import mock
 
 os.environ["SDL_VIDEODRIVER"] = "dummy"
 os.environ["SDL_AUDIODRIVER"] = "dummy"
@@ -22,7 +23,7 @@ import config
 import visual_smoke_test as smoke
 from systems import first_boot as fb
 from systems import runner_game as runner
-from systems.chat import State
+from systems.chat import Chat, State
 from systems import render
 from systems.render import FaceRenderer
 
@@ -51,6 +52,57 @@ class FaceRenderTests(unittest.TestCase):
         first = frames["READY"]
         for name, pixels in frames.items():
             self.assertEqual(pixels, first, f"the face in state {name} differs from READY (an overlay?)")
+
+    def test_update_screen_draws_in_order_and_blocks_window_close(self):
+        from app import App
+        from systems.updates import UPDATE_ROWS
+
+        view = fb.SetupView(blocking=False)
+        view.open_update(UPDATE_ROWS, "1.40.0")
+        view.row("signature", "done")
+        view.row("system", "running", "Approve the administrator prompt")
+        snapshot = view.snapshot()
+        self.assertEqual(snapshot["title"], "BMO UPDATE")
+        self.assertEqual(snapshot["overall"], 1 / len(UPDATE_ROWS))
+        self.assertEqual([row["key"] for row in snapshot["rows"]], [key for key, _ in UPDATE_ROWS])
+        face = smoke.FakeApp()
+        renderer = FaceRenderer(face)
+        normal = self.frame(renderer, face)
+        face.chat.status["setup"] = snapshot
+        self.assertNotEqual(self.frame(renderer, face), normal)
+
+        window = App.__new__(App)
+        window.chat = types.SimpleNamespace(update_view=view)
+        window._running = True
+        window.face_renderer = None
+        window.on_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
+        window.on_event(pygame.event.Event(pygame.QUIT))
+        self.assertTrue(window._running)
+        view.active = False
+        window.on_event(pygame.event.Event(pygame.QUIT))
+        self.assertFalse(window._running)
+
+    def test_update_rejects_commands_without_queueing_them(self):
+        from systems.updates import UPDATE_ROWS
+
+        chat = Chat.__new__(Chat)
+        chat.update_view = fb.SetupView(blocking=False)
+        chat.update_view.open_update(UPDATE_ROWS, "1.40.0")
+        chat._suspend_microphone_capture = mock.Mock()
+        chat._handle_one_request = mock.Mock()
+        source = object()
+        self.assertTrue(chat.typing_locked())
+        chat.submit_typed("play music")
+        self.assertFalse(chat.submit_drop("notes.txt"))
+        self.assertIsNone(chat.listen(source, take_typed=True))
+        chat._suspend_microphone_capture.assert_called_once_with(source)
+        chat._handle_request_safely("play music")
+        chat._handle_one_request.assert_not_called()
+        self.assertEqual(chat.typed_waiting(), 0)
+        chat.update_view.active = False
+        self.assertFalse(chat.typing_locked())
+        chat._handle_request_safely("play music")
+        chat._handle_one_request.assert_called_once_with("play music")
 
     def test_saver_moves_and_loader_draws(self):
         app = smoke.FakeApp()
