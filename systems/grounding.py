@@ -11,8 +11,12 @@ from __future__ import annotations
 import re
 
 from systems.sound_alikes import put_right
-from systems.spoken_dates import ALONE_MONTH, FROM_NOW, SPOKEN_DATE
+from systems.spoken_dates import ALONE_MONTH, FROM_NOW, PLAIN_DATE, SPOKEN_DATE
 
+# A day and a place that may follow one of the whole questions below: "tomorrow", "on Friday", "in Paris".
+_WHEN_WHERE = (r"(?: (?:today|tonight|tomorrow(?: night| morning)?|this (?:week|weekend|morning|afternoon|evening)|right now|now|"
+               r"on [a-z]+|outside|out))?(?: (?:in|at|near) (?!(?:the|a|an|my|this) (?:movie|video|show|game|episode|freezer|"
+               r"fridge|room|house|box)\b)[a-z][\w ,'.-]*?)?(?: (?:today|tonight|tomorrow|this week(?:end)?))?")
 _WEATHER_QUESTION = re.compile(
     r"\b(weather|forecast)\b.*\b(today|tonight|tomorrow|now|right now|outside|this (?:week|weekend|morning|afternoon|evening)|like|going to|gonna)\b"
     r"|\b(?:is it|will it|gonna|going to)\s+(?:rain|snow|storm)\b"
@@ -35,8 +39,8 @@ _WEATHER_QUESTION = re.compile(
     rf"|\b(?:temperature|how (?:hot|cold|warm))\b.*\b{SPOKEN_DATE}"
     rf"|\b(?:any|will there be|chance of)\b.*\b(?:rain|snow|storms?)\b.*\b{SPOKEN_DATE}"
     rf"|\bwhat(?:'s| is| will be)? the (?:high|low)\b.*\b{SPOKEN_DATE}"
-    rf"|\bwhat(?:'s| is)? it (?:going to be |gonna be )?like\b.*\b{SPOKEN_DATE}"
-    rf"|\bhow(?:'s| is) {SPOKEN_DATE} look(?:ing)?\b"
+    rf"|\bwhat(?:'s| is)? it (?:going to be |gonna be )?like\b.*\b{PLAIN_DATE}"
+    rf"|\bhow(?:'s| is) {PLAIN_DATE} look(?:ing)?\b"
     r"|\b(?:weather|forecast)\b.*\b(?:weeks?|weekends?|long[- ]?(?:term|range)|extended|(?:mon|tues|wednes|thurs|fri|satur|sun)day|"
     r"\w+[- ]days?)\b"
     r"|\b(?:long[- ]?(?:term|range)|extended|weekly|\w+[- ]day|week(?:end)?(?:'s)?|tomorrow(?:'s)?|today(?:'s)?)\s+(?:weather|forecast)\b"
@@ -50,12 +54,32 @@ _WEATHER_QUESTION = re.compile(
     r"|^\W*what(?:'s| is) the (?:current )?temperature(?: (?:today|tonight|tomorrow|right now|now|this (?:morning|afternoon|evening)))?\W*$"
     r"|\bhow (?:hot|cold|warm|chilly) (?:is it (?:going to|gonna) (?:get|be)|will it (?:get|be)|does it get)\b"
     r"|\b(?:is|any) (?:the )?(?:rain|snow)\b.*\b(?:coming|today|tonight|tomorrow|week(?:end)?|on the way)\b"
-    r"|\b(?:do|should|will) (?:i|we) (?:need|bring|take|grab|want) (?:an? )?(?:umbrella|jacket|coat|raincoat)\b",
+    r"|\b(?:do|should|will) (?:i|we) (?:need|bring|take|grab|want) (?:an? )?(?:umbrella|jacket|coat|raincoat)\b"
+    # More of the everyday ways (2026-12-15 bug hunt: each of these went to Main, who has no weather). Whole questions only,
+    # with a day or a place after them, so "how much rain does Seattle get a year" or a project's "what's the wind speed
+    # it can take" still go to a brain (re-check 2026-12-15).
+    r"|^\W*(?!.*\bin here\b)is it (?:raining|snowing|windy|foggy|sunny|cold|hot|warm|chilly|freezing|cloudy|nice|stormy)"
+    rf"(?: (?:out|outside|out there|right now|now|today|here))?{_WHEN_WHERE}\W*$"  # "in Seattle" too (hunt 2026-12-16)
+    rf"|^\W*(?:what(?:'s| is) the humidity(?: like)?|how humid is it){_WHEN_WHERE}\W*$"
+    r"|^\W*what(?:'s| is| will be)? the (?:high|low)(?: (?:today|tonight|tomorrow|for today|for tomorrow))?\W*$"
+    rf"|^\W*(?:what(?:'s| is) )?the u ?v index{_WHEN_WHERE}\W*$"
+    r"|^\W*what(?:'s| is) (?:today|tomorrow|tonight)(?:'s|’s|s) (?:high|low)\W*$"
+    r"|\b(?:is there|are there|any) (?:a )?storms? (?:coming|on the way|today|tonight|tomorrow)\b"
+    rf"|^\W*how much (?:rain|snow) (?:will we get|will (?:fall|there be)|are we (?:going to get|gonna get|getting|supposed to get|expecting)|"
+    rf"(?:should|do) we (?:expect|get)|"
+    rf"is (?:coming|expected|forecast)|will [a-z][\w ]* get){_WHEN_WHERE}\W*$"
+    rf"|^\W*(?:will it|is it going to|is it gonna) (?:freeze|frost|be freezing){_WHEN_WHERE}\W*$"
+    rf"|^\W*(?:what(?:'s| is) the wind (?:like|doing|speed)|how windy is it){_WHEN_WHERE}\W*$"
+    rf"|^\W*(?:is it|will it be|is it going to be|is it gonna be) nice (?:out )?(?:today|tomorrow|tonight|this weekend|out|outside)"
+    rf"{_WHEN_WHERE}\W*$"
+    rf"|^\W*(?:when(?:'s| is| does)? (?:the )?(?:sunrise|sunset|sun (?:rise|set|come up|go down))|what time (?:is|'s) "
+    rf"(?:the )?(?:sunrise|sunset)|what time does the sun (?:rise|set|come up|go down)){_WHEN_WHERE}\W*$",
     re.IGNORECASE,
 )
 # "Close the weather radar" closes the screen; it never opens one.
 _CLOSING_WEATHER = re.compile(r"\b(?:close|clothes|cloze|hide|exit|quit|dismiss|get rid of|take away|turn off|shut off|put away) "
                               r"(?:the |this |that |my )?(?:\w+ )?(?:weather|forecast|radar|map)\b", re.IGNORECASE)
+_UNDER_THE_WEATHER = re.compile(r"\bunder the weather\b", re.IGNORECASE)
 _LOCATION_QUESTION = re.compile(
     r"\bwhere am i\b|\bwhere are we\b|\bmy (?:current )?location\b|\bmy gps\b|\bwhat (?:city|town) am i in\b",
     re.IGNORECASE,
@@ -77,12 +101,16 @@ _FABRICATED_LIVE_DATA = re.compile(
 HONEST_REPLIES = {
     "weather": "I don't have a weather source connected yet, so I can't tell you the real weather right now.",
     "location": "I don't have GPS or any location sensor, so I don't know where you are unless you tell me.",
-    "fabricated": "Wait, I don't actually have live sensor or weather data, so I shouldn't guess.",
+    # BMO has a weather service since 2026-11-03; this said he had no weather data (2026-12-15).
+    "fabricated": ("Wait, I shouldn't guess at live readings like that. For the weather, ask me, what's the weather, and "
+                   "I'll look it up."),
     "unsaved": ("Wait, I haven't actually saved anything. To set the weather location, say "
                 "Hey BMO, set my weather location to, and then your town."),
     "undone": "Wait, I didn't actually do that yet. Ask me again, and I'll really do it this time.",
     "untimed": ("Wait, I didn't actually set that. Say it like: Hey BMO, set a timer for 10 minutes, or Hey BMO, "
                 "remind me at 5 PM to water the basil."),
+    "unchanged_timer": ("Wait, I didn't actually change any timers or alarms. Say it like: Hey BMO, cancel the timer, "
+                        "or Hey BMO, stop the alarm."),
     "unmade": ("Wait, I didn't actually make a 3D file. Say the part with its sizes, like: Hey BMO, make a "
                "20 millimeter cube with an 8 millimeter hole through the middle."),
     "unswitched": ("Wait, I didn't actually switch models. Say Hey BMO, switch to, and the model name, "
@@ -110,6 +138,13 @@ _SENTENCE = re.compile(r"(?<=[.!?])\s+")
 _TIMER_CLAIM = re.compile(
     r"\b(?:timer (?:is |has been )?(?:set|started)|reminder (?:is |has been )?set|alarm (?:is |has been )?set|"
     r"(?:i['’]?ll|i will) remind you|(?:i['’]?ve|i have) set (?:a|an|the|your) (?:\w+ )?(?:timer|reminder|alarm))\b",
+    re.IGNORECASE,
+)
+# Nor stops them (hunt 2026-12-16: "cancel the alarm" went to Main, and nothing caught "I've cancelled your alarm").
+_TIMER_CHANGE_CLAIM = re.compile(
+    r"\b(?:(?:timer|reminder|alarm)s? (?:is |are |has been |have been )?(?:cancell?ed|stopped|turned off|snoozed|deleted)|"
+    r"(?:i['’]?ve|i have|i) (?:cancell?ed|stopped|turned off|snoozed|deleted) (?:a|an|the|your|all|all the|all your) "
+    r"(?:\w+ )?(?:timers?|reminders?|alarms?))\b",
     re.IGNORECASE,
 )
 # Only BMO's make_cad tools make 3D files, and they say so themselves. Live 2026-10-23 Main answered "make a 20mm
@@ -149,12 +184,42 @@ _PLAY_CLAIM = re.compile(r"^(?i:(?:okay|ok|sure|done)[.!,]?\s*)?(?i:now\s+)?(?i:
                          r"(?:[A-Z0-9]|(?i:(?:the|your|that|this)\s+)?(?i:movie|show|film|video|episode|game|song)\b)")
 
 
+# Today's date only when today's is asked (2026-12-15: "what's today's weather", "what's the date tomorrow" and "the
+# date of Easter" all got today's date), and the time here only when no other place is named.
+_NOT_TODAY = r"(?!\s+(?:tomorrow|yesterday|next|last|of|on|for|in|this coming|after|before|when)\b)"
+# Not a place: "in the movie", "in an hour", "in 10 minutes" (re-check 2026-12-15).
+_NOT_A_PLACE = r"(?:(?:the|a|an|this|my) (?:movie|video|show|episode|game|hour|minute|second|bit|while)\b|half an hour|\d)"
+_ELSEWHERE = rf"(?!\s+(?:in|at|over in|over at|right now in)\s+(?!{_NOT_A_PLACE})\w)"
 _CLOCK_QUESTIONS = (
     ("timezone", re.compile(r"\btime ?zone (?:are|am|is) (?:you|we|i|it|this)\b|\b(?:your|my|our|the computer's|this computer's) time ?zone\b|\bwhat time ?zone\b(?!.*\b(?:code|script|program|convert)\b)", re.IGNORECASE)),
-    ("date", re.compile(r"\bwhat(?:'s| is) (?:the |today's )?date\b|\bwhat day is (?:it|today)\b|\bwhat(?:'s| is) today\b", re.IGNORECASE)),
-    ("time", re.compile(r"\bwhat time is it\b|\bwhat(?:'s| is) the time\b|\bwhat time do you have\b", re.IGNORECASE)),
+    ("tomorrow", re.compile(r"\bwhat(?:'s| is) (?:the )?date tomorrow\b|\bwhat day is (?:it )?tomorrow\b|"
+                            r"\bwhat(?:'s| is) tomorrow(?:'s|’s) date\b|\bwhat(?:'s| is) the date going to be tomorrow\b", re.IGNORECASE)),
+    ("date", re.compile(rf"\bwhat(?:'s| is) (?:the |today's |today’s )?date\b{_NOT_TODAY}|\bwhat day is (?:it|today)\b{_NOT_TODAY}|"
+                        r"\bwhat(?:'s| is) today\W*$", re.IGNORECASE)),
+    ("time_in", re.compile(rf"\bwhat time is it (?:in|at|over in|over at|right now in) (?!{_NOT_A_PLACE})(?P<place>\w.*)|"
+                           rf"\bwhat(?:'s| is) the time (?:in|at|over in) (?!{_NOT_A_PLACE})(?P<place2>\w.*)", re.IGNORECASE)),
+    ("time", re.compile(rf"\bwhat time is it\b{_ELSEWHERE}|\bwhat(?:'s| is) the time\b{_ELSEWHERE}|\bwhat time do you have\b", re.IGNORECASE)),
+    # "What version are you" went to Main, who isn't told it (2026-12-15).
+    # Whole questions only (re-check 2026-12-15: "write your version of the poem" got the version number).
+    ("version", re.compile(r"^\W*(?:(?:hey )?(?:bmo|bemo|beemo)\W+)?(?:(?:what|which) version (?:are you|is this|of (?:bmo|bemo) is this|"
+                           r"of (?:bmo|bemo)(?: is this| are you)?|are you(?: on| running)?|is running|do you have|am i (?:on|running))|"
+                           r"what(?:'s| is) your (?:current )?version(?: number)?|"
+                           r"what(?:'s| is) (?:the )?(?:current )?(?:bmo|bemo) version)\W*$",
+                           re.IGNORECASE)),
 )
-CLOCK_TOPICS = {topic for topic, _ in _CLOCK_QUESTIONS}
+CLOCK_TOPICS = {"timezone", "tomorrow", "date", "time"}  # answered from this PC's clock alone
+
+
+def time_in_place(text: str) -> str:
+    """The place in "what time is it in Tokyo", without the trailing politeness."""
+    for topic, pattern in _CLOCK_QUESTIONS:
+        if topic == "time_in":
+            found = pattern.search(str(text or ""))
+            if found:
+                place = found.group("place") or found.group("place2") or ""
+                return re.sub(r"(?:[\s,]+(?:right now|now|please|thanks|thank you|bmo|bemo|beemo))+\W*$", "", place,
+                              flags=re.I).strip(" ?.!,")
+    return ""
 
 
 def clock_reply(topic: str, now=None) -> str:
@@ -172,18 +237,34 @@ def clock_reply(topic: str, now=None) -> str:
         return f"This computer's clock is set to {now.tzname()}, which is UTC {sign} {amount}."
     if topic == "date":
         return f"Today is {now.strftime('%A')}, {now.strftime('%B')} {now.day}, {now.year}."
+    if topic == "tomorrow":
+        from datetime import timedelta
+        then = now + timedelta(days=1)
+        return f"Tomorrow is {then.strftime('%A')}, {then.strftime('%B')} {then.day}, {then.year}."
     hour = now.hour % 12 or 12
     return f"It's {hour}:{now.minute:02d} {'AM' if now.hour < 12 else 'PM'}."
 
 
+# Said around a whole question without changing it (re-check 2026-12-15: "what's the humidity please" and "when is
+# sunset, BMO" stopped matching once those questions had to be the whole sentence).
+_POLITE_START = re.compile(r"^\W*(?:(?:hey )?(?:bmo|bemo|beemo)\W+|(?:so|and|okay|ok|um|hey)\W+)+", re.IGNORECASE)
+_POLITE_END = re.compile(r"(?:[\s,]+(?:please|thanks|thank you|bmo|bemo|beemo|do you think|for me|again))+\W*$", re.IGNORECASE)
+
+
+def without_politeness(text: str) -> str:
+    said = _POLITE_END.sub("", _POLITE_START.sub("", str(text or ""))).strip()
+    return re.sub(r"\btime's\b", "time is", said, flags=re.IGNORECASE)  # "what time's sunset"
+
+
 def live_data_topic(user_text: str) -> str | None:
     """Return 'weather', 'location', or a clock topic for live real-world questions."""
-    text = str(user_text or "")
+    text = without_politeness(user_text)
     for topic, pattern in _CLOCK_QUESTIONS:
         if pattern.search(text):
             return topic
     said = put_right(text)
-    if _WEATHER_QUESTION.search(said) and not _CLOSING_WEATHER.search(said):
+    # "I'm under the weather" is feeling ill, not a question (hunt 2026-12-16: it got the weather report).
+    if _WEATHER_QUESTION.search(said) and not _CLOSING_WEATHER.search(said) and not _UNDER_THE_WEATHER.search(said):
         return "weather"
     if _LOCATION_QUESTION.search(text):
         return "location"
@@ -195,13 +276,14 @@ def live_data_topic(user_text: str) -> str | None:
 CLAIM_EVIDENCE = {
     "fabricated": {"instrument_telemetry", "computer_control", "gui", "ocr_image", "crop_zoom_image", "select_image",
                    "select_project_image"},
-    "unsaved": {"computer_control", "gui", "write_project_file", "replace_project_text", "set_project_fact",
-                "supersede_project_fact"},
+    "unsaved": {"computer_control", "gui", "write_project_file", "replace_project_text", "replace_project_lines",
+                "set_project_fact", "supersede_project_fact"},
     "unswitched": {"request_capability_handoff"},
     "unmade": {"make_cad_part", "make_cad_model", "write_project_file", "computer_control"},
     "untimed": set(),  # timers are BMO's own commands, never a tool
-    "undone": {"computer_control", "gui", "write_project_file", "replace_project_text", "run_project_check",
-               "checkpoint_task", "make_cad_part", "make_cad_model"},
+    "unchanged_timer": set(),
+    "undone": {"computer_control", "gui", "write_project_file", "replace_project_text", "replace_project_lines",
+               "run_project_check", "checkpoint_task", "make_cad_part", "make_cad_model"},
 }
 
 
@@ -232,6 +314,8 @@ def fabricated_live_claim(text: str) -> str | None:
             return "unmade"
         if _TIMER_CLAIM.search(sentence):
             return "untimed"
+        if _TIMER_CHANGE_CLAIM.search(sentence):
+            return "unchanged_timer"
         if _EJECT_CLAIM.search(sentence):
             return "undone"
         if len(sentence.split()) <= 10 and (_ACTION_CLAIM.search(sentence.strip()) or _PLAY_CLAIM.search(sentence.strip())):

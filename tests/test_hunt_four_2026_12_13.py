@@ -163,7 +163,7 @@ class Smaller(unittest.TestCase):
             pass  # what comes after the append needs more of BMO
         self.assertEqual(c.chat_history[0]["content"], program)
 
-    def test_9_only_the_app_that_crashed_is_named(self):
+    def test_9_the_crash_is_said_without_a_path(self):
         pm = manager()
         pm.take_written()
         for name in ("a.py", "b.py"):
@@ -175,8 +175,9 @@ class Smaller(unittest.TestCase):
         report = ("exit=1\na.py:\nStarted.\nPressed 2 button(s) and menu command(s); 0 crash(es).\n\n"
                   "b.py:\nStarted.\nPressing 'Add' crashed:\nTypeError: x\nPressed 1 button(s); 1 crash(es).")
         with mock.patch.object(pm, "run_project_check", return_value=report):
-            c._try_new_app()
-        self.assertEqual(said, ["I tried b.py on a hidden screen, and it crashed. Say fix it, and I'll fix it."])
+            kept = c._try_new_app()
+        self.assertEqual(said, [Chat.TRIED_APP_CRASHED])  # no path read aloud (2026-12-16); the report says which
+        self.assertIn("b.py:\nStarted.\nPressing 'Add' crashed", kept)
 
     def test_10_home_and_end_go_by_lines(self):
         box = TypingBox(lambda text: None, paste=lambda: "first line\nsecond line\nthird")

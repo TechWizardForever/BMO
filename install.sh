@@ -45,6 +45,10 @@ if command -v apt-get >/dev/null 2>&1; then
   # The list is shared with the disk image build (tools/image/in_chroot.sh).
   # shellcheck disable=SC2046
   sudo apt-get install -y $(grep -v '^#' "$SCRIPT_DIR/installer/apt-packages.txt")
+  # For coding jobs only (JavaScript, Go, Rust, Java): BMO runs without them, so a failure here is only reported.
+  # shellcheck disable=SC2046
+  sudo apt-get install -y $(grep -v '^#' "$SCRIPT_DIR/installer/apt-packages-coding.txt") || \
+    echo "WARNING: some coding languages didn't install; BMO works without them." >&2
 
   # xprintidle reports keyboard/mouse activity across the whole X11 desktop,
   # not just events delivered to Bemo's own pygame window.
@@ -129,6 +133,9 @@ echo "Installing Python build tools..."
 retry_cmd 4 python -m pip install -r "$SCRIPT_DIR/installer/build-tools.lock"
 echo "Installing BMO's Python packages (exact versions)..."
 retry_cmd 4 python -m pip install --no-deps -r "$SCRIPT_DIR/installer/requirements.lock"
+echo "Installing the coding jobs' Python packages..."
+retry_cmd 2 python -m pip install --no-deps -r "$SCRIPT_DIR/installer/coding-packages.lock" || \
+  echo "WARNING: some coding packages didn't install; BMO works without them." >&2
 
 # BMO's epoch-23 Piper voice: from a bundled copy when there is one (all-in-one archives), otherwise from
 # the repository's "voice-1" release, checked against its SHA-256 (installer/voice.sh).

@@ -110,7 +110,7 @@ def tool_names_for_request(query: str, profile: str, project_active: bool = Fals
         # re-prefill in the v1.28.8 live test). Chat vs work is decided by
         # coding_work_request() instead.
         names.update({"computer_control", "find_files"})
-        names.update({"list_project_files", "read_project_file", "search_project", "write_project_file", "replace_project_text", "show_project_diff", "run_project_check"})
+        names.update({"list_project_files", "read_project_file", "search_project", "write_project_file", "replace_project_text", "replace_project_lines", "show_project_diff", "run_project_check"})
     if profile == "engineering":
         names.update({"calculate_python", "solve_math", "convert_units", "engineering_capabilities"})
         if TECHNICAL.search(q):

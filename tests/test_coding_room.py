@@ -30,7 +30,7 @@ class CodingRoom(unittest.TestCase):
             self.skipTest("no engine on this computer")
         self.assertEqual(config.MODEL_PROFILES["coding"]["num_ctx"], 49152)
         self.assertEqual(config.ENGINE_MODELS[config.MODEL_PROFILES["coding"]["model"]]["ctx"], 49152)
-        self.assertEqual(config.MODEL_PROFILES["coding"]["num_predict"], 32768)  # two thirds of its room
+        self.assertEqual(config.MODEL_PROFILES["coding"]["num_predict"], 16384)  # a third of its room (2026-12-15)
 
     def test_executable_request_builds_saved_source_and_reports_actual_path(self):
         self.pm.write_workspace_file("scout/folder_size_scout.py", "print('hello')\n")
@@ -41,7 +41,8 @@ class CodingRoom(unittest.TestCase):
             self.assertFalse(self.c._wants_project_executable("Don't build an executable."))
             self.assertEqual(self.c._finish_requested_package(), build_report.split("\n", 1)[1])
             self.assertEqual(self.c._finish_requested_package(), build_report.split("\n", 1)[1])
-        run.assert_called_once_with("python-package", 180, path=str(self.ws / "scout/folder_size_scout.py"))
+        run.assert_called_once_with("python-package", config.PROJECT_PACKAGE_TIMEOUT_SECONDS,
+                                    path=str(self.ws / "scout/folder_size_scout.py"))
         self.assertIn("Type yes", self.c._confirm_by_voice.call_args.args[0])
 
     def test_cancelled_executable_request_does_not_ask_again(self):
@@ -221,9 +222,11 @@ class CodingRoom(unittest.TestCase):
         self.c._shorten_written(message, [0, 1, 2])
         calls = message["tool_calls"]
         self.assertEqual(calls[0]["function"]["arguments"]["content"],
-                         "[3001 lines, saved in the file: read it back if you need them]")
+                         "(BMO removed these 3001 lines from this step to save room; the file has them. This note is not "
+                         "file content.)")
         self.assertEqual(calls[1]["function"]["arguments"]["args"]["content"],
-                         "[3001 lines, saved in the file: read it back if you need them]")
+                         "(BMO removed these 3001 lines from this step to save room; the file has them. This note is not "
+                         "file content.)")
         self.assertEqual(calls[1]["function"]["arguments"]["action"], "write_text")
         self.assertEqual(calls[2]["function"]["arguments"]["content"], "short")  # small ones stay
 
@@ -518,7 +521,7 @@ class BmoTriesNewApps(unittest.TestCase):
         run.assert_called_once()
         self.assertEqual(list(run.call_args.kwargs["apps"]), ["counter_app.py"])
         self.assertEqual(run.call_args.args[0], "python-gui-smoke")
-        self.assertEqual(c.said, ["I tried counter_app.py on a hidden screen: it started, and every button worked."])
+        self.assertEqual(c.said, ["I tried the app on a hidden screen: it started, and every button worked."])  # no path aloud
         self.assertIn("[The app check, python-gui-smoke]", kept)
         self.assertEqual(c._try_new_app(), "")  # once a turn
 
@@ -527,7 +530,7 @@ class BmoTriesNewApps(unittest.TestCase):
         c._project_check_approved = mock.Mock(return_value=True)
         with mock.patch.object(self.pm, "run_project_check", return_value="exit=1\nPressing 'Add' crashed:\nTypeError"):
             kept = c._try_new_app()
-        self.assertEqual(c.said, ["I tried counter_app.py on a hidden screen, and it crashed. Say fix it, and I'll fix it."])
+        self.assertEqual(c.said, ["I tried the app on a hidden screen, and it crashed."])
         self.assertIn("TypeError", kept)
 
     def test_not_without_an_ok_an_app_or_when_the_brain_already_tried_it(self):
@@ -554,7 +557,7 @@ class BmoTriesNewApps(unittest.TestCase):
         self.pm.write_workspace_file("simple_task_list.py", "import tkinter as tk\nroot = tk.Tk()\nroot.mainloop()\n")
         with mock.patch.object(self.pm, "run_project_check", return_value="exit=0\nsimple_task_list.py:\nStarted."):
             c._try_new_app()
-        self.assertEqual(c.said, ["I tried simple_task_list.py on a hidden screen: it started, and every button worked."])
+        self.assertEqual(c.said, ["I tried the app on a hidden screen: it started, and every button worked."])
         c.said.clear()
         self.pm.write_workspace_file("simple_task_list.py", "import tkinter as tk\nroot = tk.Tk()\nroot.title('x')\nroot.mainloop()\n")
         with mock.patch.object(self.pm, "run_project_check", return_value="exit=0\nsimple_task_list.py:\nStarted."):
@@ -569,7 +572,7 @@ class BmoTriesNewApps(unittest.TestCase):
             os.utime(path, ns=(10**18 + n * 10**9, 10**18 + n * 10**9))
         os.utime(self.pm._workspace(self.pm.active_slug) / "counter_app.py", ns=(10**17, 10**17))
         ran = []
-        fake = mock.Mock(side_effect=lambda cmd, *args: (ran.append(Path(cmd[-1]).name), ("Started.", 0))[1])
+        fake = mock.Mock(side_effect=lambda cmd, *args, **kw: (ran.append(Path(cmd[-1]).name), ("Started.", 0))[1])
         with mock.patch("systems.projects.shutil.which", return_value="/usr/bin/xvfb-run"), \
                 mock.patch("systems.projects.subprocess.run", return_value=mock.Mock(returncode=0)), \
                 mock.patch.object(self.pm, "_run_gui_smoke_program", fake):

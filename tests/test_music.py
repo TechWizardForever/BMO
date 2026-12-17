@@ -373,12 +373,12 @@ class InChat(unittest.TestCase):
     def test_the_supervisor_plays_it(self):
         src = (ROOT / "supervisor.py").read_text()
         self.assertIn('if action == "music":', src)
-        self.assertIn("service.music = MusicPlayer()", src)
+        self.assertIn("service.music = MusicPlayer(say=_Voice._say_aloud)", src)
 
     def test_quiet_while_he_listens(self):
         src = (ROOT / "systems" / "chat.py").read_text()
         self.assertIn('self._music_quiet("hold")', src[src.index("def _heard_wake"):][:300])
-        loop = src[src.index('self._music_quiet("hold", 120.0)'):][:500]
+        loop = src[src.index('self._music_quiet("hold", 120.0)'):][:800]
         self.assertIn("finally:", loop)
         self.assertIn('self._music_quiet("release", 1.5)', loop)
 

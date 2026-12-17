@@ -200,8 +200,10 @@ class Translation(unittest.TestCase):
         invalid = [{"function": {"name": "run", "arguments": args}}
                    for args in ('{"path":', "[]", [1], None)]
         valid = {"function": {"name": "list_project_files", "arguments": "{}"}}
+        # Unreadable text is passed on marked, never as an empty call, so BMO says so (2026-12-16); other shapes go.
         self.assertEqual(engine._tool_calls_out([*invalid, valid]),
-                         [{"function": {"name": "list_project_files", "arguments": {}}}])
+                         [{"function": {"name": "run", "arguments": {"__unreadable__": 8}}},
+                          {"function": {"name": "list_project_files", "arguments": {}}}])
 
     def test_options(self):
         body = engine.to_openai_body({"messages": [{"role": "user", "content": "hi"}], "stream": False, "think": False,

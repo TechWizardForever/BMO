@@ -53,7 +53,7 @@ class InTheWorkbench(unittest.TestCase):
         first = c._write_into_project("heat_pump_sizing.py", "print('sized')\n")
         self.assertNotIn("already saved", first)
         again = c._write_into_project("heat_pump_sizing.py", "print('sized')\n")
-        self.assertIn("already saved in the project with exactly this content", again)
+        self.assertIn("already has exactly this content (1 line), so the file is up to date", again)
         workspace = c.project_manager._safe_workspace_path(".", must_exist=False)
         self.assertEqual(sorted(p.name for p in workspace.glob("heat_pump_sizing*")), ["heat_pump_sizing.py"])
         changed = c._write_into_project("heat_pump_sizing.py", "print('resized')\n")
@@ -100,7 +100,7 @@ class InTheWorkbench(unittest.TestCase):
     def test_numbered_file_is_reused_after_the_original_is_deleted(self):
         c = self.c
         c._write_into_project("weather_2.ino", "// same firmware")
-        self.assertIn("weather_2.ino is already saved", c._write_into_project("weather.ino", "// same firmware"))
+        self.assertIn("weather_2.ino already has exactly this content", c._write_into_project("weather.ino", "// same firmware"))
         self.assertFalse((c.project_manager.active_workspace / "weather.ino").exists())
 
     def test_an_identical_edit_does_not_ask_to_overwrite(self):
@@ -118,7 +118,7 @@ class InTheWorkbench(unittest.TestCase):
         workspace = c.project_manager._safe_workspace_path("a.b")
         (workspace / "file_2").unlink()
         reply = c._write_into_project("a.b/file", "third")
-        self.assertIn("a.b/file_3 is already saved", reply)
+        self.assertIn("a.b/file_3 already has exactly this content", reply)
         self.assertEqual(sorted(p.name for p in workspace.iterdir()), ["file", "file_3"])
 
     def test_duplicate_calls_within_and_between_rounds(self):
@@ -292,12 +292,37 @@ class InTheWorkbench(unittest.TestCase):
         self.assertEqual(pending, "")
         self.assertIn("Ran 1 test", report)
         self.assertIn("exit=0", report)
-        c._confirm_by_voice.assert_called_once()
+        if c._project_mode():
+            c._confirm_by_voice.assert_not_called()  # a coding brain on a job asks nothing (owner 2026-12-15)
+        else:
+            c._confirm_by_voice.assert_called_once()
 
     def test_unittest_discovery_with_no_tests_is_not_verification(self):
         c = self.c
         report = c.project_manager.run_project_check("python-unittest")
         self.assertEqual(report, "Not run: unittest discovery found no tests.")
+
+    def test_rewriting_a_nested_test_updates_the_same_draft(self):
+        c = self.c
+        c.active_profile_name = "heavy-coding"
+        pm = c.project_manager
+        path = "draw_chat/tests/test_client.py"
+        pm.write_workspace_file("draw_chat/draw_chat_app.py", "READY = True\n")
+        pm.write_workspace_file(path, "# Existing file\n")
+        c._start_work_log()
+        c._turn_drafts = {}
+        args = {"action": "write_text", "args": {"path": path, "content": "# First draft\n"}}
+        c._execute_tool("computer_control", args)
+        args["args"]["content"] = (
+            "import unittest\nfrom draw_chat_app import READY\n"
+            "class Client(unittest.TestCase):\n    def test_drawing(self):\n        self.assertTrue(READY)\n"
+        )
+        c._execute_tool("computer_control", args)
+        workspace = pm.active_workspace
+        self.assertEqual((workspace / path).read_text(), "# Existing file\n")
+        self.assertEqual(c._moved_name(path), "draw_chat/tests/test_client_2.py")
+        self.assertEqual(len(list((workspace / path).parent.glob("test_client*.py"))), 2)
+        self.assertIn("Ran 1 test", pm.run_project_check("python-unittest"))
 
     def test_coding_does_not_recommend_itself(self):
         from systems.context_policy import authorize_route

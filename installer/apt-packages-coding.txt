@@ -1,0 +1,4 @@
+# For coding jobs only, installed after an update and by install.sh, never required (hunt 2026-12-16).
+# Other languages for coding jobs (2026-12-15): JavaScript, Go, Rust and Java builds and tests
+# Rust from the versioned packages: the plain rustc is 1.75, older than many libraries need (systems/projects.py)
+nodejs npm golang-go rustc-1.97 cargo-1.97 default-jdk-headless maven

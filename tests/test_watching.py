@@ -17,7 +17,7 @@ import config
 SOURCE = (ROOT / "systems" / "chat.py").read_text()
 METHODS = {"_handle_one_request", "_game_or_video_open", "_command_pieces", "_LEADING_NOISE", "_open_answer_followup", "managed_display_active", "_player", "_watching_command",
            "_music", "_music_playing",
-           "_plain_words", "_WATCHING_COMMAND", "_PART_WORDS", "_3D_REQUEST", "_show_parts_menu"}
+           "_plain_words", "_WATCHING_COMMAND", "_is_good_night", "_REMINDER_LIKE", "_PART_WORDS", "_3D_REQUEST", "_show_parts_menu"}
 
 
 class Log:

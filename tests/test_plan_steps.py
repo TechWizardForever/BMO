@@ -324,7 +324,7 @@ class TheStepsTurn(unittest.TestCase):
 
     def test_the_plan_chose_the_brain(self):
         respond = SOURCE[SOURCE.index("    def respond(self, user_input"):]
-        self.assertIn('if route_hops == 0 and not getattr(self, "_plan_step", None) else None', respond)
+        self.assertIn('if route_hops == 0 and not getattr(self, "_plan_step", None) and not keep_going_turn else None', respond)
         back = SOURCE[SOURCE.index("    def _return_to_main_after_specialist"):]
         self.assertLess(back.index('if getattr(self, "_plan_step", None):'), back.index("self._switch_profile(main"))
         switch = SOURCE[SOURCE.index("    def _switch_profile("):]

@@ -48,6 +48,7 @@ class Harness(ChatMini):
     def _project_mode(self): return False  # outside project mode (2026-12-09), where every switch asks
     def _project_brains(self): return None
     def _handoff_due(self, target): return False  # no project here (2026-12-10)
+    def _tidy_for_switch(self, target): return False  # no project here (2026-12-15)
     @property
     def active_profile(self): return config.MODEL_PROFILES[self.active_profile_name]
     @property

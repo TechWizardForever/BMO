@@ -20,7 +20,7 @@ class MainRulesTests(unittest.TestCase):
         self.assertIn("never for bodies, injuries, health, or figures of speech", MAIN)
 
     def test_still_within_the_budget(self):
-        self.assertLess(len(MAIN), 2200)
+        self.assertLess(len(MAIN), 2400)  # + the speakers sentence (2026-12-14)
 
 
 if __name__ == "__main__":

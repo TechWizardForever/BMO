@@ -15,7 +15,8 @@ FROM_APT = {"pyatspi"}  # python3-pyatspi, installed by apt
 
 def locked() -> dict:
     pins = {}
-    for line in LOCK.read_text().splitlines():
+    coding = LOCK.with_name("coding-packages.lock")  # the coding jobs' packages: imported by their checks only
+    for line in LOCK.read_text().splitlines() + (coding.read_text().splitlines() if coding.is_file() else []):
         if line and not line.startswith("#"):
             name, _, version = line.partition("==")
             pins[name.lower().replace("_", "-")] = version

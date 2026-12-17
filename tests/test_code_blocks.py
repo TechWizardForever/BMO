@@ -269,8 +269,8 @@ class WriteDestinationTests(unittest.TestCase):
     def test_an_answer_with_no_code_is_read_out_from_its_start(self):
         # Voice test 2026-12-13: "what did we just make?" was read from part way through, its lists skipped.
         src = (ROOT / "systems" / "chat.py").read_text()
-        self.assertIn('summary = (full_response if "```" not in full_response\n'
-                      '                                       else self._coding_spoken_text(full_response))', src)
+        self.assertIn('summary = (answer_text if "```" not in answer_text\n'
+                      '                                       else self._coding_spoken_text(answer_text))', src)
 
     def test_both_confirm_handlers_use_it(self):
         src = (ROOT / "systems" / "chat.py").read_text()
@@ -462,7 +462,11 @@ class PromptTests(unittest.TestCase):
     def test_coding_is_told_to_use_code_blocks(self):
         prompt = config.MODEL_PROFILES["coding"]["system_prompt"]
         self.assertIn("File: relative/path.ext", prompt)
-        self.assertIn("Never put a whole file inside a tool call", prompt)
+        if config.ENGINE_READY:  # on the engine a project's files go through write_project_file (2026-12-15)
+            self.assertIn("save a new or rewritten file with write_project_file", prompt)
+            self.assertIn("never retype a whole file as old_text", prompt)
+        else:
+            self.assertIn("Never put a whole file inside a tool call", prompt)
 
 
 if __name__ == "__main__":

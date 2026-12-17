@@ -28,6 +28,7 @@ from pathlib import Path
 import re
 import select
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -82,8 +83,51 @@ def _mime(image_b64: str) -> str:
     return "image/jpeg"
 
 
-def to_openai_messages(messages) -> list[dict]:
-    """Ollama's chat messages as the server's: pictures as data URLs, tool calls with ids, tool answers matched."""
+_HELP_CACHE: dict = {}
+_MTP_CACHE: dict = {}
+
+
+def _server_knows(server: str, flag: str) -> bool:
+    """Whether this engine build lists flag in its --help (asked once per build)."""
+    try:
+        key = (str(server), Path(server).stat().st_mtime)
+    except OSError:
+        return False
+    if key not in _HELP_CACHE:
+        try:
+            done = subprocess.run([str(server), "--help"], capture_output=True, text=True, timeout=30, check=False)
+            _HELP_CACHE[key] = (done.stdout or "") + (done.stderr or "")
+        except (OSError, subprocess.SubprocessError):
+            _HELP_CACHE[key] = ""
+    return flag in _HELP_CACHE[key]
+
+
+def _has_mtp_layer(model_file) -> bool:
+    """Whether a GGUF brain file carries a draft (MTP / nextn) layer: its nextn_predict_layers above 0."""
+    try:
+        path = Path(model_file)
+        key = (str(path), path.stat().st_size)
+    except (OSError, TypeError):
+        return False
+    if key not in _MTP_CACHE:
+        found = False
+        try:
+            with path.open("rb") as handle:
+                head = handle.read(32_000_000)  # the settings come before the weights
+            at = head.find(b"nextn_predict_layers")
+            if at >= 0:
+                kind, value = struct.unpack_from("<II", head, at + len(b"nextn_predict_layers"))
+                found = kind == 4 and value > 0  # 4: a 32-bit unsigned number
+        except (OSError, struct.error):
+            found = False
+        _MTP_CACHE[key] = found
+    return _MTP_CACHE[key]
+
+
+def to_openai_messages(messages, keep_thinking: bool = False) -> list[dict]:
+    """Ollama's chat messages as the server's: pictures as data URLs, tool calls with ids, tool answers matched. With
+    keep_thinking, an answer's thinking goes back with it (Qwen3.6's preserve_thinking, 2026-12-15): the brain sees why
+    it took each step, and the prompt matches what it wrote, so the engine doesn't read its last step again."""
     out, waiting = [], []
     for i, message in enumerate(messages or []):
         role = str(message.get("role") or "user")
@@ -95,6 +139,8 @@ def to_openai_messages(messages) -> list[dict]:
                 {"type": "image_url", "image_url": {"url": f"data:{_mime(image)};base64,{image}"}} for image in images]
         else:
             item["content"] = content
+        if keep_thinking and role == "assistant" and message.get("thinking"):
+            item["reasoning_content"] = str(message["thinking"])
         if role == "assistant" and message.get("tool_calls"):
             calls = []
             for k, call in enumerate(message["tool_calls"]):
@@ -130,10 +176,10 @@ def parse_parameters(text: str) -> dict:
     return found
 
 
-def to_openai_body(body: dict, defaults: dict, extra: dict | None = None) -> dict:
+def to_openai_body(body: dict, defaults: dict, extra: dict | None = None, *, keep_thinking: bool = False) -> dict:
     options = dict(defaults)
     options.update({k: v for k, v in (body.get("options") or {}).items() if v is not None})
-    out = {"messages": to_openai_messages(body.get("messages")), "stream": bool(body.get("stream", True)),
+    out = {"messages": to_openai_messages(body.get("messages"), keep_thinking), "stream": bool(body.get("stream", True)),
            "cache_prompt": True}
     if body.get("stream", True):
         out["stream_options"] = {"include_usage": True}
@@ -149,7 +195,10 @@ def to_openai_body(body: dict, defaults: dict, extra: dict | None = None) -> dic
         out["tools"] = body["tools"]
     if body.get("think") is not None:
         out["chat_template_kwargs"] = {"enable_thinking": bool(body["think"])}
-    out.update(extra or {})
+    extra = dict(extra or {})
+    if isinstance(extra.get("chat_template_kwargs"), dict):  # added to the request's own, not in place of them
+        extra["chat_template_kwargs"] = {**out.get("chat_template_kwargs", {}), **extra["chat_template_kwargs"]}
+    out.update(extra)
     return out
 
 
@@ -163,9 +212,13 @@ def _tool_calls_out(calls) -> list[dict]:
             continue
         if isinstance(arguments, str):
             try:
-                arguments = json.loads(arguments) if arguments.strip() else {}
+                # strict=False: a file's lines inside a string, written with real line breaks, still read (2026-12-15)
+                arguments = json.loads(arguments, strict=False) if arguments.strip() else {}
             except ValueError:
-                continue
+                # Passed on marked, so BMO can say so (2026-12-16): dropped, the call vanished and the brain heard
+                # nothing back about it.
+                LOG.warning("ENGINE a %s call's arguments weren't readable (%d characters)", name, len(arguments))
+                arguments = {"__unreadable__": len(arguments)}
         if isinstance(arguments, dict):
             out.append({"function": {"name": name, "arguments": arguments}})
     return out
@@ -178,10 +231,26 @@ def _stats(usage: dict, timings: dict, finish: str | None, started: float, load_
     written = usage.get("completion_tokens")
     if written is None:
         written = int(timings.get("predicted_n") or 0)
-    return {"done": True, "done_reason": "length" if finish == "length" else "stop",
-            "total_duration": int((time.monotonic() - started) * 1e9), "load_duration": int(load_seconds * 1e9),
-            "prompt_eval_count": int(prompt or 0), "prompt_eval_duration": int(float(timings.get("prompt_ms") or 0) * 1e6),
-            "eval_count": int(written or 0), "eval_duration": int(float(timings.get("predicted_ms") or 0) * 1e6)}
+    stats = {"done": True, "done_reason": "length" if finish == "length" else "stop",
+             "total_duration": int((time.monotonic() - started) * 1e9), "load_duration": int(load_seconds * 1e9),
+             "prompt_eval_count": int(prompt or 0), "prompt_eval_duration": int(float(timings.get("prompt_ms") or 0) * 1e6),
+             "eval_count": int(written or 0), "eval_duration": int(float(timings.get("predicted_ms") or 0) * 1e6)}
+    # How much of the prompt was read only this time (the rest came from what the engine already had): the log's
+    # cached_tokens, so a long read again shows (2026-12-15).
+    if timings.get("prompt_n") is not None and prompt:
+        stats["prompt_eval_cached_count"] = max(0, int(prompt) - int(timings.get("prompt_n") or 0))
+    return stats
+
+
+def _log_reading(model: str, stats: dict, timings: dict) -> None:
+    """How much of a request the engine read fresh and how many MTP guesses it kept (2026-12-16): the client BMO reads
+    answers with drops fields it doesn't know, so BMO's own log never had these. Counts only, never words."""
+    total = int(stats.get("prompt_eval_count") or 0)
+    if not total or timings.get("prompt_n") is None:
+        return
+    drafted, kept = timings.get("draft_n"), timings.get("draft_n_accepted")
+    LOG.info("ENGINE %s read %d new of %d tokens%s", model, int(timings.get("prompt_n") or 0), total,
+             f"; MTP kept {kept} of {drafted} guesses" if drafted else "")
 
 
 def chain_of(body: dict) -> list[str]:
@@ -223,6 +292,7 @@ class _Loaded:
         self.chain: list[str] = []  # the prompt the server holds, as fingerprints
         self.tokens = 0  # and how many tokens it is
         self.fresh = True  # nothing read yet: a saved chat may be put back
+        self.saveable = True  # what it holds may be saved as a reading (not one a stopped reply left)
 
 
 class Engine:
@@ -389,7 +459,13 @@ class Engine:
                         detail = "the RAM reading is unavailable"
                     self._reload_after_refusal(previous)
                     raise EngineUnavailable(f"Heavy Coding needs {required:g} GiB available before loading; {detail}.")
-            self.loaded = self._start(model, spec, want)
+            try:
+                self.loaded = self._start(model, spec, want)
+            except EngineError:
+                # A brain that won't start (it crashed, or never answered) leaves the one before it, as a refusal for
+                # memory does (2026-12-15: it left no brain until the next request loaded one).
+                self._reload_after_refusal(previous)
+                raise
             return self.loaded
 
     def _reload_after_refusal(self, previous) -> None:
@@ -406,6 +482,24 @@ class Engine:
         except Exception as exc:
             LOG.warning("ENGINE couldn't load %s again after the refusal: %s", model, type(exc).__name__)
 
+    def _flags_this_pc_can_use(self, server: str, flags: list[str], model_file) -> list[str]:
+        """A brain's flags without the speculative ones this PC can't use (2026-12-15): an older engine build that
+        doesn't know --spec-type wouldn't start the brain at all, and MTP needs the draft layer in the brain's file.
+        Without them the brain runs as before, only without the faster writing."""
+        out, i = [], 0
+        while i < len(flags):
+            if flags[i] == "--spec-type" and i + 1 < len(flags):
+                value = flags[i + 1]
+                if _server_knows(server, "--spec-type") and (not value.startswith("mtp") or _has_mtp_layer(model_file)):
+                    out += flags[i:i + 2]
+                else:
+                    LOG.info("ENGINE leaves out --spec-type %s: this engine build or brain file can't use it", value)
+                i += 2
+                continue
+            out.append(flags[i])
+            i += 1
+        return out
+
     def _start(self, model: str, spec: dict, ctx: int) -> _Loaded:
         files = self._files(model, spec)
         port = _free_port()  # a new port each time: ik_llama.cpp can't reuse one for a minute after closing it
@@ -415,7 +509,7 @@ class Engine:
                    "--slot-save-path", str(self.saved_dir)]
         if files["mmproj"] is not None:
             command += ["--mmproj", str(files["mmproj"])]
-        command += [str(flag) for flag in spec.get("flags", [])]
+        command += self._flags_this_pc_can_use(command[0], [str(flag) for flag in spec.get("flags", [])], files["model"])
         started = time.monotonic()
         # Its own output stays out of BMO's logs (the server can print what it reads), and it runs in BMO's private
         # data folder, so nothing it writes lands beside BMO's code.
@@ -463,7 +557,7 @@ class Engine:
         loaded = self.loaded
         if loaded is None:
             return
-        if not self.busy and loaded.proc.poll() is None and loaded.chain:
+        if not self.busy and loaded.proc.poll() is None and loaded.chain and getattr(loaded, "saveable", True):
             self._save(loaded)
             self._prune(loaded.model)
         self._kill(loaded.proc)
@@ -615,13 +709,19 @@ class Engine:
             self.busy += 1
         return loaded
 
-    def end(self, loaded: _Loaded, body: dict, completed: bool, tokens: int = 0) -> None:
+    def end(self, loaded: _Loaded, body: dict, completed: bool, tokens: int = 0, read_all: bool = False) -> None:
         keep = keep_alive_seconds(body.get("keep_alive"), self.default_keep_alive)
         with self.lock:
             self.busy = max(0, self.busy - 1)
             if completed:
                 loaded.chain = chain_of(body)
                 loaded.tokens = int(tokens or 0)
+                loaded.saveable = True
+            elif read_all:
+                # Stopped while writing (2026-12-16: a thinking loop caught, or Esc): it had read this whole prompt, so the
+                # next request goes on from that reading. Marked fresh, an older saved chat was put back (5 of 46 steps
+                # matched) and 13,869 tokens were read again, 4 minutes. Never saved to disk as a reading, though.
+                loaded.chain, loaded.tokens, loaded.saveable = chain_of(body), 0, False
             else:
                 # An interrupted decode may already have replaced the slot with part of a different prompt.
                 loaded.chain, loaded.tokens, loaded.fresh = [], 0, True
@@ -824,11 +924,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._send_json({"error": str(exc)}, 500)
         load_seconds = loaded.load_seconds if loaded.loaded_at >= started else 0.0
         completed, tokens = False, 0
+        progress = {"writing": False}  # set once the brain writes: the prompt is all read
         conn = http.client.HTTPConnection("127.0.0.1", loaded.port, timeout=3600)
         finished, disconnected = threading.Event(), threading.Event()
         response = None
         try:
-            upstream = to_openai_body(body, loaded.files["defaults"], loaded.spec.get("request", {}))
+            upstream = to_openai_body(body, loaded.files["defaults"], loaded.spec.get("request", {}),
+                                      keep_thinking=bool(loaded.spec.get("keep_thinking")))
             conn.connect()
             threading.Thread(target=self._watch_client, args=(conn.sock, finished, disconnected),
                              name="bemo-engine-client", daemon=True).start()
@@ -840,7 +942,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 LOG.warning("ENGINE %s answered %s", model, response.status)
                 return self._send_json({"error": f"the brain couldn't answer ({response.status}): {detail}"}, 500)
             if upstream["stream"]:
-                completed, tokens = self._relay_stream(model, response, started, load_seconds, generate)
+                completed, tokens = self._relay_stream(model, response, started, load_seconds, generate, progress)
             else:
                 reply = json.loads(response.read() or b"{}")
                 if reply.get("error") or not reply.get("choices"):
@@ -857,7 +959,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if response is not None:
                 response.close()
             conn.close()
-            engine.end(loaded, body, completed, tokens)
+            engine.end(loaded, body, completed, tokens, read_all=progress["writing"])
 
     @staticmethod
     def _message(content: str, thinking: str = "", calls=None, generate: bool = False) -> dict:
@@ -881,9 +983,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                  _tool_calls_out(message.get("tool_calls")), generate))
         out.update(_stats(reply.get("usage") or {}, reply.get("timings") or {}, choice.get("finish_reason"), started,
                           load_seconds))
+        _log_reading(model, out, reply.get("timings") or {})
         return out
 
-    def _relay_stream(self, model, response, started, load_seconds, generate) -> tuple[bool, int]:
+    def _relay_stream(self, model, response, started, load_seconds, generate, progress=None) -> tuple[bool, int]:
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
         self.end_headers()
@@ -915,6 +1018,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             for choice in chunk.get("choices") or []:
                 delta = choice.get("delta") or {}
                 text, thought = delta.get("content") or "", delta.get("reasoning_content") or ""
+                if progress is not None and (text or thought or delta.get("tool_calls")):
+                    progress["writing"] = True
                 if text or thought:
                     emit({"model": model, "created_at": _now(), "done": False,
                           **self._message(text, thought, generate=generate)})
@@ -932,6 +1037,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 "", calls=_tool_calls_out([{"function": calls[k]} for k in sorted(calls)]), generate=generate)})
         final = {"model": model, "created_at": _now(), **self._message("", generate=generate)}
         final.update(_stats(usage, timings, finish, started, load_seconds))
+        _log_reading(model, final, timings)
         emit(final)
         return True, final["prompt_eval_count"] + final["eval_count"]
 

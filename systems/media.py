@@ -143,6 +143,10 @@ def find(query: str, videos: list[Video], last_played: dict | None = None, resum
     part way (a show then carries on with that episode rather than the next one)."""
     said = words(query)
     said = re.sub(r"^(?:the movie|the film|the show|an episode of|some|a bit of)\s+", "", said)
+    # "the last episode of Twin Peaks" (2026-12-15: it went to the game launcher)
+    last = re.match(r"^(?:the )?(?:last|latest|final|newest|most recent) episode (?:of|from) ", said)
+    if last:
+        said = said[last.end():]
     said = _episode_phrase(said)
     season = re.search(r"\bseason (\w+)", said)
     episode = re.search(r"\bepisode (\w+)", said)
@@ -165,6 +169,9 @@ def find(query: str, videos: list[Video], last_played: dict | None = None, resum
     if not best.show:
         return best
     episodes = episodes_of(best.show, videos)
+    if last:
+        regular = [v for v in episodes if v.season] or episodes
+        return regular[-1]
     if season or episode:
         want_season = _number(season.group(1)) if season else None
         want_episode = _number(episode.group(1)) if episode else 1
@@ -188,6 +195,77 @@ def show_episode(episodes: list[Video], last_played: dict | None = None, resumab
             return episodes[at + 1]
     regular = [v for v in episodes if v.season and v.season > 0]
     return (regular or episodes)[0]
+
+
+_COUNT = re.compile(r"^(?:hey \w+ )?(?:so |and |um |okay |ok )?how many (?P<what>episodes|seasons|eps)\b"
+                    r"(?: (?:are|is) there| do (?:i|we|you) have| have (?:i|we) got| are| is)?"
+                    r"(?: (?:in|of|for|does|did) (?:season (?P<season>\w+) (?:of|in) )?)?(?P<name>.+?)"
+                    r"(?: (?:have|has|got|in my library|in the library|do (?:i|we) have|are there|is there))?$")
+
+
+def count_question(text: str, videos: list[Video]) -> str | None:
+    """'How many episodes are in Twin Peaks?' answered from the files themselves, or None when it isn't one or the
+    show isn't there (live 2026-12-14: Main said 29 episodes in three seasons; the library has 48)."""
+    found = _COUNT.match(words(text))
+    if not found:
+        return None
+    name = found.group("name")
+    season_said = found.group("season")
+    inner = re.search(r"\b(?:in )?season (\w+)$", name)
+    if inner and not season_said:
+        season_said, name = inner.group(1), name[:inner.start()].strip()
+    name = re.sub(r"^(?:the show|the series|my show)\s+", "", name).strip()
+    shows = {v.show for v in videos if v.show}
+    best, best_score = None, 0.0
+    for show in shows:
+        for candidate in (words(show), words(short_show(show))):
+            if name and set(name.split()) <= set(candidate.split()):
+                score = 1.0
+            else:
+                score = difflib.SequenceMatcher(None, name, candidate).ratio()
+            if score > best_score:
+                best, best_score = show, score
+    if best is None or best_score < 0.75:
+        return None
+    episodes = {(v.season, e) for v in videos if v.show == best for e in v.episodes}
+    seasons = sorted({s for s, _ in episodes if s})
+    spoken = short_show(best)
+    if season_said:
+        season = _number(season_said)
+        here = sorted(e for s, e in episodes if s == season)
+        if not here:
+            return f"I don't have season {season} of {spoken}. I have season{'s' if len(seasons) != 1 else ''} " \
+                   f"{', '.join(map(str, seasons))}."
+        return f"I have {len(here)} episode{'s' if len(here) != 1 else ''} of season {season} of {spoken}."
+    per = ", ".join(f"season {s}: {sum(1 for x, _ in episodes if x == s)}" for s in seasons)
+    specials = sum(1 for s, _ in episodes if not s)
+    if specials:  # season 0 is the specials
+        per += f", and {specials} special{'s' if specials != 1 else ''}"
+    if found.group("what") == "seasons":
+        return f"I have {len(seasons)} season{'s' if len(seasons) != 1 else ''} of {spoken}: {per}."
+    return f"I have {len(episodes)} episodes of {spoken}, in {len(seasons)} season{'s' if len(seasons) != 1 else ''}: {per}."
+
+
+# Only about the owner's own (re-check 2026-12-15: "how many movies are there in Harry Potter" got the library count).
+_LIBRARY_COUNT = re.compile(r"^\W*(?:so |and |okay |ok )?how many (?P<what>movies|films|shows|tv shows|series|videos|songs|tracks)"
+                            r"(?: (?:do (?:i|we|you) have|have (?:i|we|you) got|are (?:in|on) (?:my|the|your) (?:library|computer|list)|"
+                            r"are there in (?:my|the|your) library|(?:do|have) (?:i|we) (?:own|got)))?\W*$", re.I)
+
+
+def library_count(text: str, videos: list[Video], songs: int | None = None) -> str | None:
+    """'How many movies do I have?' from the files (2026-12-15: it went to Main, who doesn't see the library)."""
+    from systems.grounding import without_politeness
+    found = _LIBRARY_COUNT.search(without_politeness(text))  # "how many movies do I have, please"
+    if not found:
+        return None
+    what = found.group("what").lower()
+    if what in ("songs", "tracks"):
+        return None if songs is None else f"You have {songs} song{'s' if songs != 1 else ''}."
+    movies = sum(1 for v in videos if not v.show)
+    shows = len({v.show for v in videos if v.show})
+    if what in ("shows", "tv shows", "series"):
+        return f"You have {shows} show{'s' if shows != 1 else ''}."
+    return f"You have {movies} movie{'s' if movies != 1 else ''} and {shows} show{'s' if shows != 1 else ''}."
 
 
 def episodes_of(show: str, videos: list[Video]) -> list[Video]:
@@ -255,11 +333,32 @@ class Player:
         meta = self._property(name, "Metadata")
         url = re.search(r"'xesam:url': <'file://([^']+)'>", meta)
         if not url:
+            # Celluloid leaves the player's url empty and its length 0 for some files (live 2026-12-17: a Jimmy Neutron
+            # episode; "what am I watching", "go to" and "how long is left" all failed). Its track list has the file.
+            track = re.search(r"'mpris:trackid': <objectpath '([^']+)'>", meta)
+            listed = self._gdbus("--dest", name, "--object-path", "/org/mpris/MediaPlayer2", "--method",
+                                 "org.mpris.MediaPlayer2.TrackList.GetTracksMetadata", f"['{track.group(1)}']"
+                                 ).stdout if track else ""
+            url = re.search(r"'xesam:uri': <'file://([^']+)'>", listed or "")
+        if not url:
             return None
+        path = Path(unquote(url.group(1)))
         length = re.search(r"'mpris:length': <(?:int64|uint64)? ?(\d+)>", meta)
+        seconds = int(length.group(1)) / 1e6 if length and int(length.group(1)) > 0 else self._length(path)
         position = re.search(r"<(?:int64 )?(-?\d+)>", self._property(name, "Position"))
-        return (Path(unquote(url.group(1))), max(0.0, int(position.group(1)) / 1e6) if position else 0.0,
-                int(length.group(1)) / 1e6 if length else None)
+        return path, max(0.0, int(position.group(1)) / 1e6) if position else 0.0, seconds
+
+    def _length(self, path: Path) -> float | None:
+        """A video's length from the file itself, when the player doesn't say (kept per file)."""
+        lengths = self.__dict__.setdefault("_lengths", {})
+        if path not in lengths:
+            try:
+                done = self._run(["ffprobe", "-v", "quiet", "-show_entries", "format=duration", "-of", "csv=p=0",
+                                  str(path)], capture_output=True, text=True, timeout=10, check=False)
+                lengths[path] = float(done.stdout.strip()) if done.returncode == 0 and done.stdout.strip() else None
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                lengths[path] = None
+        return lengths[path]
 
     def restart(self) -> bool:
         """Back to the start of what's on (a big backwards Seek is ignored by Celluloid: tried 2026-10-28)."""
@@ -366,6 +465,65 @@ _SEEK = re.compile(r"^(?:skip|jump|go|fast forward|forward|rewind|go back|back u
 _VERB_FORMS = {"stops": "stop", "stopped": "stop", "stopping": "stop", "clothes": "close", "closed": "close",
                "closes": "close", "pauses": "pause", "paused": "pause", "skips": "skip", "skipped": "skip"}
 SKIP_SECONDS, BACK_SECONDS = 30.0, 10.0
+# "Go to 10 minutes" is a place in the movie, not a jump (2026-12-15: "to" was heard as "two", so it jumped 12 minutes
+# ahead, and "go to 1 hour" 3 hours ahead).
+_POSITION = re.compile(r"^(?:go|jump|skip|seek|fast forward|move|take it|take me|rewind|go back|skip back|jump back)"
+                       r"(?: (?:ahead|forward|back|backward|backwards|right))? to(?: the)? (?:(?P<hours>\S+) hours?(?: and)? )?"
+                       r"(?:(?P<amount>\S+(?: \S+)?) (?P<unit>seconds?|secs?|minutes?|mins?|hours?))?(?: mark| point| in)?$")
+# A number with no unit is seconds: "jump ahead 10", "forward 30", "back 15" (2026-12-15).
+# Without a unit only as a number written in digits, 5 or more (re-check 2026-12-15: "skip two" jumped 2 seconds).
+_SEEK_BARE = re.compile(r"^(?P<verb>skip|jump|go|fast forward|forward|rewind|go back|back up|back|move|seek|skip back|jump back)"
+                        r"(?: (?P<dir>ahead|forward|back|backward|backwards))?(?: by)? (?:(?P<digits>\d+)|"
+                        r"(?P<amount>\d+|[a-z]+(?: [a-z]+)?) (?P<unit>seconds?|secs?|minutes?|mins?|hours?))$")
+
+
+_GO_TO = r"^(?:go|jump|skip|seek|fast forward|move|take it|take me|rewind|go back|skip back|jump back)(?: (?:ahead|forward|back|backward|backwards|right))? to(?: the)? "
+
+
+def _halves(said: str) -> str:
+    """"An hour and a half", "2 and a half minutes", "half an hour" as one amount ("1point5 hours") (hunt 2026-12-16)."""
+    said = re.sub(r"\bhalf an? hour\b", "30 minutes", said)
+
+    def half(number, unit, whole):
+        amount = _amount(number)
+        return f"{amount + 0.5:g}".replace(".", "point") + f" {unit}" if amount else whole
+    said = re.sub(r"\b(\S+) (hours?|minutes?|mins?|seconds?) and a half\b", lambda m: half(m[1], m[2], m[0]), said)
+    return re.sub(r"\b(\S+) and a half (hours?|minutes?|mins?|seconds?)\b", lambda m: half(m[1], m[2], m[0]), said)
+
+
+END = float("inf")  # "go to the end": the player's last minute
+
+
+def position_command(text: str) -> float | None:
+    """The place asked for in "go to 10 minutes", "jump to 1 hour 20 minutes", "go to 1:30", in seconds; END for "go to
+    the end"; else None."""
+    from systems.media_phrases import variants
+    clock = re.search(r"\b(?:go|jump|skip|seek|move|take me|fast forward|rewind)(?: (?:ahead|forward|back|right))? to(?: the)? "
+                      r"(\d{1,2}):(\d{2})(?::(\d{2}))?\b", str(text or ""), re.I)
+    if clock:  # as a player shows it: "1:30" is a minute and a half, "1:30:00" an hour and a half (hunt 2026-12-16)
+        parts = [int(n) for n in clock.groups() if n is not None]
+        return float(parts[0] * 3600 + parts[1] * 60 + parts[2] if len(parts) == 3 else parts[0] * 60 + parts[1])
+    for said in variants(text):
+        plain = _halves(_plain(said))
+        if re.fullmatch(_GO_TO + r"(?:very )?end(?: of (?:it|the (?:movie|show|episode|film|video)))?", plain):
+            return END
+        found = _POSITION.match(plain)
+        if not found or not (found.group("amount") or found.group("hours")):
+            continue
+        total = 0.0
+        if found.group("hours"):
+            hours = _amount(found.group("hours"))
+            if hours is None:
+                continue
+            total += hours * 3600
+        if found.group("amount"):
+            amount = _amount(found.group("amount"))
+            if amount is None:
+                continue
+            unit = found.group("unit")
+            total += amount * (3600 if unit.startswith("hour") else 60 if unit.startswith("min") else 1)
+        return total
+    return None
 
 
 def _plain(text: str) -> str:
@@ -387,6 +545,8 @@ def _amount(text: str) -> float | None:
         return float(special[text])
     if re.fullmatch(r"\d+(?:\.\d+)?", text):
         return float(text)
+    if re.fullmatch(r"\d+point\d+", text):
+        return float(text.replace("point", "."))
     total = 0
     for word in text.split():
         value = _number(word)
@@ -401,7 +561,7 @@ def control_command(text: str, titles=()) -> tuple[str, float] | None:
     from systems.media_phrases import variants
     for said in variants(text):
         found = _control(" ".join(_VERB_FORMS.get(w, w) for w in re.sub(
-            r"^(?:(?:we|you|i)\s+(?:must|need to|should|have to|want to|gotta|got to))\s+", "", said).split()), titles)
+            r"^(?:(?:we|you|i)\s+(?:must|need to|should|have to|want to|gotta|got to))\s+", "", _halves(said)).split()), titles)
         if found:
             return found
     return None
@@ -416,6 +576,19 @@ def _control(said: str, titles=()) -> tuple[str, float] | None:
             if method == "Seek-":
                 return "Seek", -BACK_SECONDS
             return method, 0.0
+    if _POSITION.match(said) and position_command(said) is not None:
+        return None  # a place in the movie: position_command's
+    bare = _SEEK_BARE.match(said)
+    if bare and bare.group("digits") and int(bare.group("digits")) < 5:
+        bare = None
+    if bare and not _SEEK.match(said):
+        amount = _amount(bare.group("digits") or bare.group("amount"))
+        if amount and not re.fullmatch(r"(?:the|a|it|this|that|one|episode|song)", bare.group("amount") or "x"):
+            unit = bare.group("unit") or "seconds"
+            seconds = amount * (3600 if unit.startswith("hour") else 60 if unit.startswith("min") else 1)
+            backwards = (bare.group("dir") or "").startswith("back") or bare.group("verb") in (
+                "rewind", "go back", "back up", "back", "skip back", "jump back")
+            return "Seek", -float(seconds) if backwards else float(seconds)
     found = _SEEK.match(said)
     if found:
         amount = _amount(found.group("amount"))
@@ -491,6 +664,21 @@ def sounds_like_control(text: str) -> str | None:
     if difflib.SequenceMatcher(None, said, best).ratio() >= 0.75:
         return "pause" if best.startswith("pause") else "play"
     return None
+
+
+_TIME_LEFT = re.compile(r"^(?:how (?:much time|long)(?: is| s)? (?:left|remaining)(?: (?:in|on) (?:the |this )?"
+                        r"(?:movie|show|episode|film|video))?|how long until (?:the |this |it )?(?:movie|show|episode|film|video|it)?"
+                        r" ?(?:is )?(?:over|done|ends?|finishes)|how long (?:is|s) (?:left|it got left)|whens it over|when does it end)$")
+_SUBTITLES = re.compile(r"\b(?:subtitles?|subs|closed captions?|captions?)\b")
+
+
+def time_left_request(text: str) -> bool:
+    """'How long is left', 'how much time is left in the movie' while a video plays (2026-12-15: timers took it)."""
+    return bool(_TIME_LEFT.match(_plain(text)))
+
+
+def subtitles_request(text: str) -> bool:
+    return bool(_SUBTITLES.search(_plain(text)))
 
 
 def what_on_request(text: str) -> bool:

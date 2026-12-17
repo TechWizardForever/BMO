@@ -61,7 +61,7 @@ class SleepAnimationTests(unittest.TestCase):
         self.assertGreater(self.zzz_pixels(frames[4.0]), 0)
 
     def test_the_window_waits_for_the_animation(self):
-        branch = SOURCE[SOURCE.index('in set(getattr(config, "VOICE_SLEEP_PHRASES"'):]
+        branch = SOURCE[SOURCE.index("if self._is_sleep_command(normalized):"):]
         branch = branch[:branch.index("return True")]
         order = [branch.index(s) for s in ("self.speak(config.VOICE_SLEEP_ACKNOWLEDGEMENT)",
                                            "self._falling_asleep_since = time.monotonic()",

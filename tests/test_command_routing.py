@@ -22,12 +22,12 @@ WEATHER = "said:I don't have a weather location yet"
 ROWS = (
     # Sleep, in the ways people say it and Whisper writes it
     ("idle", "go to sleep.", SLEEP), ("idle", "go to bed", SLEEP), ("idle", "time for bed", SLEEP),
-    ("idle", "nap time", SLEEP), ("idle", "goodnight", "BRAIN"), ("idle", "good night BMO", SLEEP), ("idle", "sleep", SLEEP),
+    ("idle", "nap time", SLEEP), ("idle", "goodnight", SLEEP), ("idle", "good night BMO", SLEEP), ("idle", "sleep", SLEEP),
     ("idle", "you can go to sleep now", SLEEP), ("idle", "go to sleeps", SLEEP),
     # Captions; "subtitles" too while no movie is on
     ("idle", "captions on", "captions_command"), ("idle", "Captions, on.", "captions_command"),
     ("idle", "turn on subtitles", "captions_command"), ("idle", "captions of", "captions_command"),
-    ("movie", "turn on subtitles", "BRAIN"),
+    ("movie", "turn on subtitles", "media_command"),  # says how, since BMO can't reach the player's (2026-12-15)
     # The radio, and styles alone ("play some jazz" once launched a game)
     ("idle", "play jazz radio", "radio_command"), ("idle", "play some jazz", "radio_command"),
     ("idle", "play jazz music", "radio_command"), ("idle", "put on some jazz", "radio_command"),

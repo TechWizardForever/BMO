@@ -26,7 +26,7 @@ MiniChat = ns['MiniChat']
 
 class V1286Tests(unittest.TestCase):
     def test_version(self):
-        self.assertRegex(config.APP_VERSION, r'v1\.(?:28|29|30|31|32|33|34|35|36|37|38|39)\.\d')
+        self.assertRegex(config.APP_VERSION, r'v1\.(?:28|29|30|31|32|33|34|35|36|37|38|39|40)\.\d')
 
     def test_main_identity_and_model_awareness_are_compact(self):
         prompt = config.MODEL_PROFILES['normal']['system_prompt']
@@ -38,7 +38,7 @@ class V1286Tests(unittest.TestCase):
         self.assertIn('user approval', prompt)
         self.assertIn('generic AI', prompt)
         # Prevent a repeat of the old 8.9k static-prompt regression.
-        self.assertLess(len(prompt), 2200)  # v1.28.8 grounding rule + host facts; v1.28.42 capability line
+        self.assertLess(len(prompt), 2400)  # 2026-12-14: + speakers; v1.28.8 grounding rule + host facts; v1.28.42 capability line
         self.assertNotIn('BEMO VOICE COMMAND CATALOG', prompt)
 
     def test_main_short_answer_policy_present(self):
@@ -61,9 +61,9 @@ class V1286Tests(unittest.TestCase):
         self.assertGreaterEqual(int(config.MODEL_PROFILES['normal']['num_predict']), int(config.MAIN_RESPONSE_DETAILED_NUM_PREDICT))
 
     def test_specialist_profiles_keep_their_existing_large_budgets(self):
-        self.assertEqual(config.MODEL_PROFILES['coding']['num_predict'], 32768 if config.ENGINE_READY else 4096)  # two thirds of its room since 2026-12-13
-        self.assertEqual(config.MODEL_PROFILES['engineering']['num_predict'], 12288)  # no limits on Engineering (2026-11-15)
-        self.assertEqual(config.MODEL_PROFILES['deep-vision']['num_predict'], 4096)
+        self.assertEqual(config.MODEL_PROFILES['coding']['num_predict'], 16384 if config.ENGINE_READY else 4096)  # two thirds of its room since 2026-12-13
+        self.assertEqual(config.MODEL_PROFILES['engineering']['num_predict'], 16384 if config.ENGINE_READY else 12288)  # no limits on Engineering (2026-11-15)
+        self.assertEqual(config.MODEL_PROFILES['deep-vision']['num_predict'], 12288 if config.ENGINE_READY else 4096)
         self.assertNotIn('fast-vision', config.MODEL_PROFILES)
         # Runtime cap application is explicitly restricted to Main.
         # By the brain's role since 2026-12-12, so a local Main-role brain is capped the same way.

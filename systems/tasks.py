@@ -203,6 +203,19 @@ class TaskLedger:
         self._set_active_id(None)
         return task
 
+    def interrupt(self, reason: str = "") -> dict | None:
+        """The active task paused, not ended: a later turn can resume it (begin_task with its id)."""
+        task = self.active_task()
+        if not task:
+            return None
+        task["status"] = "interrupted"
+        task.setdefault("events", []).append(
+            {"at": _utc_now(), "type": "interrupted", "reason": str(reason)}
+        )
+        self._write_task(task)
+        self._set_active_id(None)
+        return task
+
     def cancel(self, reason: str = "") -> dict | None:
         task = self.active_task()
         if not task:
@@ -229,7 +242,7 @@ class TaskLedger:
         candidates.sort(key=lambda item: str(item.get("updated_at", "")), reverse=True)
         return candidates[0] if candidates else None
 
-    def prompt_context(self, task: dict | None = None, *, max_checkpoints: int = 6) -> str:
+    def prompt_context(self, task: dict | None = None, *, max_checkpoints: int = 6, request_limit: int | None = None) -> str:
         """Return task state only when a handoff/resume actually adds information.
 
         A freshly-created task mostly repeats the current user request. Injecting it
@@ -253,16 +266,19 @@ class TaskLedger:
             or material_event
         ):
             return ""
-        return self.context(task, max_checkpoints=max_checkpoints)
+        return self.context(task, max_checkpoints=max_checkpoints, request_limit=request_limit)
 
-    def context(self, task: dict | None = None, *, max_checkpoints: int = 6) -> str:
+    def context(self, task: dict | None = None, *, max_checkpoints: int = 6, request_limit: int | None = None) -> str:
         task = task or self.active_task()
         if not task:
             return ""
+        request = str(task.get("original_request", ""))
+        if request_limit and len(request) > request_limit:  # where the chat already has it whole (2026-12-16)
+            request = request[:request_limit].rstrip() + " [...]"
         lines = [
             f"Task ID: {task.get('id')}",
             f"Status: {task.get('status')}",
-            f"Original request: {task.get('original_request', '')}",
+            f"Original request: {request}",
             f"Project: {task.get('project_slug') or 'none'}",
             f"Current role: {task.get('current_role') or 'unknown'}",
         ]

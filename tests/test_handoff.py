@@ -187,7 +187,8 @@ class InAProject(unittest.TestCase):
 
     def test_it_comes_before_the_switch(self):
         block = SOURCE[SOURCE.index("    def _switch_profile("):]
-        self.assertLess(block.index("if not chosen and self._handoff_due(profile_name):"), block.index("old_model = self.active_model"))
+        self.assertLess(block.index("handing_off = not chosen and self._handoff_due(profile_name)"), block.index("old_model = self.active_model"))
+        self.assertLess(block.index("self._tidy_for_switch(profile_name)"), block.index("old_model = self.active_model"))
         self.assertLess(block.index("old_model = self.active_model"), block.index("self._supervisor_switch_model("))
 
 

@@ -66,7 +66,7 @@ PERSONAL_NOTES_PATH = DATA_ROOT / "memory" / "notes.json"
 BMO_CREATOR = "Tech Wizard"  # who made him: every brain is told, and he says it himself when asked
 PROJECTS_ROOT = DATA_ROOT / "projects"
 TASKS_ROOT = DATA_ROOT / "tasks"
-APP_VERSION = "supervisor-v1.39.1-heavy-coding"
+APP_VERSION = "supervisor-v1.40.0-heavy-jobs-and-voice"
 
 # Raw messages stay indefinitely on disk. New sessions start with an empty
 # live prompt. Historical summary and archive hits are retrieved on recall.
@@ -96,6 +96,8 @@ COMPACT_AT, COMPACT_TO = 0.70, 0.20
 COMPACT_KEEP_MESSAGES = 6
 CLOSE_KEEP_MESSAGES = 2
 COMPACT_MUST_AT = 0.80
+TIDY_IDLE_SECONDS = 120  # a tidy-up waits until he's been idle this long, any brain (owner 2026-12-14)
+KEEP_GOING_TURNS = 8  # a coding job left unfinished carries on by itself this many turns in a row (2026-12-15; 8 since 12-16)
 COMPACT_MUST_MAX_SECONDS = 300.0  # a close's tidy-up reads the new chat too, on a PC up to 25% slower (2026-12-10)
 COMPACT_MUST_RETRY_SECONDS = 600.0
 # How full is decided by how much slower the brain writes, measured for each brain on ik_llama.cpp (2026-12-10: writing
@@ -191,6 +193,12 @@ MEMORY_HEAT_MAX = 10.0
 MEMORY_HEAT_RANK_MAX_BOOST = 2.0
 MEMORY_RETRIEVAL_CANDIDATE_MULTIPLIER = 8
 PROMPT_CHAR_PER_TOKEN_BUDGET = 2.6
+# When a turn's tool steps outgrow the room, the older ones are cut to this share of it in one go, so the engine re-reads
+# the prompt once every several rounds instead of every round (2026-12-15). Half (2026-12-15, later): a trim reads all
+# that's left again, so at 70% of Heavy's measured room each one re-read about 40,000 tokens (12-15 minutes) for 17,000
+# new; at half, about 28,000 for 28,000, roughly half the reading over a big job. "Where the job stands" goes in at
+# each trim, so what was cut isn't lost.
+TOOL_ROUNDS_CUT_TO = 0.5
 PROJECT_TOOL_SCHEMA_CHAR_RESERVE = 3500
 MEMORY_BACKUP_INTERVAL_HOURS = 24
 MEMORY_BACKUP_RETAIN = 7
@@ -303,6 +311,8 @@ FULL_BACKUP_CREATE_ZIP = True
 # baseline and a post-change Bemo commit when files actually changed.
 ENABLE_PROJECT_TOOLS = True
 PROJECT_TOOL_CHECK_TIMEOUT_SECONDS = 90
+PROJECT_TEST_TIMEOUT_SECONDS = 300  # a test run; integration tests with real connections need more than 90 s (2026-12-16)
+PROJECT_PACKAGE_TIMEOUT_SECONDS = 600  # building an executable; a PySide6 app takes several minutes (2026-12-15)
 PROJECT_CHECK_OK_SECONDS = 600.0  # one spoken yes lets the coding brain re-run a project's tests this long
 CODING_SPOKEN_MAX_WORDS = 24  # whole sentences only; never cut mid-sentence
 # Conversational questions to a specialist (no tools needed) are answered
@@ -703,6 +713,9 @@ VOICE_WAKE_ALIASES = (
     # list narrow: do not add ordinary phrases such as bare "be more".
     "bemo", "beemo", "bmo", "be mo",
 )
+# Everyday words among those (hunt 2026-12-16: "Hey people, dinner is ready" sent "dinner is ready." to Main): after
+# one of these alone, only BMO's own commands are taken, never a brain's answer.
+VOICE_WEAK_WAKE_ALIASES = ("hey people", "he'd be more", "he'd be most", "it'd be most")
 VOICE_REQUIRE_WAKE_PREFIX_EVERY_TURN = True
 # decided 2026-10-19: after BMO answers, one follow-up within a few seconds needs no "Hey BMO" (each answer
 # opens one). Only short ones count, so TV talk that happens to fall in the window isn't taken.
@@ -727,7 +740,9 @@ VOICE_SLEEP_PHRASES = (CANONICAL_SLEEP_PHRASE, "go back to sleep", "good asleep"
                        # More ways to say it (2026-11-24 command check); all mean back to standby
                        "go to bed", "time for bed", "time to sleep", "bedtime", "bed time", "nap time", "take a nap",
                        "sleep", "sleep mode", "go to sleep now", "you can go to sleep", "you can go to sleep now",
-                       "goodnight bmo", "good night bmo", "goodnight bemo",  # not plain "good night": said to people
+                       "goodnight bmo", "good night bmo", "goodnight bemo",
+                       # Plain too (2026-12-15): "Hey BMO, goodnight" reaches here without the name and went to Main.
+                       "goodnight", "night bmo", "nighty night",  # not two-word "good night": said to people
                        "good night bemo", "night night", "go night night", "go to sleep bmo", "go to sleep bemo",
                        "go to slip", "go to sheep", "go to sleeps", "go too sleep", "go two sleep")
 
@@ -846,7 +861,10 @@ HARDWARE_PROFILE_PATH = DATA_ROOT / "hardware-profile.json"
 GROUNDING_RULE = (
     # Weather is real when enabled (BMO's own weather command answers it); saying
     # "no weather" here made Main deny it while the capability line listed it (live 2026-10-19).
-    ("Your only senses are the wake-word mic and tool results here; no camera, GPS or sensors; "
+    # He insisted he had no speakers and couldn't talk to anyone in the room (live 2026-12-14); wording OK'd 2026-12-14.
+    "You talk out loud through the speakers, so everyone in the room hears you; when asked to say something to someone "
+    "here, just say it. "
+    + ("Your only senses are the wake-word mic and tool results here; no camera, GPS or sensors; "
      "BMO's weather command answers weather. " if ENABLE_WEATHER else
      "Your only senses are the wake-word mic and tool results here; no camera, GPS, weather or sensors otherwise. ")
     +
@@ -931,7 +949,10 @@ MODEL_PROFILES = {
         "one_system_message": True,
         "system_prompt": (
             "You are WIB, Bemo's heavy-coding specialist made by Tech Wizard.\n\n"
-            + _load_policy("heavy_coding.md") + "\n\n" + GROUNDING_RULE
+            + _load_policy("heavy_coding.md") + "\n"
+            # On BMO's engine a whole file goes through write_project_file (2026-12-15: through computer_control its text
+            # was escaped as one long field, and an 18-minute save was lost); on Ollama it's a code block BMO saves.
+            + _load_policy("coding_files_engine.md" if ENGINE_READY else "coding_files_blocks.md") + "\n\n" + GROUNDING_RULE
         ),
         "project_tools": True,
         "aliases": (
@@ -988,7 +1009,8 @@ MODEL_PROFILES = {
         # a few turns before. 16,384 is about 1.6 GB more memory on a 28 GB PC; the answer can use all that's left.
         "num_ctx": 16384,
         "num_predict": 12288,
-        "history_char_budget": 36000,
+        # About his working space (32,768 tokens less his instructions, at 3.4 characters a token; 2026-12-15).
+        "history_char_budget": 96000,
         "chat_cap": False,
         "temperature": 0.20,
         "keep_alive": "10m",
@@ -1108,13 +1130,18 @@ if ENGINE_READY:
     # Room and answers (the owner: "increase our character cap by a ton for the chats and answers"). Before, long
     # answers were cut off: Main at 1,024 tokens, Coding at 4,096. Engineering's thinking gets its own budget, so it
     # always leaves room for the answer (it once thought for all 12,288).
-    OLLAMA_NUM_CTX = max(int(OLLAMA_NUM_CTX), 16384)
-    MODEL_PROFILES["normal"]["num_predict"] = 3072
-    MODEL_PROFILES["emergency"]["num_predict"] = 2048
+    OLLAMA_NUM_CTX = max(int(OLLAMA_NUM_CTX), 24576)
+    # Owner 2026-12-14: Main, Emergency and Vision get 24k of room with a 12k answer buffer; Engineering 48k with 32k.
+    MODEL_PROFILES["normal"]["num_predict"] = 12288
+    MODEL_PROFILES["emergency"]["num_predict"] = 12288
+    MODEL_PROFILES["deep-vision"]["num_predict"] = 12288
+    # Engineering: 49,152 room, a 16,384 answer buffer and 32,768 of working space (the owner, 2026-12-15: the answer
+    # buffer had been bigger than the working space).
+    MODEL_PROFILES["engineering"]["num_predict"] = 16384
     # Coding: about 48,000 tokens of room (the owner, 2026-12-13). Its answer and tidy point follow the coding rule
     # below. Measured with BMO's engine: about 2.4 GiB of working memory, some 20.3 GiB with the brain (65,536: 21.1).
     MODEL_PROFILES["coding"]["num_ctx"] = 49152
-    MODEL_PROFILES["engineering"]["num_ctx"] = 32768
+    MODEL_PROFILES["engineering"]["num_ctx"] = 49152
     HISTORY_CONTEXT_CHAR_BUDGET = PROJECT_CHAT_CHAR_BUDGET  # chat mode: a project chat's room; its count decides
     MAX_RECENT_MESSAGES = PROJECT_MAX_MESSAGES
     # Opening a project brings back everything since its notes (2026-12-10): the same chat the brain held when it
@@ -1134,12 +1161,13 @@ if ENGINE_READY:
         if not gemma_failed_its_check(DATA_ROOT):  # it read the test picture wrong: InternVL stays
             MODEL_PROFILES["deep-vision"]["model"] = "gemma4-vision:26b"
 ENGINE_MODELS = {
-    MODEL_PROFILES["normal"]["model"]: {"ctx": 16384},
-    MODEL_PROFILES["emergency"]["model"]: {"ctx": 16384},
+    MODEL_PROFILES["normal"]["model"]: {"ctx": 24576},
+    MODEL_PROFILES["emergency"]["model"]: {"ctx": 24576},
     MODEL_PROFILES["coding"]["model"]: {"ctx": 49152},
-    MODEL_PROFILES["engineering"]["model"]: {"ctx": 32768, "flags": ["--reasoning-format", "deepseek",
-                                                                     "--reasoning-budget", "8192"]},
-    "gemma4-vision:26b": {"ctx": 16384, "files": [str(path) for path in GEMMA_VISION_FILES],
+    # No thinking budget (the owner, 2026-12-15): a cap cut reasoning off mid-thought. Thinking is bounded by the answer
+    # buffer, and a thinking loop is caught as it streams (systems/stt_guard.thinking_is_looping).
+    MODEL_PROFILES["engineering"]["model"]: {"ctx": 49152, "flags": ["--reasoning-format", "deepseek"]},
+    "gemma4-vision:26b": {"ctx": 24576, "files": [str(path) for path in GEMMA_VISION_FILES],
                           "sampling": {"top_k": 64, "top_p": 0.95},
                           "request": {"chat_template_kwargs": {"enable_thinking": False}}},
 }
@@ -1147,9 +1175,13 @@ ENGINE_MODELS = {
 HEAVY_CODING_FILE = ENGINE_ROOT / "models/qwen3.6-35b-a3b/Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf"
 if ENGINE_READY and HEAVY_CODING_FILE.is_file():
     fast = MODEL_PROFILES["coding"]
-    heavy_context = 66000
-    heavy_compact_tokens = 30720
-    heavy_reply_tokens = heavy_context - heavy_compact_tokens
+    # 92,160 of room (owner 2026-12-14; 1.39.1 had cut it to 66,000), 22.5 GiB peak at this size. Answers 32,768 and the
+    # tidy-up at 45,000 (owner 2026-12-15), so a job's working chat has 59,392 and the tidy-up stays inside it.
+    heavy_context = 92160
+    heavy_compact_tokens = 45000  # the owner, 2026-12-15: more of a big job's chat kept word for word; still inside 59,392
+    # Answers 32,768 (the owner, 2026-12-15): replies are per message (run 3's biggest was 9,618 of 61,440), and his
+    # working chat was what ran out (squeezed 30 times at 30,720). Now it has 59,392.
+    heavy_reply_tokens = 32768
     COMPACT_TOKENS_BY_BRAIN["heavy-coding"] = heavy_compact_tokens
     MODEL_PROFILES["heavy-coding"] = {
         **fast, "model": "qwen3.6-heavy:35b", "benchmark_model": "Qwen3.6-35B-A3B",
@@ -1191,9 +1223,21 @@ if ENGINE_READY and HEAVY_CODING_FILE.is_file():
         "saved_per_brain": 3,
         # Qwen's settings for careful coding with thinking (temperature 0 can loop while thinking).
         "sampling": {"top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repeat_penalty": 1.0},
-        "flags": ["--reasoning-format", "deepseek", "--reasoning-budget", "3072",
-                  "--ctx-checkpoints", "8", "--cache-ram", "256"],
+        # No thinking budget (the owner, 2026-12-15): at 3,072 the engine ended his thinking mid-thought and he stopped
+        # without a word, 4 minutes lost each time. Thinking is bounded by his answer buffer; a thinking loop is caught
+        # as it streams (systems/stt_guard.thinking_is_looping).
+        # MTP (2026-12-15): his file carries Qwen's own draft layer, which guesses the next two tokens and the model
+        # checks them in the same step, so the answer is the same. Measured on this PC: writing 21.4 tokens a second on
+        # new code (13.3 without), 19.7 on a rewrite (14.2), reading about 10% slower, 96 MB more. Not with -tb 16: it
+        # checks its guesses with the reading threads and fell back to 15.0. N-gram guessing was slower (5.4 on a rewrite).
+        "flags": ["--reasoning-format", "deepseek", "--ctx-checkpoints", "8", "--cache-ram", "256",
+                  "--spec-type", "mtp:n_max=2,p_min=0.0"],
         # Thinking is on by default in Qwen3.6's own chat format, so a request can still turn it off (the tidy-up).
+        # His thinking goes back with each step, and Qwen3.6's preserve_thinking keeps it in the prompt (2026-12-15):
+        # he was trained to use it on agent work, and without it a message from BMO mid-job changed how every earlier
+        # step of the job is written, so the engine read the whole job again (7-8 minutes, three times in run 4).
+        "keep_thinking": True,
+        "request": {"chat_template_kwargs": {"preserve_thinking": True}},
     }
 
 # Fast Coding works quickly (the owner, 2026-12-13): short words, never short code. Added after Heavy Coding copied the
@@ -1203,10 +1247,11 @@ FAST_CODING_FOCUS = ("Work quickly: keep explanations to a sentence or two, don'
                      "the task needs, including error handling and edge cases.")
 MODEL_PROFILES["coding"]["system_prompt"] += "\n\n" + FAST_CODING_FOCUS
 
-# Fast Coding reserves two thirds of its context for an answer and tidies at one quarter.
+# Fast Coding: a third of its room for an answer (16,384; his biggest reply was 5,298), two thirds for the working chat
+# (32,768; it peaked at 14,569 of the old 16,384), the tidy-up at one quarter (the owner, 2026-12-15).
 if ENGINE_READY:
     _room = int(MODEL_PROFILES["coding"]["num_ctx"])
-    MODEL_PROFILES["coding"]["num_predict"] = MODEL_PROFILES["coding"]["reply_reserve"] = _room * 2 // 3
+    MODEL_PROFILES["coding"]["num_predict"] = MODEL_PROFILES["coding"]["reply_reserve"] = _room // 3
     COMPACT_TOKENS_BY_BRAIN["coding"] = _room // 4
 
 # Every brain keeps room in its context for its whole answer (2026-12-13, the owner's rule: an answer is never cut

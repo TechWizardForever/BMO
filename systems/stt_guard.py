@@ -99,3 +99,91 @@ def output_is_looping(text: str, *, window_words: int = 80) -> bool:
     if len(words) < int(window_words):
         return False
     return len(set(words)) / len(words) <= 0.12
+
+
+class ThinkingWatch:
+    """Watches a brain's hidden thinking as it streams and says when it's going round in circles (the owner, 2026-12-15:
+    catch loops, never cap reasoning). Each piece is looked at once, so it costs the same however long the thinking
+    runs (it used to re-read all of it every 64 pieces).
+
+    Two signs: one phrase over and over (under 5% distinct words in the last 400), or the same passage again and again
+    (at least half of the last 20 to 60 finished sentences seen before among them). A sentence repeated now and then
+    over a long think is fine."""
+
+    WORDS, DISTINCT = 400, 0.05
+    SENTENCES, MIN_SENTENCES, REPEATED = 60, 20, 0.5
+    MIN_CHARS = 3000
+
+    def __init__(self):
+        from collections import Counter, deque
+        self.chars = 0
+        self._partial_word = ""
+        self._partial_sentence = ""
+        self._words = deque()
+        self._word_counts = Counter()
+        self._sentences = deque()
+        self._sentence_counts = Counter()
+        self._repeats = 0  # sentences in the window that appeared earlier in it
+
+    def _add_word(self, word):
+        self._words.append(word)
+        self._word_counts[word] += 1
+        if len(self._words) > self.WORDS:
+            old = self._words.popleft()
+            self._word_counts[old] -= 1
+            if not self._word_counts[old]:
+                del self._word_counts[old]
+
+    def _add_sentence(self, sentence):
+        key = " ".join(sentence.lower().split())  # numbers kept: "Step 1 ... Step 2 ..." is a plan moving on
+        if len(key) < 25:
+            return
+        if self._sentence_counts[key]:
+            self._repeats += 1
+        self._sentence_counts[key] += 1
+        self._sentences.append((key, self._sentence_counts[key] > 1))
+        if len(self._sentences) > self.SENTENCES:
+            old, was_repeat = self._sentences.popleft()
+            self._sentence_counts[old] -= 1
+            if not self._sentence_counts[old]:
+                del self._sentence_counts[old]
+            if was_repeat:
+                self._repeats -= 1
+
+    def feed(self, piece: str) -> bool:
+        """Take the next piece of thinking; True once it's looping."""
+        piece = str(piece or "")
+        self.chars += len(piece)
+        text = self._partial_word + piece.lower()
+        words = re.findall(r"[a-z0-9_]+|[^a-z0-9_]", text)
+        self._partial_word = words.pop() if words and re.fullmatch(r"[a-z0-9_]+", words[-1]) else ""
+        for word in words:
+            if re.fullmatch(r"[a-z0-9_]+", word):
+                self._add_word(word)
+        sentences = re.split(r"(?<=[.!?\n])", self._partial_sentence + piece)
+        self._partial_sentence = sentences.pop() if sentences else ""
+        for sentence in sentences:
+            self._add_sentence(sentence)
+        return self.looping()
+
+    def numbers(self) -> str:
+        """How it stands, in numbers only, for the log (the thinking itself is never logged)."""
+        distinct = len(self._word_counts) / len(self._words) if self._words else 1.0
+        return f"{distinct:.2f} distinct words, {self._repeats} of {len(self._sentences)} sentences repeated"
+
+    def looping(self) -> bool:
+        if self.chars < self.MIN_CHARS:
+            return False
+        if len(self._words) >= self.WORDS and len(self._word_counts) / len(self._words) <= self.DISTINCT:
+            return True
+        return (len(self._sentences) >= self.MIN_SENTENCES
+                and self._repeats >= self.REPEATED * len(self._sentences))
+
+
+def thinking_is_looping(text: str) -> bool:
+    """The same judgement on a whole piece of thinking at once (for tests and checks)."""
+    watch = ThinkingWatch()
+    looping = False
+    for start in range(0, len(str(text or "")), 200):
+        looping = watch.feed(str(text)[start:start + 200]) or looping
+    return looping

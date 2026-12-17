@@ -15,6 +15,8 @@ step "Linux packages"
 apt-get update
 # shellcheck disable=SC2046
 apt-get install -y $(grep -v '^#' installer/apt-packages.txt)
+# shellcheck disable=SC2046
+apt-get install -y $(grep -v '^#' installer/apt-packages-coding.txt) || echo "WARNING: coding languages not installed" >&2
 apt-get install -y xprintidle || echo "WARNING: xprintidle unavailable; the screensaver uses BMO's own idle time."
 apt-get install -y libfuse2t64 || apt-get install -y libfuse2 || true
 # The legacy Windows 95/98 screensavers run through Wine; most are 32-bit.
@@ -47,6 +49,8 @@ step "Python environment (exact versions)"
 python3 -m venv .venv
 .venv/bin/python -m pip install --no-cache-dir -r installer/build-tools.lock
 .venv/bin/python -m pip install --no-cache-dir --no-deps -r installer/requirements.lock
+.venv/bin/python -m pip install --no-cache-dir --no-deps -r installer/coding-packages.lock || \
+  echo "WARNING: coding packages not installed" >&2
 .venv/bin/python installer/check_packages.py
 .venv/bin/python - <<'PY'
 import numpy, cadquery, openpyxl, scipy, trimesh, piper, faster_whisper, openwakeword

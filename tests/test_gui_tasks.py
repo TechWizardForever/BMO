@@ -603,7 +603,7 @@ class LateYesTests(unittest.TestCase):
         src = (ROOT / "systems" / "chat.py").read_text()
         chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
         body = [n for n in chat.body if isinstance(n, ast.FunctionDef)
-                and n.name in {"_handle_local_command", "_handle_local_command_once", "_normalize_command_text", "_say_local"}]
+                and n.name in {"_handle_local_command", "_is_sleep_command", "_handle_local_command_once", "_normalize_command_text", "_say_local"}]
         self.now = [100.0]
         ns = {"config": config, "re": re, "logger": types.SimpleNamespace(info=lambda *a, **k: None),
               "time": types.SimpleNamespace(monotonic=lambda: self.now[0]), "State": types.SimpleNamespace(RESPONDING="r")}

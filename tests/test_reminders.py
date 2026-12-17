@@ -48,7 +48,8 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(r.parse("cancel the pasta timer", NOW)["name"], "pasta")
 
     def test_what_isnt_a_full_request(self):
-        for said in ("set a timer", "remind me to water the basil", "what time is it", "set the table for dinner",
+        self.assertEqual(r.parse("remind me to water the basil", NOW), {"action": "need_time", "what": "reminder"})
+        for said in ("set a timer", "what time is it", "set the table for dinner",
                      "remind me what we talked about", "set a timer for 3 days"):
             self.assertIsNone(r.parse(said, NOW), said)
 
@@ -80,8 +81,11 @@ class DaysAndTimes(unittest.TestCase):
             self.assertEqual(self.when(said), (due, task), said)
 
     def test_no_time_it_can_set_is_no_reminder(self):
-        for said in ("remind me sometime to clean the desk", "remind me today to call", "remind me on new years eve to call"):
+        for said in ("remind me sometime to clean the desk", "remind me today to call"):
             self.assertIsNone(r.parse(said, self.NOW), said)
+        # Holidays are days now (2026-12-15), in the morning when no time is said.
+        got = r.parse("remind me on new years eve to call", self.NOW)
+        self.assertEqual(datetime.fromtimestamp(got["due"]).strftime("%m-%d %H:%M"), "12-31 09:00")
 
     def test_a_week_out_says_the_date(self):
         got = r.parse("remind me a week from friday to send the invoice", self.NOW)

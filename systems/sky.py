@@ -731,6 +731,8 @@ class SkyWatcher:
     def _say_aloud(text: str) -> None:
         import subprocess
         import sys
+        from systems import announcing
+        announcing.mark(text)  # so BMO's microphone doesn't take it for a request (hunt 2026-12-16)
         app = Path(__file__).resolve().parents[1]
         subprocess.run([sys.executable, str(app / "say_cli.py"), text], cwd=str(app), timeout=120,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)

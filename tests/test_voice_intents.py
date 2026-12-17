@@ -87,7 +87,7 @@ class SecondTryTests(unittest.TestCase):
         src = (ROOT / "systems" / "chat.py").read_text()
         chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
         keep = [n for n in chat.body if isinstance(n, ast.FunctionDef)
-                and n.name in ("_handle_local_command", "_normalize_command_text")]
+                and n.name in ("_handle_local_command", "_is_sleep_command", "_normalize_command_text")]
         ns = {"re": re, "logger": types.SimpleNamespace(info=lambda *a, **k: None)}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(
             name="Mini", bases=[], keywords=[], body=keep, decorator_list=[])], type_ignores=[])), "mini", "exec"), ns)

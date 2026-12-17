@@ -235,7 +235,7 @@ class TheAppCheck(unittest.TestCase):
             (ws / folder / "big.bin").write_bytes(b"x")
         copied = []
 
-        def run(command, cwd, env, timeout):  # the copy, as the app check sees it
+        def run(command, cwd, env, timeout, **kw):  # the copy, as the app check sees it
             copied.extend(p.relative_to(cwd).as_posix() for p in Path(cwd).rglob("*"))
             return "Started.", 0
 

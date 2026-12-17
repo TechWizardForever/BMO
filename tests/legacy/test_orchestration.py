@@ -33,7 +33,7 @@ source=(BASE/'systems/chat.py').read_text()
 tree=ast.parse(source)
 original_chat=next(c for c in tree.body if isinstance(c,ast.ClassDef) and c.name=='Chat')
 # Extract the actual production functions to test without GPU/ALSA/Whisper.
-method_names={'_project_context_wanted','_shared_tool_schemas','_tool_schemas_for_active_profile','_ollama_messages','_reply_reserve_tokens','_execute_shared_tool','_recent_routing_context','_ground_execution_response','_main_response_token_budget','respond','_turn_cancelled','_save_code_blocks'}
+method_names={'_date_line','_project_context_wanted','_shared_tool_schemas','_tool_schemas_for_active_profile','_ollama_messages','_execute_shared_tool','_recent_routing_context','_ground_execution_response','_main_response_token_budget','respond','_turn_cancelled','_save_code_blocks'}
 method_names|={'_offer_just_accepted', 'history_char_budget', '_chat_room', '_strip_coding_self_recommendation'}
 method_names|={'_answer_budget', '_counted_by_tokens'}  # answer room and the counted chat (2026-12-10)
 method_names|={'_start_work_log', '_note_tool_for_work_log', '_finish_work_log', '_work_log_for_brain', '_plan_for_brain'}  # workbench W1-W2 (2026-12-06)  # v1.28.58: _save_code_blocks asks it (review 2026-10-19)
@@ -90,6 +90,7 @@ class BaseHarness(ChatUnderTest):
     def _project_mode(self):return self.brains_mode is not None  # the workbench is up when it has a brain mode
     def _brain_menu_name(self,profile):return config.MODEL_PROFILES[profile].get('menu_name',profile)
     def _effective_context(self):return 8192
+    def _reply_reserve_tokens(self):return config.ANSWER_RESERVE_TOKENS  # a small test room, not Main's live 24k/12k
     def _older_memory_context(self,q):return 'OLD SEARCH RESULT'
     def _project_tool_schemas(self):return []
     def _apply_project_classification(self,q):return None
@@ -116,8 +117,9 @@ class OrchestrationTests(unittest.TestCase):
     def test_static_profiles_compact(self):
         for key, profile in config.MODEL_PROFILES.items():
             # v1.28.8: +~220 chars for the shared grounding rule. v1.28.42: +~200 for the
-            # detected capability line (Main had improvised "I can fix broken apps").
-            self.assertLess(len(profile['system_prompt']),2200,(key,len(profile['system_prompt'])))
+            # detected capability line (Main had improvised "I can fix broken apps"). 2026-12-15: +~400 for
+            # the coding brains' file and job rules (write_project_file, line edits, plan and tests as they go).
+            self.assertLess(len(profile['system_prompt']),3100,(key,len(profile['system_prompt'])))  # 2026-12-16: + the note and check wording
             self.assertNotIn('Canonical wake phrase:',profile['system_prompt'])
             self.assertNotIn('Persistent task/handoff',profile['system_prompt'])
         self.assertIn('Supervisor',config.MODEL_PROFILES['normal']['system_prompt'])
@@ -154,7 +156,7 @@ class OrchestrationTests(unittest.TestCase):
         txt=' '.join(str(x['content']) for x in messages)
         self.assertNotIn('OLD MEMORY SUMMARY',txt)
         self.assertNotIn('OLD SEARCH RESULT',txt)
-        self.assertLess(len(txt),2350)  # v1.28.8 grounding rule + host facts; v1.28.42 capability line
+        self.assertLess(len(txt),2400)  # v1.28.8 grounding rule + host facts; v1.28.42 capability line; 1.40 today's date
     def test_history_archive_when_asked(self):
         messages=self.c._ollama_messages('Do you remember what we talked about last time?')
         txt=' '.join(str(x['content']) for x in messages)

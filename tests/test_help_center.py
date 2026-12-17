@@ -233,7 +233,7 @@ class UsingIt(unittest.TestCase):
         chat.managed_display_active.return_value = False
         chat.said = []
         chat._say_local.side_effect = lambda command, line: chat.said.append(line) or True
-        for name in ("_open_help", "_help_screen_command", "_handle_help", "_library_action", "_closes_carousel",
+        for name in ("_open_help", "_show_help_page", "_help_screen_command", "_handle_help", "_library_action", "_closes_carousel",
                      "_music", "_music_playing"):
             setattr(chat, name, getattr(Chat, name).__get__(chat))
         chat._screen_takes = Chat._screen_takes

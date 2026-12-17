@@ -55,6 +55,17 @@ _APT_INSTALL = (
 )
 
 
+# The coding jobs' extras (hunt 2026-12-16): installed after an update has worked, in the background, never required, so
+# an update can't fail or roll back over them. Each package on its own when they don't all install together.
+CODING_APT, CODING_LOCK = "installer/apt-packages-coding.txt", "installer/coding-packages.lock"
+_APT_INSTALL_EACH = (
+    '/usr/bin/apt-get -o DPkg::Lock::Timeout=120 -o APT::Update::Error-Mode=any update; '
+    'install() { DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get -y --no-remove -o DPkg::Lock::Timeout=120 '
+    '-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install -- "$@"; }; '
+    'install "$@" || for p in "$@"; do install "$p" || true; done'
+)
+
+
 def _ignore_progress(key, status, detail=""):
     pass
 
@@ -346,9 +357,9 @@ class Updater:
             return False
         return self.roll_back(record, "the update stopped before it finished")
 
-    def missing_system_packages(self) -> list[str]:
+    def missing_system_packages(self, listed: str = "installer/apt-packages.txt") -> list[str]:
         """Return the declared Linux packages that dpkg does not report as installed."""
-        text = (self.app / "installer" / "apt-packages.txt").read_text(encoding="utf-8")
+        text = (self.app / listed).read_text(encoding="utf-8")
         wanted = [name for line in text.splitlines() for name in line.split("#")[0].split()]
         if not wanted:
             return []
@@ -392,6 +403,62 @@ class Updater:
         progress("system", "failed", error)
         return error
 
+    def missing_coding_packages(self) -> tuple[list[str], list[str]]:
+        """(Linux packages, Python packages) for coding jobs that aren't installed here."""
+        import importlib.metadata as md
+        apt = self.missing_system_packages(CODING_APT) if (self.app / CODING_APT).is_file() else []
+        pip = []
+        lock = self.app / CODING_LOCK
+        for line in (lock.read_text(encoding="utf-8").splitlines() if lock.is_file() else []):
+            name, _, version = line.split("#")[0].strip().partition("==")
+            if not name:
+                continue
+            try:
+                if md.version(name) != version:
+                    pip.append(line.strip())
+            except md.PackageNotFoundError:
+                pip.append(line.strip())
+        return apt, pip
+
+    def install_coding_packages(self) -> dict:
+        """The coding extras that are missing: Linux ones behind one administrator prompt, then Python ones. What didn't
+        install is returned and logged, never raised."""
+        apt, pip = self.missing_coding_packages()
+        if apt and all(re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", name) for name in apt):
+            try:
+                self._run(["/usr/bin/pkexec", "--disable-internal-agent", "/bin/sh", "-c", _APT_INSTALL_EACH,
+                           "BMO coding languages", *apt], cwd="/", stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, timeout=3600, check=False)
+            except (subprocess.TimeoutExpired, OSError):
+                LOG.exception("The coding languages didn't install")
+        if pip:
+            args = [self.python, "-m", "pip", "install", "--quiet", "--no-deps"]
+            try:
+                done = self._run([*args, "-r", str(self.app / CODING_LOCK)], capture_output=True, text=True,
+                                 timeout=3600, check=False)
+                if done.returncode != 0:
+                    for line in pip:
+                        self._run([*args, line], capture_output=True, text=True, timeout=900, check=False)
+            except (subprocess.TimeoutExpired, OSError):
+                LOG.exception("The coding packages didn't install")
+        apt_left, pip_left = self.missing_coding_packages()
+        LOG.info("Coding extras: %d Linux and %d Python package(s) still missing", len(apt_left), len(pip_left))
+        return {"apt": apt_left, "pip": pip_left}
+
+    def start_coding_packages(self) -> str:
+        """After an update: the missing coding extras installed on a thread of their own. The sentence to add."""
+        try:
+            apt, pip = self.missing_coding_packages()
+        except Exception:
+            LOG.exception("Could not check the coding packages")
+            return ""
+        if not apt and not pip:
+            return ""
+        import threading
+        threading.Thread(target=self.install_coding_packages, name="bemo-coding-packages", daemon=True).start()
+        return (" I'm adding the coding tools in the background now; approve the administrator prompt if one comes up."
+                if apt else " I'm adding the coding tools in the background now.")
+
     def new_downloads(self) -> dict:
         """What this version added to download (the vision brain, its engine, memo hearing: 2026-12-12), put on the
         downloader's list and started in the background, if the disks have room: {"new": [...], "short_gb": GB more
@@ -433,6 +500,7 @@ class Updater:
             record.update(status=OK, ready_at=self.clock())
             self.save(record)
             line = f"I'm updated to version {spoken_version(tuple(record.get('to_version') or ()))}."
+            line += self.start_coding_packages()
             added = self.new_downloads()
             what = added.get("what") or "vision brain"
             if added.get("error"):

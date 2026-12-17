@@ -469,6 +469,23 @@ class InProjectMode(unittest.TestCase):
         self.assertEqual(c.chat_history_ids, before)
         self.assertEqual(compaction.load_notes(c.project_manager.project_dir("garage-shelf")), ("", 0))
 
+    def test_never_while_working_only_when_idle(self):
+        # Owner 2026-12-14: the tidy-up must never get in the way of his work; only once the task is finished and saved.
+        c = self.c
+        open_task = {"status": "in_progress"}
+        c.task_ledger = type("Ledger", (), {"active_task": lambda self: open_task})()
+        self.talk(11)  # 80% full
+        c._last_prompt_tokens = (7000, 8192)  # and near the brain's limit
+        self.assertFalse(c._compaction_required())
+        open_task["status"] = "interrupted"  # stopped part way: still his work
+        self.assertFalse(c._compaction_required())
+        c.task_ledger = type("Ledger", (), {"active_task": lambda self: None})()  # finished: nothing open
+        c._idle_since = time.monotonic() - 30  # but he answered only half a minute ago
+        self.assertFalse(c._compaction_required())
+        c._idle_since = time.monotonic() - config.TIDY_IDLE_SECONDS - 1  # idle a couple of minutes: now
+        self.assertTrue(c._compaction_required())
+        self.assertIn("self._chat_mode_full() and self._idle_for_tidy_up()", (ROOT / "systems" / "chat.py").read_text())
+
     def test_a_heads_up_once_then_a_tidy_up_at_80(self):
         c = self.c
         self.talk(10)  # 70%: said once
@@ -558,6 +575,8 @@ class InProjectMode(unittest.TestCase):
         self.assertFalse(c.typing_locked())
         self.assertFalse(c._compaction_required())  # not again for a while
         with mock.patch.object(time, "monotonic", return_value=time.monotonic() + config.COMPACT_MUST_RETRY_SECONDS + 1):
+            self.assertFalse(c._compaction_required())  # nor later, aloud, with nothing new to fold (2026-12-15)
+            self.talk(1)
             self.assertTrue(c._compaction_required())
 
     def test_a_full_chat_tidy_up_has_a_time_limit(self):
@@ -770,7 +789,7 @@ class InProjectMode(unittest.TestCase):
 
     def test_going_to_sleep_tidies_up_first(self):
         source = (ROOT / "systems" / "chat.py").read_text()
-        block = source[source.index('normalized.strip(" .!?") in set(getattr(config, "VOICE_SLEEP_PHRASES"'):][:900]
+        block = source[source.index("if self._is_sleep_command(normalized):"):][:900]
         self.assertLess(block.index("self._compact_before_closing()"), block.index("self._close_voice_session()"))
 
     def test_compact_the_chat(self):
@@ -866,14 +885,14 @@ class TokenLimit(unittest.TestCase):
 
     def test_each_brains_limit_is_where_it_writes_a_third_slower(self):
         # Measured 2026-12-10 for each brain on ik_llama.cpp; every limit leaves room for its longest answer.
-        rooms = {"normal": 16384 - 3072, "coding": 49152 - 32768, "engineering": 32768 - 12288,
-                 "emergency": 16384 - 2048, "deep-vision": 16384 - 4096, "heavy-coding": 66000 - 35280}
+        rooms = {"normal": 24576 - 12288, "coding": 49152 - 16384, "engineering": 49152 - 16384,
+                 "emergency": 24576 - 12288, "deep-vision": 24576 - 12288, "heavy-coding": 92160 - 32768}
         self.assertEqual(set(config.COMPACT_TOKENS_BY_BRAIN), set(config.MODEL_PROFILES))
         for profile, limit in config.COMPACT_TOKENS_BY_BRAIN.items():
             self.assertLessEqual(limit, rooms[profile], profile)
             self.assertGreater(limit, config.COLD_READ_MINUTE_TOKENS, profile)  # a tidied chat has room to work
         # Fast Coding tidies at one quarter of its context. Heavy Coding keeps its fixed 30,720-token point.
-        coding = {"coding": 12288, "heavy-coding": 30720} if config.ENGINE_READY else {"coding": 8500}
+        coding = {"coding": 12288, "heavy-coding": 45000} if config.ENGINE_READY else {"coding": 8500}
         coding = {k: v for k, v in coding.items() if k in config.MODEL_PROFILES}
         self.assertEqual(config.COMPACT_TOKENS_BY_BRAIN, {"normal": 12000, "engineering": 9500,
                                                           "emergency": 8500, "deep-vision": 11500, **coding})

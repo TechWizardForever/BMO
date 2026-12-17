@@ -14,9 +14,9 @@ ROOT = Path(os.environ.get('BEMO_TEST_CODE_ROOT', Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 import config
 from voice_commands import VoiceSessionGate
-from systems.turn_speech import complete_sentences, ends_in_sentence, completed_prefix, speakable_units
+from systems.turn_speech import complete_sentences, ends_in_sentence, completed_prefix, speakable_units, strip_emoji
 from systems.grounding import HONEST_REPLIES, fabricated_live_claim, unbacked_claim
-from systems.stt_guard import output_is_looping
+from systems.stt_guard import output_is_looping, ThinkingWatch
 
 SRC = (ROOT/'systems/chat.py').read_text()
 tree = ast.parse(SRC)
@@ -29,7 +29,7 @@ NAMES = {
     '_response_message', '_message_tool_calls', '_turn_cancelled',
     '_recover_dropped_wake', '_wakeword_rescue',  # v1.28.64
     '_movie_ducker',  # v1.28.92
-    '_tracer',  # the turn stopwatch
+    '_tracer', '_update_input_locked',
 }
 mini = ast.ClassDef(name='MiniChat', bases=[], keywords=[], body=[
     n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name in NAMES
@@ -93,7 +93,7 @@ namespace = dict(
     sr=types.SimpleNamespace(WaitTimeoutError=FakeTimeout),
     # v1.28.8 stream dependencies
     fabricated_live_claim=fabricated_live_claim, unbacked_claim=unbacked_claim, HONEST_REPLIES=HONEST_REPLIES,
-    output_is_looping=output_is_looping, speakable_units=speakable_units,
+    output_is_looping=output_is_looping, ThinkingWatch=ThinkingWatch, speakable_units=speakable_units, strip_emoji=strip_emoji,
 )
 exec(compile(ast.fix_missing_locations(ast.Module(body=[mini],type_ignores=[])), '<chat-regression>', 'exec'), namespace)
 MiniChat=namespace['MiniChat']
@@ -115,6 +115,7 @@ class TestTurns(unittest.TestCase):
         obj.live_text=''
         obj._set_live_assistant_text=lambda text: setattr(obj,'live_text',text)
         obj._effective_context=lambda:8192
+        obj._reply_reserve_tokens=lambda: config.ANSWER_RESERVE_TOKENS
         obj._keep_alive=lambda:-1
         obj._ollama_options=lambda:{'num_predict':384}
         obj._for_brain=lambda messages: messages  # Main's prompt goes as it is (2026-12-09)
@@ -126,19 +127,19 @@ class TestTurns(unittest.TestCase):
         return obj
 
     def test_version_and_main_prompt(self):
-        self.assertRegex(config.APP_VERSION, r'v1\.(?:28|29|30|31|32|33|34|35|36|37|38|39)\.\d')
+        self.assertRegex(config.APP_VERSION, r'v1\.(?:28|29|30|31|32|33|34|35|36|37|38|39|40)\.\d')
         prompt=config.MODEL_PROFILES['normal']['system_prompt']
         # v1.28.8 adds the shared grounding rule (no camera/GPS/weather/sensors).
-        self.assertLess(len(prompt),2200)  # v1.28.42: + detected capability line (~200 chars)
+        self.assertLess(len(prompt),2400)  # 2026-12-14: + speakers; v1.28.42: + detected capability line (~200 chars)
         # 2026-12-10, the owner's call: full answers on ik_llama.cpp, still no rambling.
         self.assertIn('Answer as fully as the question needs' if config.ENGINE_READY else '1-2 sentences',prompt)
         self.assertIn('BMO from Adventure Time',prompt)
         self.assertNotIn('copilot',prompt.lower())
     def test_existing_specialist_limits(self):
         # 8192 on ik_llama.cpp, where Coding's long answers had been cut off at 4096 (2026-12-10).
-        self.assertEqual(config.MODEL_PROFILES['coding']['num_predict'],32768 if config.ENGINE_READY else 4096)  # two thirds of its room since 2026-12-13
-        self.assertEqual(config.MODEL_PROFILES['engineering']['num_predict'],12288)  # no limits on Engineering (2026-11-15)
-        self.assertEqual(config.MODEL_PROFILES['deep-vision']['num_predict'],4096)
+        self.assertEqual(config.MODEL_PROFILES['coding']['num_predict'],16384 if config.ENGINE_READY else 4096)  # two thirds of its room since 2026-12-13
+        self.assertEqual(config.MODEL_PROFILES['engineering']['num_predict'],16384 if config.ENGINE_READY else 12288)  # no limits on Engineering (2026-11-15)
+        self.assertEqual(config.MODEL_PROFILES['deep-vision']['num_predict'],12288 if config.ENGINE_READY else 4096)
         self.assertEqual(config.EXECUTION_REQUEST_NUM_PREDICT,192)
     def test_long_input_not_cut(self):
         self.assertGreaterEqual(config.PHRASE_TIME_LIMIT,30)

@@ -26,6 +26,21 @@ def _value(raw: str):
     return text
 
 
+_BLOCK = re.compile(r"(?:<tool_call>\s*)?<function=[\w.-]+>.*?</function>(?:\s*</tool_call>)?", re.S)
+
+
+def trailing_calls(text: str) -> tuple[str, str]:
+    """(the text before the tool calls it ends with, those calls' text): only calls at its very end, one after another
+    with nothing else between them. ('the text', '') when it doesn't end with one."""
+    text = str(text or "").rstrip()
+    start = len(text)
+    for match in reversed(list(_BLOCK.finditer(text))):
+        if text[match.end():start].strip():
+            break
+        start = match.start()
+    return text[:start], text[start:]
+
+
 def recover_tool_calls(content: str, offered: set[str]) -> tuple[list[dict], str]:
     """(calls in Ollama's message shape, the text with those calls removed). Empty list if none."""
     calls = []

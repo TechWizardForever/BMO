@@ -483,12 +483,14 @@ class CommandListTests(unittest.TestCase):
 class FailedRequestTests(unittest.TestCase):
     def test_a_failed_request_is_said_and_he_keeps_listening(self):
         chat = mock.Mock()
+        chat._update_input_locked.return_value = False
         chat._handle_one_request.side_effect = TypeError("type NoneType doesn't define __round__ method")
         Chat._handle_request_safely(chat, "show me the long-term forecast.")
         chat._say_local.assert_called_once_with("show me the long-term forecast.", "Sorry, something went wrong with that one.")
 
     def test_a_good_request_says_nothing_extra(self):
         chat = mock.Mock()
+        chat._update_input_locked.return_value = False
         Chat._handle_request_safely(chat, "what's the weather")
         chat._handle_one_request.assert_called_once_with("what's the weather")
         chat._say_local.assert_not_called()

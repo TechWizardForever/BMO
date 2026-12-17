@@ -1237,6 +1237,12 @@ def run_supervised(command: list[str], *, standby: bool = False) -> int:
     _configure_logging()
     if _hand_over_to_running_supervisor(standby=standby):
         return 0
+    try:
+        from systems.autostart import AutostartManager
+        if AutostartManager(config.APP_ROOT).refresh_unit():
+            LOG.info("BMO's service now stops through the Supervisor (KillMode=mixed), from the next stop on.")
+    except Exception:
+        LOG.exception("Could not check BMO's service file")
     _start_engine()
     service = SupervisorService()
     service.start()
@@ -1316,7 +1322,8 @@ def run_supervised(command: list[str], *, standby: bool = False) -> int:
     try:
         # Music plays here, so it never stops BMO being used the way a movie does; sleep stops it (systems/music.py).
         from systems.music import MusicPlayer
-        service.music = MusicPlayer()
+        from systems.reminders import ReminderKeeper as _Voice
+        service.music = MusicPlayer(say=_Voice._say_aloud)
         service.music.start()
     except Exception:
         LOG.exception("Could not start the music player")

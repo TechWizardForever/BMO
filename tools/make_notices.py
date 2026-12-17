@@ -57,7 +57,7 @@ name and look belong to them.
 
 The moon, planets, space station passes, eclipses and meteor showers are worked out on your own computer.
 
-## Python packages (exact versions from installer/requirements.lock)
+## Python packages (exact versions from installer/requirements.lock and, for coding jobs, installer/coding-packages.lock)
 
 | Package | Version | Licence (from the package's metadata) |
 |---|---|---|
@@ -78,10 +78,12 @@ def licence(name: str) -> str:
 
 def render() -> str:
     rows = []
-    for line in (ROOT / "installer" / "requirements.lock").read_text().splitlines():
-        if line and not line.startswith("#") and "==" in line:
-            name, version = line.split("==", 1)
-            rows.append(f"| {name} | {version} | {licence(name)} |")
+    lines = (ROOT / "installer" / "requirements.lock").read_text().splitlines()
+    coding = ROOT / "installer" / "coding-packages.lock"
+    lines += coding.read_text().splitlines() if coding.is_file() else []
+    for line in sorted((l for l in lines if l and not l.startswith("#") and "==" in l), key=str.lower):
+        name, version = line.split("==", 1)
+        rows.append(f"| {name} | {version} | {licence(name)} |")
     return BY_HAND + "\n".join(rows) + "\n"
 
 

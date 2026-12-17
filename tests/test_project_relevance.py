@@ -46,6 +46,7 @@ def chat(pm, profile=None):
     c.project_manager = pm
     c.task_ledger = types.SimpleNamespace(prompt_context=lambda **kw: "")
     c._effective_context = lambda: 8192
+    c._reply_reserve_tokens = lambda: config.ANSWER_RESERVE_TOKENS  # a small test room, not Main's live 24k/12k
     return c
 
 

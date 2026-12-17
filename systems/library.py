@@ -350,8 +350,9 @@ _OPEN = re.compile(
     r"(?: (?:my|the|our|all the|all my|all of my|all our|all of the))?\s*" + _WHAT +
     r"(?: library| list| collection| menu)?|"
     r"(?:list|open|open up) (?:my|all my|all the|our|all of my) " + _WHAT.replace("<what>", "<what2>") + r"|"
-    r"open(?: up)?(?: (?:the|our))?\s*(?P<opened>movies|films|shows|tv shows|movie library|movie list|video library|"
-    r"projects|project list)|"
+    r"open(?: up)?(?: (?:the|our|my))?\s*(?P<opened>movies|films|shows|tv shows|movie library|movie list|video library|"
+    r"projects|project list|movie menu|movies menu|video menu|show menu|music menu|song menu|songs menu|project menu|"
+    r"projects menu)|"
     r"what (?P<asked>movies|games|shows|films|cartoons|videos|projects|music|songs) (?:do (?:i|we) have|are there|have (?:i|we) got|"
     r"can (?:i|we) (?:watch|play)|are on here|have you got|do you have)|"
     r"what (?:can|could|should) (?:i|we) (?P<listen>listen to)|"
@@ -461,9 +462,11 @@ _SCROLL_UP = re.compile(
     r"^(?:(?:scroll|page|go|move|swipe|flip)(?: it)? )?(?:up|back|backward|backwards)(?: (?:a|one) page| up| a bit)?$|"
     r"^(?:previous|the previous) (?:page|ones|bunch|set|screen)$|^go back up$|^previous$|^back up$|"
     r"^(?:go )?back a page$")
-_TOP = re.compile(r"^(?:go |scroll |jump |back |take me )?(?:to )?the (?:top|start|beginning|first page)"
+_TOP = re.compile(r"^(?:scroll|go|move|jump)(?: it| this)? all the way (?:up|to the top|back up)$|"
+                  r"^(?:go |scroll |jump |back |take me )?(?:to )?the (?:top|start|beginning|first page)"
                   r"(?: of the list)?$|^top$|^back to the top$|^first page$|^start of the list$")
 _BOTTOM = re.compile(r"^(?:go |scroll |jump |take me )?(?:to )?the (?:bottom|end|last page)(?: of the list)?$|"
+                     r"^(?:scroll|go|move|jump)(?: it| this)? all the way (?:down|to the bottom|to the end)$|"  # re-check 2026-12-15
                      r"^(?:bottom|last page|end of the list)$")
 _ON_SCREEN = (r"weather|forecast|weather station|weather radar|rain radar|radar map|weather map|rain map|radar|doppler|map|"
               r"night sky|sky|moon phase|moon|space station|station|events|planets|stars")
@@ -491,7 +494,7 @@ _CLOSE = re.compile(
 # "play number 3", "number three", "the third one", "I'll take 5", "let's do 2", "go with four", and a plain "three"
 _PLAY_NUMBER = re.compile(
     r"^(?:(?:play|watch|start|open|pick|choose|select|put on|launch|load|show me|go with|do|give me|try|"
-    r"take|have|ill take|i will take|ill have|i want|how about|what about)(?: the one)?(?: (?:number|no))? |number |no )?"
+    r"take|have|ill take|i will take|ill have|i want|how about|what about)(?: the one)?(?: (?:number|no|item))? |number |no |item )?"
     r"(?:the )?(?P<n>.+?)(?: please)?$")
 
 

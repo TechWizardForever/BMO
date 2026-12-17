@@ -49,7 +49,23 @@ class AutostartManager:
             f"{env_line}"
             "Restart=always\n"
             "RestartSec=3\n"
+            # Only the Supervisor gets the stop signal; it stops BMO and the brain's engine itself, saving the brain's
+            # reading first (hunt 2026-12-16: all at once, the save found the engine gone, and twice Python aborted).
+            "KillMode=mixed\n"
         )
+
+    def refresh_unit(self) -> bool:
+        """An installed unit from before KillMode=mixed gets it (read at the next stop). Not while testing with a
+        scratch data folder. True when it changed."""
+        if os.environ.get("BEMO_DATA_DIR") or not self.unit_path.is_file():
+            return False
+        text = self.unit_path.read_text(encoding="utf-8")
+        if "KillMode=" in text or "[Service]\n" not in text:
+            return False
+        self.unit_path.write_text(text.replace("[Service]\n", "[Service]\nKillMode=mixed\n", 1), encoding="utf-8")
+        subprocess.run(["systemctl", "--user", "daemon-reload"], text=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=False)
+        return True
 
     @staticmethod
     def _desktop_quote(path: Path) -> str:

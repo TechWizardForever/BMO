@@ -37,9 +37,31 @@ def complete_sentences(text: str) -> tuple[list[str], str]:
     return output, remaining
 
 
+# Emoji, with their skin tones, joiners and variation selectors; not °, ©, ™, arrows or maths signs.
+_EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u231A\u231B\u23E9-\u23FA\uFE0E\uFE0F\u200D\u20E3]+")
+
+
+def strip_emoji(text: str) -> str:
+    """The text with no emoji (owner 2026-12-14: "There should never be emojis at all"). A space left doubled by one
+    taken out of a sentence is closed up."""
+    cleaned = _EMOJI.sub("", str(text or ""))
+    return re.sub(r"(?<=\S) {2,}(?=\S)", " ", cleaned) if cleaned != text else cleaned
+
+
+def _without_trailing_symbols(text: str) -> str:
+    """The text without emoji and other symbols at its very end ("Good night. 🌙✨"), which aren't words."""
+    import unicodedata
+    end = len(text)
+    while end and (text[end - 1] in " *\n\t\u200d" or unicodedata.category(text[end - 1]) in ("So", "Sk", "Mn", "Cf", "Cs")):
+        end -= 1
+    return text[:end]
+
+
 def ends_in_sentence(text: str) -> bool:
-    # Ignore trailing Markdown emphasis markers but not arbitrary stage actions.
-    return bool(_COMPLETE.search(str(text or "").rstrip(' *\n\t')))
+    # Ignore trailing Markdown emphasis markers but not arbitrary stage actions. Emoji after the stop don't make it
+    # unfinished: Main ended answers "...notices. 💬✨", was told to finish the sentence, made up a new tail each time
+    # and finally said "Sorry, I couldn't finish that last thought" (live 2026-12-14).
+    return bool(_COMPLETE.search(_without_trailing_symbols(str(text or ""))))
 
 
 def completed_prefix(text: str) -> str:

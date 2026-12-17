@@ -457,6 +457,15 @@ def _status_line(renderer, screen, mode, rect, small_font, now):
     px = max(1, round(h * 0.004))
     middle = top + hop + body_h // 2
     meter_right = rect.right - 4 - 14 * px - max(8, h // 80)
+    tokens = mode.get("tokens")
+    if tokens:  # the live token readout (2026-12-15): working chat out of its room, and this reply so far
+        part = f"{tokens['chat']:,} / {tokens['space']:,} tokens"
+        if tokens.get("reply") is not None:
+            part += f"  reply {'~' if tokens.get('estimated') else ''}{tokens['reply']:,}"
+        level = tokens["chat"] / max(1, tokens["space"])
+        readout = small_font.render(part, True, AMBER if level >= 0.8 else DIM)
+        screen.blit(readout, readout.get_rect(midright=(meter_right, middle)))
+        meter_right -= readout.get_width() + max(8, h // 80)
     full = mode.get("chat_full")
     if full is not None:  # how full the chat is; auto-compact tidies it up at 70% (2026-12-09)
         meter = small_font.render(f"chat {int(full)}%", True, AMBER if full >= 70 else DIM)

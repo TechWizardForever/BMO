@@ -31,27 +31,29 @@ class HeavyCoding(unittest.TestCase):
     @unittest.skipUnless(HEAVY, "Heavy Coding GGUF unavailable")
     def test_room_and_a_whole_answer_always_fits(self):
         heavy, fast = config.MODEL_PROFILES["heavy-coding"], config.MODEL_PROFILES["coding"]
-        self.assertEqual((heavy["num_ctx"], heavy["num_predict"], heavy["reply_reserve"]), (66000, 35280, 35280))
+        self.assertEqual((heavy["num_ctx"], heavy["num_predict"], heavy["reply_reserve"]), (92160, 32768, 32768))
         self.assertEqual(heavy["temperature"], 0.6)  # 0 can loop while thinking
         self.assertEqual(fast["reply_reserve"], fast["num_predict"])
         spec = config.ENGINE_MODELS[heavy["model"]]
-        self.assertEqual((spec["ctx"], spec["max_ctx"]), (66000, 66000))
+        self.assertEqual((spec["ctx"], spec["max_ctx"]), (92160, 92160))
         self.assertEqual(spec["min_available_gib"], 22.0)
         # The compaction point stays fixed. The engine honors the request to tidy without thinking.
-        self.assertEqual(config.compact_tokens_for("heavy-coding"), 30720)
+        self.assertEqual(config.compact_tokens_for("heavy-coding"), 45000)
         self.assertTrue(heavy["tidy_without_thinking"])
-        self.assertNotIn("request", spec)
+        # His thinking goes back with each step and stays in the prompt (2026-12-15); a tidy-up still turns it off.
+        self.assertTrue(spec["keep_thinking"])
+        self.assertEqual(spec["request"], {"chat_template_kwargs": {"preserve_thinking": True}})
         from systems.engine import to_openai_body
         self.assertEqual(to_openai_body({"messages": [], "think": False}, {}, spec.get("request"))
-                         ["chat_template_kwargs"], {"enable_thinking": False})
+                         ["chat_template_kwargs"], {"enable_thinking": False, "preserve_thinking": True})
 
     def test_fast_coding_keeps_its_proportional_budgets(self):
         if not config.ENGINE_READY:
             self.skipTest("no engine on this computer")
         fast = config.MODEL_PROFILES["coding"]
         room = fast["num_ctx"]
-        self.assertEqual(fast["num_predict"], room * 2 // 3)
-        self.assertEqual(fast["reply_reserve"], room * 2 // 3)
+        self.assertEqual(fast["num_predict"], room // 3)  # a third to answer, two thirds to work in (2026-12-15)
+        self.assertEqual(fast["reply_reserve"], room // 3)
         self.assertEqual(config.compact_tokens_for("coding"), room // 4)
 
     def test_only_fast_coding_is_told_to_work_quickly(self):

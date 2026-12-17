@@ -2138,8 +2138,15 @@ class FaceRenderer:
                     from systems.music_screen import Notes
                     self._music_notes = Notes()
                 screen = self._app._screen
-                self._music_notes.update(dt, screen.get_width(), screen.get_height())
+                # The visualizer (2026-12-16, the owner's pick): the notes bounce on top of its bars, never across them.
+                if getattr(self, "_music_bars", None) is None:
+                    from systems.music_bars import Bars
+                    self._music_bars = Bars()
+                floor = self._music_bars.ceiling(screen.get_width(), screen.get_height())
+                self._music_notes.update(dt, screen.get_width(), screen.get_height(), floor)
                 self._music_notes.draw(screen)
+                self._music_bars.update(dt)
+                self._music_bars.draw(screen)
         elif idle_due:
             self._reset_crt_static_refresh(now)
             self._render_idle_backend(dt, now)

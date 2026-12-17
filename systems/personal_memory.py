@@ -26,6 +26,9 @@ _REMEMBER = re.compile(r"^(?:(?:please|can you|could you|hey|ok|okay|and) )*(?:r
 # Whole words: "remember Howard likes tea" and "remember whatever I said" are notes.
 _NOT_A_NOTE = re.compile(r"^(?:(?:for (?:this|the) project|the weather|what|when|where|who|how|why|if|me|this|to remind)\b|"
                          r"(?:that|it)\b$)", re.I)
+# A question about the past, not a note (hunt 2026-12-16: "remember that time we went to the beach?" was saved).
+_REMINISCING = re.compile(r"^(?:(?:please|can you|could you|hey|ok|okay|and|do you|you) )*remember (?:that )?"
+                          r"(?:time|day|night|week|year|summer|trip|one time|movie|song|game|place|guy|girl|show)\b", re.I)
 _RECALL = re.compile(r"^(?:(?:please|can you|could you|hey|ok|okay) )*(?:what do you (?:remember|know) about me|"
                      r"what have i (?:told|asked) you to remember|what did i (?:tell|ask) you to remember|"
                      r"read (?:me )?my notes|my notes|what do you remember)$", re.I)
@@ -40,7 +43,12 @@ _SET_NAME = re.compile(r"^(?:(?:please|hey|ok|okay|and|well|so|oh) )*(?:remember
 _NOT_A_NAME = {"not", "what", "nothing", "none", "no", "a", "an", "the", "that", "this", "it", "is", "going", "gonna",
                "sorry", "by", "whatever", "later", "back", "tomorrow", "today", "tonight", "now", "again", "when", "if",
                "maybe", "sometime", "anything", "something", "please", "bmo", "bemo", "beemo", "and", "or", "too", "also",
-               "secret", "unknown", "private", "irrelevant", "important"}
+               "secret", "unknown", "private", "irrelevant", "important",
+               # "You can call me anytime", "I go by bus" (hunt 2026-12-16: the name became Anytime, and Bus)
+               "anytime", "any", "whenever", "soon", "sometimes", "later", "every", "daily", "here", "there", "home",
+               "work", "bus", "car", "train", "bike", "plane", "taxi", "uber", "lyft", "boat", "foot", "subway", "phone",
+               "text", "email", "mail", "myself", "yourself", "you", "me", "us", "them", "him", "her", "on", "at", "in",
+               "with", "for", "from", "about", "first", "last", "after", "before", "crazy", "old", "fashioned"}
 _ASK_NAME = re.compile(r"^(?:(?:please|hey|ok|okay|so|and) )*(?:whats my name(?: again)?|what is my name(?: again)?|"
                        r"do you (?:know|remember) my name|who am i|what do you call me|say my name|tell me my name|"
                        r"(?:can|could) you (?:say|tell me) my name)$")
@@ -106,7 +114,7 @@ def parse(request: str) -> dict | None:
         return {"action": "forget", "what": found.group("what")}
     found = _REMEMBER.match(text)
     if (found and not _NOT_A_NOTE.match(found.group("note")) and len(found.group("note").split()) >= 3
-            and not found.group("note").lower().startswith("to ")):
+            and not found.group("note").lower().startswith("to ") and not _REMINISCING.search(text)):
         return {"action": "add", "note": found.group("note")}
     return None
 

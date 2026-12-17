@@ -24,20 +24,20 @@ def mini(names):
 
 class SleepTests(unittest.TestCase):
     def test_the_sleep_check_ignores_a_full_stop(self):
-        self.assertIn('if normalized.strip(" .!?") in set(getattr(config, "VOICE_SLEEP_PHRASES"', SOURCE)
+        self.assertIn("if self._is_sleep_command(normalized):", SOURCE)
         for heard in ("go to sleep.", "go to sleep!", "go back to sleep."):
             normalized = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9.\- ]+", " ", heard.lower())).strip()
             self.assertIn(normalized.strip(" .!?"), set(config.VOICE_SLEEP_PHRASES), heard)
 
     def test_sleep_means_standby(self):
         # 2026-10-20: sends BMO back to standby, after saying so.
-        branch = SOURCE[SOURCE.index('in set(getattr(config, "VOICE_SLEEP_PHRASES"'):]
+        branch = SOURCE[SOURCE.index("if self._is_sleep_command(normalized):"):]
         branch = branch[:branch.index("return True")]
         self.assertLess(branch.index("self.speak(config.VOICE_SLEEP_ACKNOWLEDGEMENT)"),
                         branch.index("self.supervisor.stop_bemo()"))
 
     def test_a_sentence_that_differs_only_by_punctuation_gets_the_second_try(self):
-        m = mini({"_handle_local_command", "_normalize_command_text"})
+        m = mini({"_handle_local_command", "_is_sleep_command", "_normalize_command_text"})
         tried = []
 
         def once(command):

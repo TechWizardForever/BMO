@@ -29,6 +29,11 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+# python-unittest with Python's own report of where every thread is, printed shortly before the check's time runs out
+# (2026-12-16): unittest prints nothing for a test that never finishes, so a silent hang showed only the dots before it.
+_UNITTEST_WITH_DUMP = ("import faulthandler, sys; faulthandler.dump_traceback_later(float(sys.argv.pop(1))); "
+                       "from unittest.main import main; main(module=None)")
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     """Written whole or not at all, like _atomic_write_text: a picture put back from a project's history."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -41,6 +46,42 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+_LIST_SKIP_DIRS = {"__pycache__", "dist", "build", ".pytest_cache", ".mypy_cache"}
+
+# The python-import check (2026-12-15): each of the project's modules imported inside the project, the way its own
+# code imports them, and each failure's last line said. Tests, build output and environments are left out.
+_IMPORT_CHECK = r"""
+import importlib, os, sys, traceback
+root = os.path.abspath(sys.argv[1])
+sys.path.insert(0, root)
+skip = {".git", "__pycache__", ".venv", "venv", "build", "dist", "node_modules", "tests", "test"}
+names = []
+for folder, dirs, files in os.walk(root):
+    dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+    rel = os.path.relpath(folder, root)
+    parts = [] if rel == "." else rel.split(os.sep)
+    if parts and not all(os.path.isfile(os.path.join(root, *parts[:i + 1], "__init__.py")) for i in range(len(parts))):
+        continue  # a plain folder, not a package: its files aren't importable by these names
+    for name in sorted(files):
+        # Never __main__.py (2026-12-16): importing it starts the app, and the check sat until its time ran out.
+        if name.endswith(".py") and not name.startswith(("test_", "setup")) and name != "__main__.py":
+            stem = name[:-3]
+            names.append(".".join(parts + ([] if stem == "__init__" else [stem])) or None)
+failed = 0
+for module in [n for n in names if n]:
+    try:
+        importlib.import_module(module)
+        print("ok      " + module, flush=True)
+    except BaseException as exc:
+        failed += 1
+        print("FAILED  " + module + ": " + "".join(traceback.format_exception_only(type(exc), exc)).strip()[-300:],
+              flush=True)  # out as it happens, so a hang shows which module
+print(f"{len([n for n in names if n]) - failed} imported, {failed} failed")
+sys.stdout.flush()
+os._exit(1 if failed else 0)
+"""
 
 
 def _atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
@@ -235,6 +276,11 @@ def _TKINTER_APP(text: str) -> bool:
                                                    text, re.M))
 
 
+def _QT_APP(text: str) -> bool:
+    """A PySide6 app: it imports PySide6 and starts its loop (2026-12-15). PyQt isn't installed, so it's left out."""
+    return bool(re.search(r"\.exec_?\(\)", text)) and bool(re.search(r"^\s*(?:import|from)\s+PySide6\b", text, re.M))
+
+
 class ProjectManager:
     def __init__(
         self,
@@ -258,6 +304,7 @@ class ProjectManager:
         self.data_root = Path(data_root).expanduser()
         self.projects_root = Path(projects_root).expanduser()
         self.written: list[str] = []  # project files BMO wrote since the work log last took them (systems/worklog.py)
+        self.cancel_check = None  # set by BMO: True when the owner stopped the turn, so a running check stops too
         self.state_path = self.data_root / "project_state.json"
         self.import_staging_root = self.data_root / "imports"
         self.projects_root.mkdir(parents=True, exist_ok=True)
@@ -496,7 +543,10 @@ class ProjectManager:
     def file_count(self, slug: str) -> int:
         count = 0
         for root, dirs, files in os.walk(self._workspace(slug)):
-            dirs[:] = [name for name in dirs if name not in (".git", "__pycache__")]  # Python's own copies aren't files
+            # Python's own copies aren't files, nor downloaded packages or build work (2026-12-15); dist/, the
+            # executable, is.
+            dirs[:] = [name for name in dirs if name not in (".git", "__pycache__") and (
+                name == "dist" or name not in self.BUILD_DIRS)]
             count += sum(name != ".git" and (Path(root) / name).is_file() for name in files)  # the owner counts (12-13)
         return count
 
@@ -1321,8 +1371,18 @@ class ProjectManager:
             return base.relative_to(workspace).as_posix()
         rows = []
         for root, dirs, files in os.walk(base):
-            dirs[:] = [d for d in dirs if d not in self.exclude_dirs]
+            # Without Python's caches and build output (2026-12-16: __pycache__/*.pyc, dist/ and build/ were listed among
+            # the code, noise a brain could read).
+            dirs[:] = [d for d in dirs if d not in self.exclude_dirs and d not in _LIST_SKIP_DIRS]
+            files = [f for f in files if not f.endswith((".pyc", ".pyo"))]
             root_path = Path(root)
+            if not files and not dirs and root_path != base:
+                # An empty folder shows too (live 2026-12-15: Heavy made server/, heard "[no files]", made it again
+                # and listed again, and BMO ended the job as stalled 4 minutes in).
+                try:
+                    rows.append(root_path.relative_to(workspace).as_posix() + "/ (empty folder)")
+                except ValueError:
+                    pass
             for filename in sorted(files):
                 path = root_path / filename
                 try:
@@ -1332,7 +1392,7 @@ class ProjectManager:
                 rows.append(rel)
                 if len(rows) >= max(1, int(max_items)):
                     return "\n".join(rows) + "\n[truncated]"
-        return "\n".join(rows) if rows else "[no files]"
+        return "\n".join(rows) if rows else "[no files or folders yet]"
 
     def read_workspace_file(self, relative_path: str, start_line: int = 1, end_line: int = 240, *,
                             max_chars=None, start_column: int = 1) -> str:
@@ -1419,26 +1479,154 @@ class ProjectManager:
         self._last_index_time[self._active_slug] = 0.0
         return f"deleted {relative} (kept in the project's history: say undo last BMO change to bring it back)"
 
+    _READ_NUMBER = re.compile(r"^(\d+)(?::\d+)?: ?")
+
+    @classmethod
+    def _without_read_numbers(cls, text: str):
+        """Text copied from read_workspace_file with its "12: " line numbers still on, without them; None when it isn't
+        that (every line numbered, one after another). Copied numbers were among the most common failed edits in a
+        published comparison of edit formats (2026-12-15)."""
+        lines = str(text).split("\n")
+        numbers = [cls._READ_NUMBER.match(line) for line in lines]
+        if not lines or not all(numbers):
+            return None
+        first = int(numbers[0].group(1))
+        if any(int(m.group(1)) != first + k for k, m in enumerate(numbers)):
+            return None
+        return "\n".join(line[m.end():] for line, m in zip(lines, numbers))
+
+    @staticmethod
+    def _numbered(lines: list[str], start: int, end: int) -> str:
+        start, end = max(1, start), min(len(lines), end)
+        return "\n".join(f"{i}: {lines[i - 1]}" for i in range(start, end + 1))
+
+    def _old_text_miss(self, text: str, old_text: str) -> str:
+        """Why old_text isn't in the file, with the file's real lines where it parts from them (2026-12-15: a bare "not
+        found" sent Heavy back to read the file and rewrite it whole, 15 minutes each time)."""
+        import difflib
+        lines = text.splitlines()
+        wanted = old_text.splitlines()
+        first = next((w for w in wanted if w.strip()), "")
+        if not lines or not first:
+            return "Exact old_text was not found; read that part of the file again and copy it exactly."
+        starts = [i for i, line in enumerate(lines) if line.strip() == first.strip()]
+        if starts:
+            best, at = -1, starts[0]
+            for i in starts:  # the start where most lines go on matching
+                k = 0
+                skip = wanted.index(first)
+                while (skip + k < len(wanted) and i + k < len(lines)
+                       and lines[i + k].rstrip() == wanted[skip + k].rstrip()):
+                    k += 1
+                if k > best:
+                    best, at = k, i
+            line_no = at + best + 1  # the file's first line that differs
+            if best == 0:
+                return (f"Exact old_text was not found: its first line is line {at + 1} of the file, but indented "
+                        "differently. The file has:\n" + self._numbered(lines, at, at + 4)
+                        + "\nNothing was changed. Copy the lines with their exact indentation, or use "
+                          "replace_project_lines with their numbers.")
+            if wanted.index(first) + best >= len(wanted):
+                return (f"Exact old_text was not found: it matches lines {at + 1}-{line_no - 1} except for spaces at the "
+                        "ends of lines. Nothing was changed. Copy those lines exactly, or use replace_project_lines "
+                        "with their numbers.")
+            mine = wanted[wanted.index(first) + best]
+            return (f"Exact old_text was not found. It matches the file from line {at + 1} to line {line_no - 1}, then "
+                    f"differs at line {line_no}. Your old_text has there: {mine.strip()[:160]!r}. The file has:\n"
+                    + self._numbered(lines, line_no - 2, line_no + 3)
+                    + "\nNothing was changed. Fix it with old_text copied from these lines, or use "
+                      "replace_project_lines with their numbers.")
+        close = difflib.get_close_matches(first.strip(), [line.strip() for line in lines], n=1, cutoff=0.6)
+        if close:
+            at = next(i for i, line in enumerate(lines) if line.strip() == close[0])
+            return ("Exact old_text was not found: its first line isn't in the file. The closest line is "
+                    f"{at + 1}:\n" + self._numbered(lines, at - 1, at + 4)
+                    + "\nNothing was changed. Read that part again, or use replace_project_lines with the line numbers.")
+        return ("Exact old_text was not found: its first line isn't anywhere in the file. Nothing was changed. Read the "
+                "part you want to change again before editing it.")
+
+    def replace_workspace_lines(self, relative_path: str, start_line: int, end_line: int, first_line: str,
+                                new_text: str) -> str:
+        """Lines start_line to end_line (as read_workspace_file numbers them) replaced with new_text, after checking
+        that start_line still says first_line (2026-12-15: Heavy retyped 15,000-21,000 characters of old code to
+        replace it, doubling the writing, and two of those edits failed to match)."""
+        path = self._safe_workspace_path(relative_path, must_exist=True, writing=True)
+        with path.open(encoding="utf-8", newline="") as handle:
+            text = handle.read()
+            mode = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
+        found_newline = re.search(r"\r\n|\r|\n", text)
+        newline = found_newline.group() if found_newline else "\n"
+        kept = text.splitlines(keepends=True)  # numbered as the read tool numbers them; every line keeps its own ending
+        lines = [line.rstrip("\r\n") for line in text.splitlines()]
+        start, end = int(start_line), int(end_line)
+        if not (1 <= start <= end <= len(lines)):
+            raise ValueError(f"Lines {start}-{end} aren't in {relative_path}, which has {len(lines)} lines. Nothing "
+                             "was changed.")
+        expected = str(first_line or "")
+        expected = (self._without_read_numbers(expected) or expected).split("\n")[0]
+        if lines[start - 1].strip() != expected.strip():
+            found = [i + 1 for i, line in enumerate(lines) if expected.strip() and line.strip() == expected.strip()]
+            where = f" That line is at {', '.join(map(str, found[:5]))} now." if found else ""
+            raise ValueError(f"Line {start} of {relative_path} isn't first_line, so nothing was changed.{where} "
+                             "The file has:\n" + self._numbered(lines, start - 2, start + 3))
+        replacement = self._without_read_numbers(new_text)
+        replacement = str(new_text) if replacement is None else replacement
+        new_lines = replacement.split("\n")
+        if replacement.endswith("\n"):
+            new_lines = new_lines[:-1]  # its last line break ends its last line; it doesn't add an empty one
+        if replacement == "":
+            new_lines = []  # nothing in their place: the lines are deleted
+        new_lines = [line.rstrip("\r") for line in new_lines]
+        ends_block = kept[end - 1][len(kept[end - 1].rstrip("\r\n")):]  # the replaced block's last line ending
+        block = "".join(line + newline for line in new_lines[:-1]) + (new_lines[-1] + ends_block if new_lines else "")
+        updated = "".join(kept[:start - 1]) + block + "".join(kept[end:])
+        if len(updated.encode("utf-8")) > self.max_file_bytes * 2:
+            raise ValueError("Refusing an unexpectedly large edited file")
+        _atomic_write_text(path, updated, mode=mode)
+        self._last_index_time[self._active_slug] = 0.0
+        self.written.append(path.relative_to(self._workspace(self._active_slug)).as_posix())
+        total = len(updated.splitlines())
+        moved = len(new_lines) - (end - start + 1)
+        if not new_lines:
+            return (f"replaced lines {start}-{end} of {relative_path} with nothing (deleted); the file has {total} lines. "
+                    f"Line numbers after them moved by {moved:+d}.")
+        after = updated.splitlines()
+        last = start + len(new_lines) - 1
+        shown = list(range(max(1, start - 1), min(total, last + 1) + 1))
+        if len(shown) > 14:  # a long block: its ends, so the numbers to edit next are there without reading it back
+            shown = shown[:6] + [None] + shown[-6:]
+        view = "\n".join("..." if i is None else f"{i}: {after[i - 1]}" for i in shown)
+        return (f"replaced lines {start}-{end} of {relative_path} with {len(new_lines)} line"
+                f"{'' if len(new_lines) == 1 else 's'} (now lines {start}-{last}); the file has {total} lines. Line "
+                f"numbers after them moved by {moved:+d}. Now:\n{view}")
+
     def replace_workspace_text(self, relative_path: str, old_text: str, new_text: str, count: int = 1) -> str:
         path = self._safe_workspace_path(relative_path, must_exist=True, writing=True)
         with path.open(encoding="utf-8", newline="") as handle:
             text = handle.read()
             mode = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
-
         newline_pattern = r"\r\n|\r|\n"
         logical_newline = r"(?:\r\n|\r(?!\n)|(?<!\r)\n)"
-        pattern = logical_newline.join(map(re.escape, re.split(newline_pattern, old_text)))
         first_newline = re.search(newline_pattern, text)
         default_newline = first_newline.group() if first_newline else "\n"
 
-        def replacement(match):
-            # The read tool presents logical lines. Keep their original endings during edits.
-            original_endings = iter(re.findall(newline_pattern, match.group()))
-            return re.sub(newline_pattern, lambda _: next(original_endings, default_newline), new_text)
+        def attempt(old, new):
+            pattern = logical_newline.join(map(re.escape, re.split(newline_pattern, old)))
 
-        updated, occurrences = re.subn(pattern, replacement, text, count=max(1, int(count)))
+            def replacement(match):
+                # The read tool presents logical lines. Keep their original endings during edits.
+                original_endings = iter(re.findall(newline_pattern, match.group()))
+                return re.sub(newline_pattern, lambda _: next(original_endings, default_newline), new)
+
+            return re.subn(pattern, replacement, text, count=max(1, int(count)))
+
+        updated, occurrences = attempt(old_text, new_text)
+        plain = self._without_read_numbers(old_text) if occurrences == 0 and old_text else None
+        if plain is not None:  # copied with the read's line numbers on: the same text without them (2026-12-15)
+            plain_new = self._without_read_numbers(new_text)
+            updated, occurrences = attempt(plain, new_text if plain_new is None else plain_new)
         if occurrences == 0:
-            raise ValueError("Exact old_text was not found; re-read the file before editing")
+            raise ValueError(self._old_text_miss(text, old_text if plain is None else plain))
         if len(updated.encode("utf-8")) > self.max_file_bytes * 2:
             raise ValueError("Refusing an unexpectedly large edited file")
         _atomic_write_text(path, updated, mode=mode)
@@ -1484,51 +1672,207 @@ class ProjectManager:
         text = "\n".join(sections) or "[no uncommitted diff]"
         return text[:max_chars] + ("\n[truncated]" if len(text) > max_chars else "")
 
-    def run_project_check(self, kind: str, timeout_seconds: int = 90, *, apps=None, path="", data=()) -> str:
+    def unittest_start_directory(self) -> str:
+        workspace = self.active_workspace
+        if not workspace:
+            return "."
+        for relative in reversed(self.written):
+            test = Path(relative)
+            if test.match("test_*.py") and (workspace / test).is_file():
+                return test.parent.as_posix()
+        if any((workspace / "tests").glob("test_*.py")):
+            return "tests"
+        if any(workspace.glob("test_*.py")):
+            return "."
+        for candidate in workspace.glob("*/tests"):
+            if not candidate.is_symlink() and any(candidate.glob("test_*.py")):
+                return candidate.relative_to(workspace).as_posix()
+        return "."
+
+    @staticmethod
+    def _dump_at(timeout_seconds) -> float:
+        """When a test run prints where it is: a little before its time runs out."""
+        seconds = float(timeout_seconds)
+        return max(1.0, seconds - max(2.0, seconds * 0.05))
+
+    def run_project_check(self, kind: str, timeout_seconds: int = 90, *, apps=None, path="", data=(), pattern="",
+                          name="") -> str:
         """Run one of a small fixed set of local project checks, never arbitrary shell."""
         slug = self._active_slug
         if not slug:
             return "No active project."
         normalized = re.sub(r"[^a-z0-9]+", "-", kind.strip().lower()).strip("-")
+        cwd = self._workspace(slug)
+        options = {}
         commands = {
             "python-compile": [sys.executable, "-m", "compileall", "-q", "."],
             "pytest": [sys.executable, "-m", "pytest", "-q"],
-            "npm-test": ["npm", "test", "--", "--runInBand"],
+            "npm-test": ["npm", "test"],
             "cargo-test": ["cargo", "test", "--quiet"],
             "go-test": ["go", "test", "./..."],
         }
+        if normalized == "pytest":  # where a hung test is, as for python-unittest (2026-12-16)
+            commands[normalized] = commands[normalized] + ["-o", f"faulthandler_timeout={int(self._dump_at(timeout_seconds))}"]
+        if normalized == "npm-test":
+            # --runInBand is Jest's alone: node --test, Mocha and Vitest stop at it (2026-12-15).
+            package = self._read_package_json(cwd)
+            if "jest" in str(((package or {}).get("scripts") or {}).get("test", "")):
+                commands[normalized] = ["npm", "test", "--", "--runInBand"]
+            if shutil.which("npm") and package and self._node_packages_needed(cwd, package):
+                installed = self._npm_install(cwd, max(300, int(timeout_seconds)))
+                if installed:
+                    return installed
+        if normalized == "cargo-test":
+            # The newest Rust installed (2026-12-15): Mint's plain rustc is 1.75, older than many libraries need.
+            newest = self._newest_rust_bin()
+            if newest:
+                options["env"] = dict(os.environ, PATH=os.pathsep.join((str(newest), os.environ.get("PATH", ""))))
+                commands[normalized] = [str(newest / "cargo"), "test", "--quiet"]
+        if normalized == "java-test":
+            return self._java_test(cwd, timeout_seconds)
         if normalized == "python-unittest":
-            workspace = self._workspace(slug)
-            start = "tests" if (workspace / "tests").is_dir() else "."
-            commands[normalized] = [sys.executable, "-m", "unittest", "discover", "-s", start]
+            start = Path(self.unittest_start_directory())
+            if start.parent != Path("."):
+                options["env"] = dict(os.environ, PYTHONPATH=os.pathsep.join(
+                    value for value in (str(cwd), os.environ.get("PYTHONPATH")) if value
+                ))
+                cwd = cwd / start.parent
+            commands[normalized] = [sys.executable, "-c", _UNITTEST_WITH_DUMP, f"{self._dump_at(timeout_seconds):.1f}",
+                                    "discover", "-s", start.name or "."]
+            one = Path(str(pattern or "")).name
+            if one and re.fullmatch(r"[A-Za-z0-9_.*-]+\.py", one):  # one test file, not the whole suite (2026-12-15)
+                commands[normalized] += ["-p", one]
+        if normalized == "python-import":
+            # Each of the project's own modules imported inside the project (2026-12-15: "python3 -c 'import
+            # draw_chat.client'" runs outside it, isolated, so his own modules could never import).
+            commands[normalized] = [sys.executable, "-c", _IMPORT_CHECK, str(cwd)]
+            options["env"] = dict(os.environ, QT_QPA_PLATFORM="offscreen", PYTHONPATH=str(cwd))
+        if normalized == "python-libraries":
+            commands[normalized] = [sys.executable, "-m", "pip", "list", "--format=freeze", "--disable-pip-version-check"]
         if normalized == "python-gui-smoke":
             return self._gui_smoke(slug, timeout_seconds, apps=apps)
         if normalized == "python-package":
-            return self._package_python_script(path, timeout_seconds, data)
+            return self._package_python_script(path, timeout_seconds, data, name=name)
         command = commands.get(normalized)
         if command is None:
-            return ("Unsupported check. Use python-compile, python-unittest, python-gui-smoke, python-package, pytest, "
-                    "npm-test, cargo-test, or go-test.")
+            return ("Unsupported check. Use python-compile, python-unittest, python-import, python-libraries, "
+                    "python-gui-smoke, python-package, pytest, npm-test, cargo-test, go-test, or java-test.")
         if shutil.which(command[0]) is None and command[0] != sys.executable:
             return f"{command[0]} is not installed."
-        try:
-            result = subprocess.run(
-                command,
-                cwd=self._workspace(slug),
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=max(5, int(timeout_seconds)),
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return f"Check timed out after {timeout_seconds} seconds."
+        if normalized in {"python-unittest", "pytest", "python-import"}:
+            # On a hidden screen (2026-12-16): tests and imports that build Tkinter or Qt windows opened them over BMO's
+            # face, and could take the keyboard from his typing box.
+            options["env"] = dict(options.get("env") or os.environ, QT_QPA_PLATFORM="offscreen")
+            if shutil.which("xvfb-run"):
+                command = ["xvfb-run", "-a", *command]
+        # In its own process group (2026-12-15): on a timeout everything it started stops too, so a relay a test
+        # started doesn't keep its port for the next run, and what it printed so far says where it hung.
+        output, returncode, timed_out = self._run_in_group(command, cwd, options.get("env"), max(5, int(timeout_seconds)),
+                                                           cancel=self.cancel_check)
+        if returncode is None and not timed_out:
+            return "Stopped: the owner stopped the turn, so the check was stopped too."
+        if timed_out:
+            tail = output[-3000:]
+            return (f"Check timed out after {timeout_seconds} seconds; everything it started was stopped. "
+                    + (f"Its output until then:\n{tail}" if tail else "It printed nothing before then."))
+        result = subprocess.CompletedProcess(command, returncode, output)
         output = result.stdout.strip()
         if normalized == "python-unittest" and result.returncode in (0, 5) and re.search(r"(?m)^Ran 0 tests?\b", output):
             return "Not run: unittest discovery found no tests."
         if len(output) > 10000:
             output = output[-10000:] + "\n[output truncated to final 10000 characters]"
         return f"exit={result.returncode}\n{output or '[no output]'}"
+
+    @staticmethod
+    def _read_package_json(cwd: Path) -> dict | None:
+        try:
+            data = json.loads((cwd / "package.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _node_packages_needed(cwd: Path, package: dict) -> bool:
+        """The project names packages and node_modules is missing or older than its package files."""
+        if not (package.get("dependencies") or package.get("devDependencies")):
+            return False
+        modules = cwd / "node_modules"
+        if not modules.is_dir():
+            return True
+        newest = max((cwd / name).stat().st_mtime for name in ("package.json", "package-lock.json")
+                     if (cwd / name).exists())
+        return newest > modules.stat().st_mtime
+
+    @staticmethod
+    def _npm_install(cwd: Path, timeout_seconds: int) -> str:
+        """Its packages, for npm test (2026-12-15: Jest itself is one, and nothing installed them). No install scripts:
+        a package's own programs never run here. '' when it worked."""
+        try:
+            result = subprocess.run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=cwd,
+                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    timeout=timeout_seconds, check=False)
+        except subprocess.TimeoutExpired:
+            return f"Installing the project's npm packages timed out after {timeout_seconds} seconds."
+        if result.returncode != 0:
+            return f"exit={result.returncode}\nInstalling the project's npm packages failed:\n{result.stdout.strip()[-4000:]}"
+        (cwd / "node_modules").touch(exist_ok=True)
+        return ""
+
+    @staticmethod
+    def _newest_rust_bin(root: Path = Path("/usr/lib")) -> Path | None:
+        """Ubuntu's versioned Rust (rustc-1.97, cargo-1.97) lives in /usr/lib/rust-1.97/bin."""
+        found = []
+        for folder in root.glob("rust-1.*"):
+            match = re.fullmatch(r"rust-1\.(\d+)", folder.name)
+            if match and (folder / "bin" / "cargo").exists() and (folder / "bin" / "rustc").exists():
+                found.append((int(match.group(1)), folder / "bin"))
+        return max(found)[1] if found else None
+
+    def _java_test(self, cwd: Path, timeout_seconds: int) -> str:
+        """A Maven project's own tests; otherwise every .java file compiled, then each class named ...Test or
+        ...Tests run (its main method, assertions on). 2026-12-15: Java was installed but no check ran it."""
+        import tempfile
+        timeout = max(5, int(timeout_seconds))
+        if (cwd / "pom.xml").exists() and shutil.which("mvn"):
+            command, run_cwd, env = ["mvn", "-q", "-B", "test"], cwd, None
+        else:
+            if shutil.which("javac") is None:
+                return "javac is not installed."
+            sources = sorted(str(p.relative_to(cwd)) for p in cwd.rglob("*.java")
+                             if not set(p.relative_to(cwd).parts[:-1]) & (set(self.BUILD_DIRS) | {".git"}))
+            if not sources:
+                return "Not run: no .java files in the project."
+            with tempfile.TemporaryDirectory(prefix="bemo-java-") as out:
+                try:
+                    built = subprocess.run(["javac", "-d", out, *sources], cwd=cwd, text=True, stdout=subprocess.PIPE,
+                                           stderr=subprocess.STDOUT, timeout=timeout, check=False)
+                except subprocess.TimeoutExpired:
+                    return f"Check timed out after {timeout_seconds} seconds."
+                if built.returncode != 0:
+                    return f"exit={built.returncode}\nCompiling failed:\n{built.stdout.strip()[-8000:]}"
+                tests = sorted(".".join(p.relative_to(out).with_suffix("").parts) for p in Path(out).rglob("*.class")
+                               if "$" not in p.name and p.stem.endswith(("Test", "Tests")))
+                if not tests:
+                    return "exit=0\nCompiled all .java files. Not run: no class named ...Test or ...Tests."
+                lines, worst = [], 0
+                for name in tests:
+                    try:
+                        ran = subprocess.run(["java", "-ea", "-cp", out, name], cwd=cwd, text=True,
+                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
+                                             check=False)
+                    except subprocess.TimeoutExpired:
+                        lines.append(f"{name}: timed out after {timeout_seconds} seconds.")
+                        worst = max(worst, 1)
+                        continue
+                    worst = max(worst, ran.returncode)
+                    lines.append(f"{name}: exit={ran.returncode}\n{ran.stdout.strip()[-3000:] or '[no output]'}")
+                return f"exit={worst}\n" + "\n".join(lines)
+        try:
+            result = subprocess.run(command, cwd=run_cwd, env=env, text=True, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            return f"Check timed out after {timeout_seconds} seconds."
+        return f"exit={result.returncode}\n{result.stdout.strip()[-10000:] or '[no output]'}"
 
     @staticmethod
     def _python_resource_literals(source: Path) -> set[str]:
@@ -1580,7 +1924,7 @@ class ProjectManager:
                     resources.add(path)
         return sorted(resources)
 
-    def _package_python_script(self, path: str, timeout_seconds: int, data=()) -> str:
+    def _package_python_script(self, path: str, timeout_seconds: int, data=(), *, name: str = "") -> str:
         """Publish the compiled executable only after PyInstaller succeeds."""
         from importlib.util import find_spec
         from tempfile import TemporaryDirectory
@@ -1593,35 +1937,49 @@ class ProjectManager:
             return "Not run: PyInstaller is missing from BMO's Python environment."
 
         resources = self._python_package_data(source, data)
-        dist = self._safe_workspace_path(str(source.parent / "dist"), writing=True)
+        # The project's own dist folder, whatever folder the entry point is in (2026-12-16: draw_chat/client/main.py
+        # built into draw_chat/client/dist while BMO said "the project's dist folder").
+        dist = self._safe_workspace_path("dist", writing=True)
         dist.mkdir(exist_ok=True)
-        name = source.stem.replace("_", "-")
+        # The name asked for, else the entry point's (2026-12-15: main.py built an app called "main").
+        asked = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(name or "").strip()).strip("-.")
+        name = asked or source.stem.replace("_", "-")
+        root = self._workspace(self._active_slug)
         with TemporaryDirectory(prefix=".bmo-package-", dir=dist) as temporary:
             stage = Path(temporary)
+            # The project's top folder and the entry point's own on PyInstaller's path (2026-12-15): "from
+            # draw_chat.client import main" in draw_chat/main.py found nothing from the entry point's folder alone.
             command = [sys.executable, "-I", "-m", "PyInstaller", "--onefile", f"--name={name}",
                        "--distpath", str(stage / "dist"), "--workpath", str(stage / "build"),
-                       "--specpath", str(stage)]
+                       "--specpath", str(stage), "--paths", str(root), "--paths", str(source.parent)]
             for resource in resources:
                 parent = resource.relative_to(source.parent).parent
                 command.extend(["--add-data", f"{resource}:{parent.as_posix()}"])
             command.append(str(source))
-            output, code = self._run_gui_smoke_program(command, source.parent, None, timeout_seconds)
+            output, code = self._run_gui_smoke_program(command, source.parent, None, timeout_seconds,
+                                                       cancel=self.cancel_check)
             if code:
                 return f"exit={code}\nPyInstaller build failed.\n{output[-4000:]}"
             executable = stage / "dist" / name
             if not executable.is_file() or not os.access(executable, os.X_OK):
                 return "exit=1\nPyInstaller did not produce a runnable file."
+            started = self._launch_check(executable, window=bool(self.gui_smoke_apps(self._active_slug)))
+            if started.startswith("Stopped:"):
+                return f"exit=1\n{started}"
+            if started:
+                return f"exit=1\nThe executable was built but crashed as it started:\n{started}"
+            # A rebuild replaces the last build (run 3, 2026-12-15: it left entry-point_2 beside the older entry-point the
+            # README named). Replaced in one step, so a running copy keeps working until it's closed.
             destination = dist / name
-            while True:
-                try:
-                    os.link(executable, destination)
-                    break
-                except FileExistsError:
-                    destination = Path(alternative_name(str(dist / name), os.path.lexists))
-        return f"exit=0\nExecutable built at {destination}"
+            staged = dist / f".{name}.new"
+            if staged.exists():
+                staged.unlink()
+            shutil.copy2(executable, staged)
+            os.replace(staged, destination)
+        return f"exit=0\nExecutable built at {destination}. It started on a hidden screen and kept running for 10 seconds."
 
     def gui_smoke_apps(self, slug, candidates=None, *, limit=3):
-        """Return up to three Tkinter entry points, newest first, with their modification times."""
+        """Return up to three Tkinter or Qt entry points, newest first, with their modification times."""
         workspace = self._workspace(slug)
         paths = self._iter_all_project_files(slug) if candidates is None else (workspace / rel for rel in candidates)
         found = {}
@@ -1630,68 +1988,195 @@ class ProjectManager:
                 rel = path.relative_to(workspace)
                 if (path.suffix == ".py" and ".git" not in rel.parts and path.is_file()
                         and not path.is_symlink() and path.resolve().is_relative_to(workspace.resolve())
-                        and _TKINTER_APP(path.read_text(encoding="utf-8", errors="replace"))):
+                        and self._window_app(path.read_text(encoding="utf-8", errors="replace"))):
                     found[rel.as_posix()] = path.stat().st_mtime_ns
             except (OSError, ValueError, RuntimeError):
                 continue
         return dict(sorted(found.items(), key=lambda item: (-item[1], item[0]))[:limit])
+
+    _MAIN_GUARD = re.compile(r"""^\s*if\s+__name__\s*==\s*['"]__main__['"]\s*:""", re.M)
+
+    def _app_entry(self, workspace: Path, program: str) -> str:
+        """The file that starts an app: the app file itself when it has an if __name__ == "__main__" block, else the
+        newest project file with one that imports it (2026-12-16: the check ran draw_chat/client/ui.py, which holds the
+        window's mainloop but is started by main.py, and said a working app opened no window)."""
+        path = workspace / program
+        try:
+            if self._MAIN_GUARD.search(path.read_text(encoding="utf-8", errors="replace")):
+                return program
+        except OSError:
+            return program
+        rel = Path(program)
+        package, top = [], path.parent
+        while (top / "__init__.py").is_file() and top != workspace:
+            package.insert(0, top.name)
+            top = top.parent
+        dotted = ".".join(package + [rel.stem])
+        parent = ".".join(package)
+        stem = re.escape(rel.stem)
+        patterns = [rf"^\s*import\s+{re.escape(dotted)}\b", rf"^\s*from\s+{re.escape(dotted)}\s+import\b",
+                    rf"^\s*from\s+\.{stem}\s+import\b", rf"^\s*from\s+\.\s+import\s+[^\n]*\b{stem}\b"]
+        if parent:
+            patterns.append(rf"^\s*from\s+{re.escape(parent)}\s+import\s+[^\n]*\b{stem}\b")
+        imports = re.compile("|".join(patterns), re.M)
+        same_folder = re.compile(rf"^\s*(?:import\s+{stem}\b|from\s+{stem}\s+import\b)", re.M)
+        best = None
+        for candidate in workspace.rglob("*.py"):
+            parts = candidate.relative_to(workspace).parts
+            if candidate == path or any(p in {".git", "__pycache__", ".venv", "venv", "tests", "test", "dist", "build"}
+                                        or p.startswith(".") for p in parts[:-1]):
+                continue
+            try:
+                text = candidate.read_text(encoding="utf-8", errors="replace")
+                stamp = candidate.stat().st_mtime_ns
+            except OSError:
+                continue
+            if self._MAIN_GUARD.search(text) and (imports.search(text) or (
+                    candidate.parent == path.parent and same_folder.search(text))):
+                if best is None or stamp > best[0]:
+                    best = (stamp, candidate.relative_to(workspace).as_posix())
+        return best[1] if best else program
+
+    @staticmethod
+    def _window_app(text: str) -> bool:
+        return _TKINTER_APP(text) or _QT_APP(text)
 
     def _gui_smoke(self, slug: str, timeout_seconds: int = 90, *, apps=None) -> str:
         """The project's Tkinter apps started on a hidden screen, each button pressed once (systems/gui_smoke.py), on
         a copy of the project with its own home folder, so nothing the app saves touches the project (2026-12-13: a
         compile-only check passed an app whose Add button crashed on every computer)."""
         import tempfile
-        missing = [tool for tool in ("xvfb-run",) if shutil.which(tool) is None]
-        has_tk = subprocess.run([sys.executable, "-c", "import tkinter"], capture_output=True, check=False).returncode == 0
-        if missing or not has_tk:
-            return ("Not run: the hidden screen needs xvfb and Python's Tkinter. "
-                    "Install them with: sudo apt install xvfb python3-tk")
         workspace = self._workspace(slug)
         programs = self.gui_smoke_apps(slug, apps)
+        qt = {p for p in programs if _QT_APP((workspace / p).read_text(encoding="utf-8", errors="replace"))}
+        if not programs or set(programs) - qt:  # Qt runs off-screen and needs neither
+            missing = [tool for tool in ("xvfb-run",) if shutil.which(tool) is None]
+            has_tk = subprocess.run([sys.executable, "-c", "import tkinter"], capture_output=True,
+                                    check=False).returncode == 0
+            if missing or not has_tk:
+                return ("Not run: the hidden screen needs xvfb and Python's Tkinter. "
+                        "Install them with: sudo apt install xvfb python3-tk")
         if not programs:
-            return "Not run: no Tkinter app (a .py file with mainloop) in the project."
-        smoke = Path(__file__).resolve().with_name("gui_smoke.py")
+            return "Not run: no Tkinter or Qt app (a .py file with mainloop or exec) in the project."
         lines, worst = [], 0
         with tempfile.TemporaryDirectory(prefix="bemo-smoke-") as scratch:
             copy = Path(scratch) / "project"
             # Not its virtual environments, packages or caches (2026-12-13: the whole project was copied each time).
             shutil.copytree(workspace, copy, symlinks=True, ignore=shutil.ignore_patterns(
-                ".git", "__pycache__", ".venv", "venv", "node_modules", ".tox", ".mypy_cache", ".pytest_cache"))
-            env = {**os.environ, "HOME": scratch, "XDG_CONFIG_HOME": scratch, "XDG_DATA_HOME": scratch, "TMPDIR": scratch}
+                ".git", "__pycache__", ".venv", "venv", "node_modules", ".tox", ".mypy_cache", ".pytest_cache", "target", ".pio",
+                "dist", "build"))  # built executables too (2026-12-16: over 100 MB with PySide6, copied each run)
+            env = {**os.environ, "HOME": scratch, "XDG_CONFIG_HOME": scratch, "XDG_DATA_HOME": scratch, "TMPDIR": scratch,
+                   # The project's top folder importable, as the app's own "from draw_chat.client import ..." needs
+                   # (2026-12-15); an app file inside a package is run as that package's module (gui_smoke.py).
+                   "PYTHONPATH": os.pathsep.join(v for v in (str(copy), os.environ.get("PYTHONPATH")) if v)}
             for program in programs:
                 relative = Path(program)
                 if (copy / relative).is_symlink() or not (copy / relative).resolve().is_relative_to(copy.resolve()):
                     worst = max(worst, 2)
                     lines.append(f"{relative}: skipped a changed entry point.")
                     continue
-                command = ["xvfb-run", "-a", sys.executable, str(smoke), str(copy / relative)]
-                output, code = self._run_gui_smoke_program(command, copy / relative.parent, env, timeout_seconds)
+                entry = Path(self._app_entry(workspace, program))
+                started_from = f"(Started from {entry.as_posix()}, which starts it.)\n" if entry != relative else ""
+                if program in qt:
+                    command = [sys.executable, str(Path(__file__).resolve().with_name("gui_smoke_qt.py")),
+                               str(copy / entry)]
+                else:
+                    command = ["xvfb-run", "-a", sys.executable, str(Path(__file__).resolve().with_name("gui_smoke.py")),
+                               str(copy / entry)]
+                output, code = self._run_gui_smoke_program(command, copy / entry.parent, env, timeout_seconds,
+                                                           cancel=self.cancel_check)
                 worst = max(worst, 1 if code < 0 else code)
-                lines.append(f"{relative}:\n{output[-4000:] or '[no output]'}")
+                lines.append(f"{relative}:\n{started_from}{output[-4000:] or '[no output]'}")
         return f"exit={worst}\n" + "\n\n".join(lines)
 
+    def _launch_check(self, executable: Path, seconds: float = 10.0, *, window: bool = True) -> str:
+        """The built executable started on a hidden screen for a few seconds (2026-12-15: a build that couldn't import
+        its own package was reported built). '' when it's still running then or ended cleanly; else what it printed.
+        A program without a window is asked for its --help, and fails only on a Python error (2026-12-16: one that needs
+        arguments, or input, would have been called crashed)."""
+        import tempfile
+        scratch = tempfile.mkdtemp(prefix="bmo-launch-")
+        env = {**os.environ, "HOME": scratch, "XDG_CONFIG_HOME": scratch, "QT_QPA_PLATFORM": "offscreen"}
+        command = [str(executable)] if window else [str(executable), "--help"]
+        if shutil.which("xvfb-run"):
+            command = ["xvfb-run", "-a", *command]
+        try:
+            output, code, timed_out = self._run_in_group(command, scratch, env, seconds, cancel=self.cancel_check)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        if code is None and not timed_out:  # Esc during the launch (2026-12-16)
+            return "Stopped: the owner stopped the turn, so the check was stopped too."
+        if not window:
+            errors = re.search(r"\b(?:Traceback \(most recent call last\)|Failed to execute script\b|"
+                               r"(?:ModuleNotFoundError|ImportError):)", output)
+            return output[-2500:].strip() if errors else ""
+        if timed_out or code == 0:
+            return ""
+        return (output[-2500:] or f"It exited with status {code} and printed nothing.").strip()
+
     @staticmethod
-    def _run_gui_smoke_program(command, cwd, env, timeout_seconds):
-        with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, errors="replace", start_new_session=True) as process:
+    def _group_members(pgid: int) -> int:
+        """How many processes are still in a process group (Linux /proc)."""
+        count = 0
+        for stat in Path("/proc").glob("[0-9]*/stat"):
             try:
-                output, _ = process.communicate(timeout=max(10, int(timeout_seconds)))
-                return output.strip(), process.returncode
-            except subprocess.TimeoutExpired:
+                fields = stat.read_text().rsplit(")", 1)[1].split()
+            except (OSError, IndexError):
+                continue
+            if len(fields) > 2 and fields[2] == str(pgid) and fields[0] != "Z":
+                count += 1
+        return count
+
+    @staticmethod
+    def _run_in_group(command, cwd, env, timeout_seconds, cancel=None):
+        """(output, exit code, timed out). The command and whatever it starts run in their own process group, stopped as
+        a whole when the command ends or on a timeout. The output goes to a file, not a pipe (2026-12-16): a server a
+        test started and never stopped kept a pipe open, and a run that had passed was reported as timed out. cancel:
+        asked every half second; when it's true (the owner stopped the turn) the run stops too, its code None."""
+        import tempfile
+        with tempfile.TemporaryFile() as out:
+            process = subprocess.Popen(command, cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT,
+                                       stdin=subprocess.DEVNULL, start_new_session=True)
+            timed_out = cancelled = False
+            deadline = time.monotonic() + float(timeout_seconds)
+            while True:
                 try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    process.communicate(timeout=1)
+                    process.wait(timeout=max(0.05, min(0.5, deadline - time.monotonic())))
+                    break
                 except subprocess.TimeoutExpired:
-                    pass
+                    if cancel is not None and cancel():
+                        cancelled = True
+                        break
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+            left = 0 if timed_out else ProjectManager._group_members(process.pid)
+            for sig in (signal.SIGTERM, signal.SIGKILL):
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    os.killpg(process.pid, sig)
                 except ProcessLookupError:
-                    pass
-                process.wait()
-                return "It stopped answering (timed out).", 1
+                    break
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and ProjectManager._group_members(process.pid):
+                    time.sleep(0.05)
+            process.wait()
+            out.seek(0)
+            output = out.read().decode("utf-8", "replace")
+        if cancelled:
+            return output.rstrip() + "\n[Stopped: the owner stopped the turn.]", None, False
+        if left:
+            output = output.rstrip() + (f"\n[It left {left} process{'es' if left != 1 else ''} running, such as a server "
+                                        "a test started; stopped now.]")
+        return (output.strip(), None, True) if timed_out else (output, process.returncode, False)
+
+    @staticmethod
+    def _run_gui_smoke_program(command, cwd, env, timeout_seconds, cancel=None):
+        """(output, exit code) of an app check or a build, in its own process group (2026-12-16: one that stops when the
+        owner stops the turn; a build could otherwise hold Esc for ten minutes)."""
+        output, code, timed_out = ProjectManager._run_in_group(command, cwd, env, max(10, int(timeout_seconds)), cancel)
+        if timed_out:
+            return "It stopped answering (timed out).", 1
+        return output.strip(), 1 if code is None else code
 
     def undo_last_bemo_change(self) -> dict:
         slug = self._active_slug
@@ -1744,16 +2229,35 @@ class ProjectManager:
         exclude = workspace / ".git" / "info" / "exclude"
         try:
             text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+            added = ""
             if "__pycache__/" not in text.splitlines():
+                added += "# BMO: Python's caches\n__pycache__/\n*.pyc\n"
+            if self.BUILD_EXCLUDE_MARK not in text.splitlines():
+                # Builds, downloaded packages and tool caches (2026-12-15): the safety snapshot at each turn's start
+                # saved them all, so every 37 MB executable rebuild stayed in the project's history for good.
+                added += self.BUILD_EXCLUDE_MARK + "\n" + "".join(f"{name}/\n" for name in self.BUILD_DIRS)
+                if (self._read_metadata(slug) or {}).get("git_made_by_bemo"):
+                    self._untrack_build_dirs(slug)
+            if added:
                 exclude.parent.mkdir(parents=True, exist_ok=True)
-                exclude.write_text(text + ("\n" if text and not text.endswith("\n") else "")
-                                   + "# BMO: Python's caches\n__pycache__/\n*.pyc\n", encoding="utf-8")
+                exclude.write_text(text + ("\n" if text and not text.endswith("\n") else "") + added, encoding="utf-8")
         except OSError:
             pass
         # Local-only identity; no GitHub or network connection is required.
         self._git(slug, "config", "user.name", self.git_name)
         self._git(slug, "config", "user.email", self.git_email)
         return True
+
+    BUILD_EXCLUDE_MARK = "# BMO: builds, packages and caches"
+    BUILD_DIRS = ("dist", "build", "node_modules", "target", ".venv", "venv", ".pytest_cache", ".mypy_cache",
+                  ".ruff_cache", ".pio", ".tox", ".gradle")
+
+    def _untrack_build_dirs(self, slug: str) -> None:
+        """A history BMO made that already holds build output lets go of it (the files stay on disk)."""
+        listed = self._git(slug, "ls-files", "-z", check=False)
+        tracked = [p for p in (listed.stdout or "").split("\0") if p and set(Path(p).parts[:-1]) & set(self.BUILD_DIRS)]
+        for start in range(0, len(tracked), 200):
+            self._git(slug, "rm", "-q", "--cached", "--", *tracked[start:start + 200], check=False)
 
     def snapshot(self, message: str, *, slug: str | None = None) -> dict:
         slug = slug or self._active_slug

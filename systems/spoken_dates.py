@@ -36,10 +36,16 @@ ORDINAL = r"\d{1,2} ?(?:st|nd|rd|th)|" + _either(_ORDINALS)
 DAY = ORDINAL + r"|\d{1,2}|" + _either(_CARDINALS)
 _AFTER_A_DAY = r"(?=\W*$|\W+(?:in|at|for|and|to|through|thru|until|till|please|thanks|thank you|bmo|bemo|beemo|of this month)\b)"
 _MORE_DAYS = rf"(?:(?: (?:and|to|through|thru|until|till)(?: the)? | ?- ?)(?:{DAY}))*"
+# Holidays (2026-12-15: "the weather on Christmas" got today's). "'s" may be written or not.
+_S = r"(?:'s|’s|s)?"
+HOLIDAY = (rf"(?:christmas eve|christmas(?: day)?|xmas|new year{_S} eve|new year{_S}(?: day)?|thanksgiving(?: day)?|halloween|"
+           rf"valentine{_S}(?: day)?|(?:the )?fourth of july|independence day)")
 # Regex text for a date with no groups, for the other patterns: a question about the weather on one.
 SPOKEN_DATE = (rf"(?:(?:{MONTH})\.?,?(?: the)? (?:{DAY})(?:,? 20\d\d)?{_MORE_DAYS}|(?:the )?(?:{ORDINAL})(?: of| in)? (?:{MONTH})|"
                rf"(?:1[0-2]|0?[1-9])/\d{{1,2}}(?:/\d{{2,4}})?|(?:on|for|from|{'|'.join(_WEEKDAYS)})(?: the)? (?:{ORDINAL}){_AFTER_A_DAY}{_MORE_DAYS})"
                r"(?!\w)")
+PLAIN_DATE = SPOKEN_DATE  # without holidays: "how is Christmas looking" isn't about the weather
+SPOKEN_DATE = rf"(?:{HOLIDAY}(?!\w)|{SPOKEN_DATE})"  # one group, as the other patterns expect
 ALONE_MONTH = rf"(?:{'|'.join(_MONTH_NAMES)}){_AFTER_A_DAY}"
 _NUMBER = r"\d{1,2}|" + _either(_SMALL)
 FROM_NOW = (rf"(?:in (?:about )?(?:{_NUMBER}|a|an) (?:days?|weeks?)|"
@@ -143,6 +149,35 @@ def _month_alone(said: str, today: date) -> Said | None:
     return Said(days, found.group("month").capitalize(), "")
 
 
+_HOLIDAY = re.compile(rf"\b{HOLIDAY}\b")
+
+
+def _holiday(said: str, today: date) -> date | None:
+    """The next one of the holiday named (today counts), or None."""
+    found = _HOLIDAY.search(said)
+    if not found:
+        return None
+    name = found.group()
+
+    def on(year: int) -> date:
+        if "eve" in name:
+            return date(year, 12, 24) if "christmas" in name else date(year, 12, 31)
+        if "christmas" in name or "xmas" in name:
+            return date(year, 12, 25)
+        if "new year" in name:
+            return date(year, 1, 1)
+        if "thanksgiving" in name:
+            first = date(year, 11, 1)
+            return first + timedelta(days=(3 - first.weekday()) % 7 + 21)  # the fourth Thursday
+        if "halloween" in name:
+            return date(year, 10, 31)
+        if "valentine" in name:
+            return date(year, 2, 14)
+        return date(year, 7, 4)
+    when = on(today.year)
+    return when if when >= today else on(today.year + 1)
+
+
 def read(text: str, today: date) -> Said | None:
     """The dates in what was said, in order, or None if it doesn't name any."""
     said = _plain(text)
@@ -186,6 +221,10 @@ def read(text: str, today: date) -> Said | None:
             days.append(later)
             place = more.end()
             more = _MORE.match(said, place)
+    if not days and not no_such:
+        holiday = _holiday(said, today)
+        if holiday:
+            days.append(holiday)
     days = list(dict.fromkeys(days))
     if days or no_such:
         return Said(days, spoken(days[0]) if days else "", no_such)

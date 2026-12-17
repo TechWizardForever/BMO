@@ -87,6 +87,8 @@ def first(text: str, parse):
 
 def _words(text: str) -> str:
     text = str(text or "").lower().replace("’", "'").replace("'", "")
+    # "1.5" stays one number, "1point5" (hunt 2026-12-16: "go to 1.5 hours" was 1 and 5 hours, 6 in all).
+    text = re.sub(r"(\d)\.(\d)", r"\1point\2", text)
     return " ".join(re.findall(r"[a-z0-9]+", text))
 
 

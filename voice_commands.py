@@ -85,6 +85,12 @@ class VoiceSessionGate:
                          cleaned, flags=re.IGNORECASE)
         if match:
             return True, cleaned[match.end():].strip()
+        # The two run together into one word: "Ybemo, go to sleep." (live 2026-12-14), "Abemo", "Hibemo", "Heybemo".
+        # Only the sounds Whisper runs into the name, so a made-up word isn't taken for it.
+        match = re.match(r"^\s*(?:y|a|ah|h|hi|hey|he|uh|ay|oy|i|e)(?:bemo|beemo|bmo)\b[\s,.:;!\-]*", cleaned,
+                         flags=re.IGNORECASE)
+        if match:
+            return True, cleaned[match.end():].strip()
         return False, cleaned
 
     # Words that only ever appear in Bemo's name, its wake phrase, or Whisper's
@@ -117,6 +123,16 @@ class VoiceSessionGate:
         if self._is_wake_residue(remainder):
             remainder = ""
         return True, remainder
+
+    def weak_wake(self, text: str, weak=("hey people", "he'd be more", "he'd be most", "it'd be most")) -> bool:
+        """True when what woke him is only everyday words Whisper sometimes makes of "Hey BMO" ("He'd be most switched to
+        Maine", live 2026-10-19), with no real "Hey BMO" after them: room talk starts that way too (hunt 2026-12-16)."""
+        cleaned = self._normalize_spaces(text)
+        for phrase in weak:
+            found = re.match(rf"^\s*{re.escape(phrase)}\b[\s,.:;!\-]*", cleaned, flags=re.IGNORECASE)
+            if found:
+                return not self.parse(cleaned[found.end():])[0]
+        return False
 
     # Only for answering a question BMO just asked: the start of "Hey BMO" is
     # often clipped when the owner answers right as BMO stops talking (live
@@ -206,11 +222,16 @@ class VoiceCommand:
 VOICE_COMMANDS: tuple[VoiceCommand, ...] = (
     VoiceCommand("Talking to BMO", "Hey Bemo / Bemo / BMO", "Wakes BMO. You can say just his name, wait for him, and then say the command."),
     VoiceCommand("Talking to BMO", "Hey Bemo, yes / no", "Answers BMO when he asks before doing something. No works on its own; yes needs Hey BMO."),
-    VoiceCommand("Talking to BMO", "Hey Bemo, go to sleep / shutdown yourself", "His eyes close, Zzz's float up, and he goes to standby. He still hears Hey BMO, which starts him again. \"Go to bed\", \"time for bed\", \"nap time\" and \"good night, BMO\" work too."),
+    VoiceCommand("Talking to BMO", "Hey Bemo, go to sleep / shutdown yourself", "His eyes close, Zzz's float up, and he goes to standby. He still hears Hey BMO, which starts him again. \"Go to bed\", \"time for bed\", \"nap time\", \"good night, BMO\" and \"Hey BMO, good night\" work too."),
     VoiceCommand("Talking to BMO", "Hey Bemo, help / what can you do? / list commands", "The help center on BMO's screen: every subject, numbered. Say a subject or a number to see its commands and what each does, then scroll down, back, or close. These work without Hey BMO while it's up. \"What can I say?\", \"what else can you do?\", \"show me the commands\" and \"help center\" work too. Right after he's answered you, \"what can you do?\" without Hey BMO is just part of the conversation. If a movie or game has the screen, he says a summary instead."),
     VoiceCommand("Talking to BMO", "Hey Bemo, weather commands / help with the weather", "Goes straight to one subject's commands. Any subject works: \"movie commands\", \"timer commands\", \"commands for the sky\", \"what can I say about my projects?\""),
     VoiceCommand("Talking to BMO", "Hey Bemo, what time is it? / what's the date?", "From this computer's clock."),
     VoiceCommand("Talking to BMO", "Hey Bemo, what hardware am I on?", "What this computer has: processor, memory, graphics, free disk space, sound and screen."),
+    VoiceCommand("Talking to BMO", "Hey Bemo, what version are you?", "Says which version of BMO this is."),
+    VoiceCommand("Talking to BMO", "Hey Bemo, what's the date tomorrow?", "Tomorrow's day and date. \"What day is it tomorrow?\" works too."),
+    VoiceCommand("Talking to BMO", "Hey Bemo, what time is it in <town>?", "The time there now, and the day when it's a different one."),
+    VoiceCommand("Talking to BMO", "Hey Bemo, how hot is the CPU?", "The processor's temperature. \"Are you overheating?\" and \"how hot are you?\" work too."),
+    VoiceCommand("Talking to BMO", "Hey Bemo, how much disk space is left?", "Free space on the main drive. \"How much storage do I have?\" works too."),
     VoiceCommand("Talking to BMO", "Hey Bemo, who made you?", "Tech Wizard made him, and every brain knows it. \"Who created you?\" and \"who's your creator?\" work too."),
     VoiceCommand("Talking to BMO", "Hey Bemo, what can you do on this computer?", "What works on this computer, what doesn't, and why."),
 
@@ -220,6 +241,7 @@ VOICE_COMMANDS: tuple[VoiceCommand, ...] = (
     VoiceCommand("Movies and shows", "Hey Bemo, play number <n>", "Plays that number from the movies or games on the screen; \"the third one\" or just \"three\" works too. No need for Hey BMO while they're showing."),
     VoiceCommand("Movies and shows", "Hey Bemo, close the library", "Puts BMO's face back. Plain \"close\" works too, and it closes by itself after 3 minutes."),
     VoiceCommand("Movies and shows", "Hey Bemo, play <movie or show>", "Plays it full screen, in English when there's a choice. A movie picks up where you stopped it; a show carries on from the last episode you watched. \"Watch\", \"put on\" and \"I want to watch\" work too."),
+    VoiceCommand("Movies and shows", "Hey Bemo, how many episodes are in <show>?", "Counted from your own files, season by season. \"How many seasons does <show> have?\" and \"how many episodes in season 2 of <show>?\" work too."),
     VoiceCommand("Movies and shows", "Hey Bemo, continue watching", "The last thing you were watching, from where you stopped. \"Pick up where I left off\" works too."),
     VoiceCommand("Movies and shows", "Hey Bemo, play <show> season <n> episode <n>", "That episode, then the rest of the season. \"The first episode of <show>\" and \"season 2 of <show>\" work too."),
     VoiceCommand("Movies and shows", "Hey Bemo, restart / play <movie> from the beginning", "Starts over. Say restart while it's playing, or ask for it from the beginning to start fresh."),
@@ -227,6 +249,10 @@ VOICE_COMMANDS: tuple[VoiceCommand, ...] = (
     VoiceCommand("Movies and shows", "Hey Bemo, next episode / previous episode", "While a show is playing."),
     VoiceCommand("Movies and shows", "Hey Bemo, skip / rewind / skip ahead 30 seconds / go back 2 minutes", "Skip goes 30 seconds ahead and rewind 10 seconds back, or say how far. \"What did he say?\" goes back 10 seconds."),
     VoiceCommand("Movies and shows", "Hey Bemo, stop / stop the show / close <title> / turn it off", "Closes the player and brings BMO's face back; \"that's enough\" and \"I'm done watching\" work too. He remembers where you stopped."),
+    VoiceCommand("Movies and shows", "Hey Bemo, go to <time>", "Goes to that point in what's playing, like \"go to 10 minutes\" or \"skip to the 30 minute mark\". \"Go to 1:30\", \"go to an hour and a half\" and \"go to the end\" work too. \"Jump ahead 10\" and \"back 15 seconds\" move from where it is."),
+    VoiceCommand("Movies and shows", "Hey Bemo, how long is left?", "Time left in what's playing. \"How much time is left in the movie?\" works too."),
+    VoiceCommand("Movies and shows", "Hey Bemo, how many movies do I have?", "Counted from your files. \"How many shows do I have?\" and \"how many songs do I have?\" work too."),
+    VoiceCommand("Movies and shows", "Hey Bemo, play the last episode of <show>", "The newest episode you have of that show."),
 
     VoiceCommand("Games", "Hey Bemo, show my games", "A carousel, one game large in the middle. \"Next\" or \"back\" moves, \"play this one\" starts it and \"close my games\" closes it, without Hey BMO. A controller works too: A plays, B closes. \"My games\", \"game library\" and \"let's play a game\" open it too."),
     VoiceCommand("Games", "Hey Bemo, play <game>", "Starts the game; \"let's play\", \"fire up\" and \"start\" work too. Controllers that are plugged in are players 1 to 4; with none, the keyboard is player 1."),
@@ -237,14 +263,15 @@ VOICE_COMMANDS: tuple[VoiceCommand, ...] = (
     VoiceCommand("Games", "Hey Bemo, rescan games", "Looks for new games in BMO's games folder."),
 
     VoiceCommand("Music", "Hey Bemo, show my music", "A carousel of your songs, A to Z by artist (or by the song's name when it has none), with the album cover when there is one. \"Next\" or \"back\" moves, \"play this one\" plays it and the songs after it, and \"shuffle\" plays them all mixed up, without Hey BMO. A controller works too: A plays, Y shuffles, B closes. \"My music\", \"my songs\" and \"what can I listen to?\" work too."),
-    VoiceCommand("Music", "Hey Bemo, play music / shuffle my music", "All your songs, A to Z or shuffled. \"Mix it up\", \"put it on shuffle\", \"play something random\" and \"surprise me\" shuffle too. Music notes bounce on the screen while it plays. It goes quiet while you talk to him, and stops when he goes to sleep."),
+    VoiceCommand("Music", "Hey Bemo, play music / shuffle my music", "All your songs, A to Z or shuffled. \"Mix it up\", \"put it on shuffle\", \"play something random\", \"play something\" and \"surprise me\" shuffle too. Music notes bounce on the screen while it plays. It goes quiet while you talk to him, and stops when he goes to sleep."),
+    VoiceCommand("Music", "Hey Bemo, play <song or artist>", "A song or an artist from your music by its name, like \"play Bohemian Rhapsody\", \"play songs by Queen\" or \"play the Beatles\". \"Play it again\" starts the song that's on over; \"play a movie\" shows your movies."),
     VoiceCommand("Music", "Hey Bemo, next song / previous song", "Skips forward or back one song. \"Skip this song\" works too."),
     VoiceCommand("Music", "Hey Bemo, pause the music / resume the music / stop the music", "\"Turn the music off\", \"music off\", \"close the music\" and \"that's enough music\" stop it too. With music on and no video, a plain \"pause\", \"stop\", \"turn it off\" or \"next\" works too."),
     VoiceCommand("Music", "Hey Bemo, what song is this?", "The name of the song that's playing."),
     VoiceCommand("Music", "Hey Bemo, turn the music up / down", "The computer's volume, as for a movie. \"Louder\", \"crank it up\", \"the music's too loud\" and \"turn it down a notch\" work too. While a song plays, say Hey BMO first every time, so the song's own words can't set anything off."),
     VoiceCommand("Radio", "Hey Bemo, play <style> radio", "The best-liked stations of that style, like jazz, 80s, classic rock, news or country. \"Play some jazz\", \"put on jazz music\" and \"play the news\" work too. Needs the internet."),
     VoiceCommand("Radio", "Hey Bemo, put on NPR / play <station> radio", "A station by its name, like NPR, KEXP or BBC Radio 1."),
-    VoiceCommand("Radio", "Hey Bemo, play the radio", "The last station you listened to."),
+    VoiceCommand("Radio", "Hey Bemo, play the radio", "The last station you listened to, or the most popular ones if you haven't played one yet."),
     VoiceCommand("Radio", "Hey Bemo, next station", "Another station of the same kind. \"Change the station\" works too; while the radio plays, a plain \"next\" does it."),
     VoiceCommand("Radio", "Hey Bemo, previous station", "Back to the station before. \"Last station\" and \"go back a station\" work too; while the radio plays, a plain \"previous\" does it."),
     VoiceCommand("Radio", "Hey Bemo, what station is this?", "The station's name and what it plays."),
@@ -254,9 +281,11 @@ VOICE_COMMANDS: tuple[VoiceCommand, ...] = (
     VoiceCommand("Downloads and USB sticks", "Hey Bemo, eject the USB", "Makes the USB stick safe to pull out. He only says so once it really has let go."),
     VoiceCommand("Downloads and USB sticks", "Hey Bemo, sort my USB", "The same for a USB stick: games, movies, shows and music on it are copied where they go after you say yes. The stick stays as it is. \"Import the movies from the USB\" and \"import my music from the USB\" work too."),
 
-    VoiceCommand("Timers and reminders", "Hey Bemo, set a timer for <time>", "Like \"set a pasta timer for 8 minutes\". It rings with a chime and BMO's voice, even while he's asleep."),
-    VoiceCommand("Timers and reminders", "Hey Bemo, remind me <when> to <something>", "Like \"remind me in 20 minutes to check the oven\", \"remind me on Friday at 3 to order filament\" or \"remind me tomorrow morning to call Sam\". Dates and \"a week from Friday\" work too. He says it back so you know he got it."),
+    VoiceCommand("Timers and reminders", "Hey Bemo, set a timer for <time>", "Like \"set a pasta timer for 8 minutes\". \"Set the timer for 5 minutes\" and \"start a 3 minute timer\" work too. It rings with a chime and BMO's voice, even while he's asleep."),
+    VoiceCommand("Timers and reminders", "Hey Bemo, remind me <when> to <something>", "Like \"remind me in 20 minutes to check the oven\", \"remind me on Friday at 3 to order filament\" or \"remind me tomorrow morning to call Sam\". Dates and \"a week from Friday\" work too, and so do \"in 20 minutes remind me to...\", \"remember to...\", \"don't forget to...\" and \"set a reminder\". Without a time or a what, he asks for it; \"never mind\" lets it go. One time only: he can't repeat them yet. He says it back so you know he got it."),
     VoiceCommand("Timers and reminders", "Hey Bemo, how much time is left?", "Time left on each timer. \"What reminders do I have?\" lists your reminders."),
+    VoiceCommand("Timers and reminders", "Hey Bemo, set an alarm for <time>", "Rings at that time with a chime and BMO's voice, once a minute for five minutes, even while he's asleep. In the morning unless you say otherwise. \"Wake me up at 7\" works too; without a time he asks for it."),
+    VoiceCommand("Timers and reminders", "Hey Bemo, stop the alarm / snooze", "While it rings, a plain \"stop\", \"I'm up\" or \"turn it off\" stops it, and \"snooze\" gives 9 more minutes (or say how many). \"Cancel the alarm\" and \"what alarms do I have?\" work any time."),
     VoiceCommand("Timers and reminders", "Hey Bemo, cancel the timer", "Or \"cancel the pasta timer\", \"cancel all timers\", \"cancel the reminder to water the basil\"."),
 
     VoiceCommand("Remembering things", "Hey Bemo, remember that <something>", "Saved word for word, like \"remember that my sister's birthday is May 3rd\". Every brain knows it from then on."),
@@ -277,6 +306,9 @@ VOICE_COMMANDS: tuple[VoiceCommand, ...] = (
     VoiceCommand("Weather", "Hey Bemo, turn off weather alerts", "No more of those. \"Cancel weather alerts\" and \"stop telling me about the weather\" work too."),
     VoiceCommand("Weather", "Hey Bemo, do you remember the weather earlier?", "The last weather report he gave you, and when."),
     VoiceCommand("Weather", "Hey Bemo, forget my weather location", "Removes your town."),
+    VoiceCommand("Weather", "Hey Bemo, when is sunset?", "Sunset or sunrise, today's or the next one. Add a day or a town: \"when is sunrise tomorrow\", \"when is sunset in Paris\"."),
+    VoiceCommand("Weather", "Hey Bemo, is it raining?", "One question, one answer: \"what's the humidity?\", \"what's the UV index?\", \"how windy is it?\", \"how much rain will we get?\", \"will it freeze tonight?\"."),
+    VoiceCommand("Weather", "Hey Bemo, what's the weather on Christmas?", "Holidays work as dates: Christmas Eve, New Year's Eve and Day, Thanksgiving, Halloween, Valentine's Day and the Fourth of July."),
     VoiceCommand("The sky", "Hey Bemo, what's in the sky tonight?", "The moon, the planets you can see and where to look, the space station if it passes, the clouds, and the next big event. \"What planets can I see?\", \"the night sky\", \"what's overhead?\", \"stargazing\" and \"where's Mars?\" work too."),
     VoiceCommand("The sky", "Hey Bemo, what phase is the moon?", "The moon on BMO's screen, with how much is lit, when it rises and sets, and the next full and new moon. \"The moon\", \"moon phase\", \"is the moon full?\" and \"next full moon\" work too."),
     VoiceCommand("The sky", "Hey Bemo, when does the space station pass over?", "The passes you can see in the next five days, and a little space station on the screen. \"Where is the ISS?\", \"the space station\", \"next ISS pass\" and \"can I see the space station?\" work too."),
@@ -289,7 +321,7 @@ VOICE_COMMANDS: tuple[VoiceCommand, ...] = (
 
     VoiceCommand("Sound", "Hey Bemo, volume up|down / louder / quieter", "Changes the volume by 10. Add \"a little\" for 5 or \"a lot\" for 20."),
     VoiceCommand("Sound", "Hey Bemo, set the volume to <percent>", "An exact level. A big jump, or going over 85, asks first."),
-    VoiceCommand("Sound", "Hey Bemo, mute / unmute", "All of the computer's sound off or back on, BMO's voice too."),
+    VoiceCommand("Sound", "Hey Bemo, mute / unmute", "All of the computer's sound off or back on, BMO's voice too. \"Mute the TV\", \"turn the sound back on\" and \"is it muted?\" work too."),
     VoiceCommand("Sound", "Hey Bemo, what's the volume?", "The level, and where the sound is going."),
     VoiceCommand("Sound", "Hey Bemo, switch sound to <output>", "Sound through the TV, the speakers, or another device by its name."),
 
@@ -307,7 +339,7 @@ VOICE_COMMANDS: tuple[VoiceCommand, ...] = (
     VoiceCommand("Screen and text", "Hey Bemo, approve display changes", "Keeps the resolution or trim you're trying."),
     VoiceCommand("Screen and text", "Hey Bemo, reject display changes", "Goes back to how it was."),
 
-    VoiceCommand("Apps", "Hey Bemo, open <app>", "Opens an app by its name, like Calculator or Firefox. If he isn't sure which one you mean, he asks."),
+    VoiceCommand("Apps", "Hey Bemo, open <app>", "Opens an app by its name, like Calculator or Firefox. If he isn't sure which one you mean, he asks. \"Open downloads\", \"open documents\" and \"open my pictures folder\" open that folder."),
     VoiceCommand("Apps", "Hey Bemo, switch to <app>", "Brings that app to the front."),
     VoiceCommand("Apps", "Hey Bemo, close <app>", "Closes the app. If it has unsaved work, he tells you instead."),
     VoiceCommand("Apps", "Hey Bemo, press <button> in <app>", "Presses a button by its name; \"press 6, then equals\" does more than one. He asks once before changing anything in an app."),
@@ -342,7 +374,7 @@ VOICE_COMMANDS: tuple[VoiceCommand, ...] = (
     VoiceCommand("Projects", "auto brains / manual brains", "In project mode. On Auto, BMO switches to the brain the work needs without asking, says so, and keeps it loaded for your next message. On Manual only you change it: click the brain menu at the top right, or say \"use the coding brain\", and if another brain would do better he says which. Click Auto or Manual at the top right too. \"Brains on auto\", \"let me pick the brains\" and \"pick the brains for me\" work too."),
     VoiceCommand("Projects", "delete number 2 / delete project <name>", "With your project list up. He says its name and how many files it has, and it takes \"Hey BMO, yes\". \"No\", or saying nothing, keeps it. It goes to the Trash, so you can get it back from there. \"Remove\", \"trash\" and \"get rid of\" work too. Said with the list closed, he puts it up, asks about that one straight away, and goes back to his face after."),
     VoiceCommand("Projects", "Hey Bemo, current project", "The project that's open. \"What am I working on?\" works too."),
-    VoiceCommand("Projects", "Hey Bemo, create project <name>", "Makes a new project and opens it. \"New project called Bird House\" and \"start a project\" work too; \"new firmware project called Kiln Timer\" (or 3D print, electronics, or your own in .bemo/templates) starts with files."),
+    VoiceCommand("Projects", "Hey Bemo, create project <name>", "Makes a new project and opens it. \"New project called Bird House\" and \"start a project called Bird House\" work too; \"new firmware project called Kiln Timer\" (or 3D print, electronics, or your own in .bemo/templates) starts with files."),
     VoiceCommand("Projects", "Hey Bemo, open project <name>", "Opens a project. It stays open until you close it or he sleeps or restarts."),
     VoiceCommand("Projects", "Hey Bemo, close project", "Closes the project."),
     VoiceCommand("Projects", "Hey Bemo, import project from USB", "Copies a project from a USB stick, checks it, and opens it."),
@@ -366,6 +398,7 @@ VOICE_COMMANDS: tuple[VoiceCommand, ...] = (
     VoiceCommand("Projects", "Hey Bemo, make a plan for <goal>", "A brain writes the steps and says which brain does each. Say Hey BMO, yes, to keep it as PLAN.md in the project, a file you can edit yourself."),
     VoiceCommand("Projects", "Hey Bemo, what's next?", "The next step of the open project's plan. \"Where are we on the plan?\" says how many are done; \"read the plan\" reads them all."),
     VoiceCommand("Projects", "Hey Bemo, work on the next step", "Loads the brain the step needs and has it do that step, with the plan and the project's recent work, then checks it (its tests, compiling, or a 3D part's checks) and ticks it off if it passes. Keeping the plan was your yes for its brain switches; changing files and running code still ask. \"Do step 3\" picks one."),
+    VoiceCommand("Projects", "Hey Bemo, keep going", "After BMO says he's stopped working on a coding job by himself: the same job carries on, with its files and checks. \"Continue\", \"carry on\" and \"finish the job\" too."),
     VoiceCommand("Projects", "Hey Bemo, mark step <n> done", "Ticks a step off. \"Skip step 3\" and \"undo step 2\" work too."),
     VoiceCommand("Projects", "Hey Bemo, put the project on hold", "Marks it on hold; \"mark the project done\" and \"take the project off hold\" work the same way, with \"the project\", its name, or \"number 2\" while the project list is up. The list shows each one's status and when it was last worked on, newest first."),
     VoiceCommand("Projects", "Hey Bemo, rename the project to <name>", "Changes the name BMO says and shows; its folder stays as it is. Double-clicking a project in the list, or clicking the open one's name at the top, renames it too."),
@@ -373,7 +406,7 @@ VOICE_COMMANDS: tuple[VoiceCommand, ...] = (
     VoiceCommand("Projects", "switch to <name> / next project", "With the projects screen up, without Hey BMO: opens that project beside the list. \"Go to\", \"let's work on\", \"number 2\" and \"previous project\" work too."),
     VoiceCommand("Projects", "Hey Bemo, add a step <step>", "Adds a step at the end of the plan; \"add a coding step ...\" gives it to Coding."),
 
-    VoiceCommand("BMO himself", "Hey Bemo, reboot yourself / reload yourself", "Restarts BMO. The computer stays on."),
+    VoiceCommand("BMO himself", "Hey Bemo, reboot yourself / reload yourself", "Restarts BMO. The computer stays on. \"Reboot\", \"reload\" and \"restart BMO\" work too."),
     VoiceCommand("BMO himself", "Hey Bemo, run the speed test", "Finds the fastest settings for this computer. Takes about ten minutes. A stopwatch shows on his face, he can't hear you until it's done, and he uses the winner."),
     VoiceCommand("BMO himself", "Hey Bemo, check for updates", "Looks for a new version of BMO. To install it, say Hey BMO, yes."),
     VoiceCommand("BMO himself", "Hey Bemo, how are the downloads?", "How far along BMO's brain downloads are, after a new install."),

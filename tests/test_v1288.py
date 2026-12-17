@@ -246,6 +246,9 @@ class Harness(_ns["ChatMini"]):
     def _handoff_due(self, target):  # no project here (2026-12-10)
         return False
 
+    def _tidy_for_switch(self, target):  # no project here (2026-12-15)
+        return False
+
     def __init__(self, replies=(), active="normal"):
         self.active_profile_name = active
         self._active_microphone = object()

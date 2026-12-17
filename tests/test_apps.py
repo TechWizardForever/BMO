@@ -120,7 +120,8 @@ class VoiceHandlerTests(unittest.TestCase):
         chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
         keep = {"_handle_app_launch", "_app_action", "_say_local", "_APP_OPEN", "_NOT_AN_APP", "_stt_hotwords",
                 "_app_tools", "_handle_app_window_command", "_APP_SWITCH", "_APP_CLOSE",
-                "_match_profile_name", "_normalize_command_text", "_remember_gui_app"}
+                "_match_profile_name", "_normalize_command_text", "_remember_gui_app", "_HOME_FOLDER",
+                "_FOLDER_NAMES", "_open_home_folder"}
         body = [n for n in chat.body if (isinstance(n, ast.FunctionDef) and n.name in keep)
                 or (isinstance(n, ast.Assign) and n.targets[0].id in keep)]
         ns = {"config": config, "re": re, "time": types.SimpleNamespace(sleep=lambda s: None, monotonic=lambda: 0.0),
@@ -201,7 +202,8 @@ class VoiceHandlerTests(unittest.TestCase):
 
     def test_files_websites_and_timers_go_to_the_model(self):
         c = self.chat()
-        for text in ("open my documents folder", "open youtube.com", "open the file report.pdf", "start a timer"):
+        # "open my documents folder" is BMO's own since 2026-12-16 (it opens the folder): see test_whole_hunt
+        for text in ("open youtube.com", "open the file report.pdf", "start a timer"):
             self.assertFalse(c._handle_app_launch(text, text), text)
         self.assertEqual(c.spoken, [])
 

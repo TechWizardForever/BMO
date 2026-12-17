@@ -225,7 +225,7 @@ def main():
     assert config.MODEL_PROFILES[config.MAIN_MODEL_PROFILE].get("keep_alive") == -1
     main_prompt = config.MODEL_PROFILES[config.MAIN_MODEL_PROFILE].get("system_prompt", "")
     # Prompts were trimmed to a 2200-character budget (tests/legacy); capabilities come from detection.
-    assert "MAIN BRAIN PERSONALITY" in main_prompt and len(main_prompt) < 2200
+    assert "MAIN BRAIN PERSONALITY" in main_prompt and len(main_prompt) < 2400  # + the speakers sentence (2026-12-14)
     assert "FAST CODING" not in main_prompt
     assert "fast-coding" not in config.MODEL_PROFILES
     assert config.MODEL_PROFILES["coding"].get("qualification") == "locked"
@@ -235,10 +235,10 @@ def main():
     assert config.MODEL_PROFILES["deep-vision"].get("benchmark_model") == "InternVL3.5-30B-A3B"
     assert config.MODEL_PROFILES["engineering"].get("engineering_tools") is True
     # On ik_llama.cpp the answers have more room: they had been cut off at 1024 and 4096 (2026-12-10).
-    assert config.MODEL_PROFILES["normal"]["num_predict"] == (3072 if config.ENGINE_READY else 1024)
-    assert config.MODEL_PROFILES["coding"]["num_predict"] == (32768 if config.ENGINE_READY else 4096)  # two thirds of its room since 2026-12-13
-    assert config.MODEL_PROFILES["engineering"]["num_predict"] == 12288  # no limits on Engineering (2026-11-15)
-    assert config.MODEL_PROFILES["deep-vision"]["num_predict"] == 4096
+    assert config.MODEL_PROFILES["normal"]["num_predict"] == (12288 if config.ENGINE_READY else 1024)
+    assert config.MODEL_PROFILES["coding"]["num_predict"] == (16384 if config.ENGINE_READY else 4096)  # a third of its room (2026-12-15)
+    assert config.MODEL_PROFILES["engineering"]["num_predict"] == (16384 if config.ENGINE_READY else 12288)  # 48k room, 16k answer (2026-12-15)
+    assert config.MODEL_PROFILES["deep-vision"]["num_predict"] == (12288 if config.ENGINE_READY else 4096)  # 24k room, 12k answer (2026-12-14)
     assert "Route by the action required, not just the topic" in config.MODEL_PROFILES["normal"]["system_prompt"]
     assert "smart friend in the workshop" in config.MODEL_PROFILES["normal"]["system_prompt"]
     assert "lightly mischievous" in config.MODEL_PROFILES["normal"]["system_prompt"]

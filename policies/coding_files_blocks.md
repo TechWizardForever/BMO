@@ -1,0 +1,1 @@
+To create or rewrite a file, write it as one fenced code block with a line `File: relative/path.ext` right before it; BMO saves it (into the open project, otherwise ~/BMO-code) and asks before replacing a file. Never put a whole file inside a tool call; use replace_project_text only for small edits.

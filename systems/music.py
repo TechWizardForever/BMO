@@ -61,6 +61,33 @@ def title(path: Path) -> str:
     return f"{artist} - {song}" if artist else song
 
 
+def _name_key(text: str) -> str:
+    """A name as compared: lower case, letters and digits only, no "the" in front ("The Beatles" is "beatles")."""
+    text = re.sub(r"^the\s+", "", str(text or "").lower().strip())
+    return re.sub(r"[^a-z0-9]+", "", text)
+
+
+def find(query: str, folders) -> tuple[list[Path], str]:
+    """The songs "play Bohemian Rhapsody", "play songs by Queen" or "play the Beatles" asks for: (paths, "song" |
+    "artist" | "album"), or ([], "") (hunt 2026-12-16: there was no playing a song by its name). Whole names only, so
+    "play Tetris" doesn't start a song with "tetris" somewhere in it."""
+    said = re.sub(r"^(?:(?:some|the|my|all|all the|all my) )?(?:songs?|music|tracks?|stuff|albums?)(?: (?:by|from))? ", "",
+                  str(query or "").lower().strip(" .!?"))
+    said = re.sub(r"^(?:by|the song|the track|the album|album|song|track) ", "", said)
+    key = _name_key(said)
+    if len(key) < 3:
+        return [], ""
+    everything = songs(folders)
+    by_title = [p for p in everything if _name_key(names(p)[0]) == key]
+    if by_title:
+        return by_title, "song"
+    by_artist = [p for p in everything if key in (_name_key(names(p)[1]), _name_key(tags(p).get("band", "")))]
+    if by_artist:
+        return by_artist, "artist"
+    by_album = [p for p in everything if _name_key(tags(p).get("album", "")) == key]
+    return (by_album, "album") if by_album else ([], "")
+
+
 # --- The tags inside a song (ID3, as MP3s carry them) ------------------------------------------------------
 
 _TAGS: dict = {}
@@ -247,7 +274,8 @@ _PREVIOUS = re.compile(rf"^(?:previous|last|play the previous|play the last|go b
                        rf"^go back a {_SONG}$|^(?:play )?(?:that|the) last {_SONG} again$")
 _WHAT = re.compile(rf"^(?:what|which) {_SONG} is (?:this|playing|on)$|^whats (?:this {_SONG}|playing|this)$|"
                    rf"^what(?:s| is) (?:the name of )?(?:this|the) {_SONG}$|^what am i listening to$|^who sings this$|"
-                   rf"^what(?:s| is) (?:the )?(?:music|{_SONG}) (?:playing|on)$")
+                   rf"^what(?:s| is) (?:the )?(?:music|{_SONG}) (?:playing|on)$|"
+                   rf"^what (?:was|s) (?:that|the last) {_SONG}$|^what {_SONG} was (?:that|this)$|^who sang (?:that|this)$")
 # Said while music plays and no video is on: the music's, like a movie's.
 _PLAIN = {"pause": "pause", "stop": "stop", "resume": "resume", "unpause": "resume", "next": "next", "skip": "next",
           "skip it": "next", "previous": "previous", "keep going": "resume", "go on": "resume", "play": "resume",
@@ -285,7 +313,10 @@ class MusicPlayer:
 
     RADIO_RETRIES = 3  # a station that drops is reconnected this many times before "next" is tried
 
-    def __init__(self, *, start=None, signal_to=os.kill, clock=time.monotonic):
+    RADIO_DOWN = "The radio stations aren't answering, so I turned the radio off. Is the internet on?"
+    STATION_DOWN = "That station stopped answering, so I turned the radio off."
+
+    def __init__(self, *, start=None, signal_to=os.kill, clock=time.monotonic, say=None):
         self._start = start or (lambda path: subprocess.Popen(
             ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
              *(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
@@ -301,6 +332,8 @@ class MusicPlayer:
         self._stop = threading.Event()
         self.stations: list[dict] = []  # the radio (2026-11-24): each queued stream's name and what it plays
         self._retries = 0
+        self._dead_stations = 0  # in a row, none of them playing a minute: all of them and it stops (2026-12-15)
+        self._say = say
 
     def _kill(self):
         if self._proc is not None and self._proc.poll() is None:
@@ -359,7 +392,7 @@ class MusicPlayer:
                     stations = []
                 self.queue, self.index, self.paused, self._held_until = paths, int(request_.get("start") or 0), False, 0.0
                 self.stations = stations if len(stations) == len(paths) else []
-                self._retries = 0
+                self._retries = self._dead_stations = 0
                 self._play_index()
             elif op == "pause":
                 self.paused = True
@@ -371,6 +404,11 @@ class MusicPlayer:
             elif op == "stop":
                 self.queue, self.stations, self.paused, self._held_until = [], [], False, 0.0
                 self._kill()
+            elif op == "again":  # "play it again" (hunt 2026-12-16): the song that's on, from its start
+                if not self.queue:
+                    return {"ok": False}
+                self.paused, self._retries = False, 0
+                self._play_index()
             elif op in ("next", "previous"):
                 if not self.queue:
                     return {"ok": False}
@@ -394,13 +432,20 @@ class MusicPlayer:
                     self._resume_proc()
             if self._retries and self._proc is not None and self._proc.poll() is None \
                     and self._clock() - getattr(self, "_started_at", 0.0) > 60:
-                self._retries = 0  # it's been playing a minute: a later drop gets its retries again
+                self._retries = self._dead_stations = 0  # it's been playing a minute: a later drop gets its retries again
             if self._proc is not None and self._proc.poll() is not None and self.queue:
                 if self.stations and self._retries < self.RADIO_RETRIES:
                     self._retries += 1  # a stream that dropped: the same station again
                     self._play_index()
+                elif self.stations and self._dead_stations + 1 >= len(self.queue):
+                    # Every station has failed in turn (the internet down): stopped and said, not tried forever.
+                    line = self.RADIO_DOWN if len(self.queue) > 1 else self.STATION_DOWN  # one station: it, not the internet
+                    self.queue, self.stations, self._proc, self._retries, self._dead_stations = [], [], None, 0, 0
+                    if self._say is not None:
+                        threading.Thread(target=self._say, args=(line,), daemon=True).start()
                 elif self.stations and len(self.queue) > 1:
                     self.index, self._retries = (self.index + 1) % len(self.queue), 0  # it won't come back: the next
+                    self._dead_stations += 1
                     self._play_index()
                 elif self.index + 1 < len(self.queue) and not self.stations:
                     self.index += 1

@@ -157,6 +157,21 @@ def parse_sound_command(text: str) -> dict | None:
     t = re.sub(r"'", "", t) if re.search(r"\b(?:music|songs?|tunes|it|this|that|sound)'s\b", t) else t
     for heard, meant in _SOUND_ALIKES:
         t = heard.sub(meant, t)
+    from systems.reminders import _words_to_numbers
+    t = _words_to_numbers(t)  # "set the volume to fifty" (2026-12-15)
+    # More ways (2026-12-15): "all the way down", "max volume", "half volume", a bare "turn down".
+    # The sound named, or "turn it" (re-check 2026-12-15: "scroll it all the way down" on a menu muted BMO).
+    if re.search(rf"\b{_SOUND}\b.*\ball the way (?:down|off)\b|^turn (?:it|this|that) all the way (?:down|off)$", t):
+        return {"kind": "set", "level": 0}
+    if re.search(rf"\b{_SOUND}\b.*\ball the way up\b|^turn (?:it|this|that) all the way up$", t):
+        return {"kind": "set", "level": 100}
+    word_first = re.match(rf"^(?:put it on |set it to |go to )?(?P<word>max|maximum|full|half|minimum) {_SOUND}$", t)
+    if word_first:
+        return {"kind": "set", "level": _WORD_LEVELS[word_first.group("word")]}
+    if t in ("turn down", "turn it down a bit", "down a bit"):
+        return {"kind": "change", "delta": -STEP}
+    if t in ("turn up", "up a bit"):
+        return {"kind": "change", "delta": STEP}
     size = BIG_STEP if re.search(r"\b(?:a lot|much|way)\b", t) else SMALL_STEP if small or re.search(r"\b(?:a little|a bit|slightly|a tad)\b", t) else STEP
     by = re.search(r"\bby\s+" + _NUM + r"\b", t)
     if by:
@@ -174,6 +189,13 @@ def parse_sound_command(text: str) -> dict | None:
             rf"(?:lower|reduce|decrease|soften|quiet|quiet down)\s+{_MUSIC}(?:\s+down)?|"
             rf"{_MUSIC}\s+(?:volume\s+)?down|{_MUSIC}\s+(?:quieter|softer|lower)|quieter\s+music|"
             rf"{too}loud|(?:way\s+)?too loud|{_MORE}(?:quieter|softer))\b")
+    # Said bare (hunt 2026-12-16: "too quiet" and "I can't hear" went to a brain, or were refused over a movie).
+    if re.match(r"^(?:(?:way|much|a bit|a little|kind of|kinda|so|really)\s+)?too (?:quiet|soft|low)$|"
+                r"^i (?:cant|can't|can not|cannot) hear(?: (?:it|you|that|anything|the tv|the movie|the show))?"
+                r"(?: (?:very )?well)?$", t):
+        return {"kind": "change", "delta": size}
+    if re.match(r"^(?:(?:way|much|a bit|a little|kind of|kinda|so|really)\s+)?too loud$", t):
+        return {"kind": "change", "delta": -size}
     if re.match(up, t):
         return {"kind": "change", "delta": size}
     if re.match(down, t):
@@ -181,12 +203,21 @@ def parse_sound_command(text: str) -> dict | None:
     level = re.match(rf"^(?:set\s+|change\s+|put\s+)?{_SOUND}\s+(?:to\s+|at\s+)?(?:{_NUM}(?:\s*(?:percent|%))?|"
                      r"(?P<word>max|maximum|full|half|zero|minimum))$", t)
     if level:
-        return {"kind": "set", "level": int(level.group("num")) if level.group("num") else _WORD_LEVELS[level.group("word")]}
-    if re.match(rf"^(?:mute|silence)(?:\s+(?:{_SOUND}|the speakers|the computer|everything))?$", t):
+        if level.group("num"):
+            number = int(level.group("num"))
+            # "Volume 7" is 7 out of 10, not 7 percent, which can't be heard (2026-12-15); "7 percent" is 7 percent.
+            if 1 <= number <= 10 and not re.search(r"(?:\bpercent|%)\s*$", t):
+                number *= 10
+            return {"kind": "set", "level": number}
+        return {"kind": "set", "level": _WORD_LEVELS[level.group("word")]}
+    things = rf"{_SOUND}|the speakers|the computer|everything|the tv|the television|it|that"
+    if re.match(rf"^(?:mute|silence)(?:\s+(?:{things}))?$", t):
         return {"kind": "mute"}
-    if re.match(rf"^(?:unmute|un-mute)(?:\s+(?:{_SOUND}|the speakers|the computer|everything))?$", t):
-        return {"kind": "unmute"}
-    if re.match(rf"^(?:what(?:'s| is)\s+{_SOUND}(?:\s+(?:at|level|set to))?|how loud is (?:it|the sound|the volume))$", t):
+    if re.match(rf"^(?:unmute|un-mute)(?:\s+(?:{things}))?$|"
+                rf"^turn\s+(?:on\s+{_SOUND}|{_SOUND}\s+(?:back\s+)?on|on\s+the\s+sound\s+again)$|^{_SOUND}\s+(?:back\s+)?on$", t):
+        return {"kind": "unmute"}  # "turn the sound back on" (hunt 2026-12-16)
+    if re.match(rf"^(?:what(?:'s| is)\s+{_SOUND}(?:\s+(?:at|level|set to))?|how loud is (?:it|the sound|the volume)|"
+                rf"(?:is|am i|are you)\s+(?:it\s+|{_SOUND}\s+|the tv\s+|everything\s+)?muted|is\s+{_SOUND}\s+(?:on|off))$", t):
         return {"kind": "query"}
     if re.match(r"^(?:list|what are)(?:\s+the)?\s+(?:sound|audio)\s+(?:outputs|devices)$|^where is (?:the )?sound (?:going|coming out)$", t):
         return {"kind": "list"}

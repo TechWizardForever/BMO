@@ -14,7 +14,14 @@ import urllib.parse
 import urllib.request
 
 API = "https://all.api.radio-browser.info/json/stations/search"
-AGENT = "BMO/1.36 (a voice companion; github.com/TechWizardForever/BMO)"
+def _agent() -> str:
+    """BMO's version as the station list sees it (hunt 2026-12-16: it said 1.36 four versions on)."""
+    import config
+    found = re.search(r"v(\d+(?:\.\d+)+)", str(getattr(config, "APP_VERSION", "")))
+    return f"BMO/{found.group(1) if found else 'unknown'} (a voice companion; github.com/TechWizardForever/BMO)"
+
+
+AGENT = _agent()
 RESULTS = 10  # the best-voted matches, so "next station" has somewhere to go
 
 # Styles searched as a station's tags rather than its name ("jazz radio" is jazz stations, not one called "Jazz").
@@ -57,15 +64,31 @@ def search(query: str, *, fetch=None, timeout: float = 8.0) -> list[dict]:
     if query not in STYLES:
         tries += [{"tag": query}]
     for params in tries:
-        rows = fetch(dict(params, limit=RESULTS, hidebroken="true", order="votes", reverse="true"), timeout)
-        stations = []
-        for row in rows or []:
-            url = str(row.get("url_resolved") or row.get("url") or "").strip()
-            if url.startswith(("http://", "https://")) and not any(s["url"] == url for s in stations):
-                stations.append({"name": _clean(row.get("name")), "url": url, "about": _about(row)})
+        stations = _stations(fetch(dict(params, limit=RESULTS, hidebroken="true", order="votes", reverse="true"), timeout))
         if stations:
             return stations
     return []
+
+
+def popular(*, fetch=None, timeout: float = 8.0) -> list[dict]:
+    """The best-voted working stations, in the US first, for "play the radio" before any station has played (the
+    owner, 2026-12-16: it asked "what kind of radio?"). Nothing is sent but the country."""
+    fetch = fetch or _fetch
+    for params in ({"countrycode": "US"}, {}):
+        stations = _stations(fetch(dict(params, limit=RESULTS, hidebroken="true", order="votes", reverse="true"), timeout))
+        if stations:
+            return stations
+    return []
+
+
+def _stations(rows) -> list[dict]:
+    """Radio Browser's rows as [{name, url, about}], each stream once."""
+    stations = []
+    for row in rows or []:
+        url = str(row.get("url_resolved") or row.get("url") or "").strip()
+        if url.startswith(("http://", "https://")) and not any(s["url"] == url for s in stations):
+            stations.append({"name": _clean(row.get("name")), "url": url, "about": _about(row)})
+    return stations
 
 
 def _fetch(params: dict, timeout: float) -> list:

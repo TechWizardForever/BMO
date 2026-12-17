@@ -19,6 +19,7 @@ def chat(history=()):
     c.chat_history = list(history)
     c.conversation_summary = ""
     c._effective_context = lambda: 8192
+    c._reply_reserve_tokens = lambda: config.ANSWER_RESERVE_TOKENS  # a small test room, not Main's live 24k/12k
     c._older_memory_context = lambda q: ""
     c._selected_image_paths = []
     c.project_manager = types.SimpleNamespace(active_slug=None)

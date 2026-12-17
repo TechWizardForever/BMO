@@ -184,6 +184,9 @@ class WeatherService:
             return problem
         days, stops = days_asked(question, dates), _forecast_stops(question, dates)
         dated = _dates_said(question, dates) is not None
+        specific = self._specific(question, data, place, days[0] if days else 0, dated)
+        if specific:
+            return f"{specific} {source}"
         if len(days) > 2:
             return f"{_range_phrase(place, daily, days, dated)}{stops} {source}"
         if days != [0]:
@@ -196,6 +199,80 @@ class WeatherService:
                                                     if temperature is not None else sky)
         now += f", wind {round(wind)} {speed}." if wind is not None else "."
         return f"{now} Today: {_day_phrase(daily, 0)}. {source}"
+
+
+    _SUN = re.compile(r"\b(?:sunrise|sunset|sun (?:rise|set|come up|go down|comes up|goes down))\b", re.I)
+    _HUMID = re.compile(r"\bhumid(?:ity)?\b", re.I)
+    _UV = re.compile(r"\bu ?v\b", re.I)
+    _WIND = re.compile(r"\bwind(?:y)?\b", re.I)
+    _AMOUNT = re.compile(r"\bhow much (rain|snow)\b", re.I)
+    _FREEZE = re.compile(r"\b(?:freeze|freezing|frost)\b", re.I)
+
+    def _specific(self, question: str, data: dict, place: Place, i: int, dated: bool) -> str | None:
+        """One sentence for a question about one thing (2026-12-15: sunset, humidity, the UV index, wind, how much rain,
+        a frost), from the forecast already fetched; None for a general question."""
+        daily, current = data["daily"], data["current"]
+        day = _spoken_day(daily, i, dated).lower() if i in (0, 1) else f"on {_spoken_day(daily, i, dated)}"
+        if i == 0 and re.search(r"\btonight\b", question, re.I):
+            day = "tonight"
+        sun = self._SUN.search(question)
+        if sun:
+            rising = re.search(r"\b(?:sunrise|rise|come|comes)\b", sun.group(), re.I)
+            name = "sunrise" if rising else "sunset"
+            stamp = _at(daily, name, i)
+            now = str(current.get("time") or "")
+            if (i == 0 and stamp and now and str(stamp) < now and not re.search(r"\btoday\b", question, re.I)
+                    and _at(daily, name, 1)):
+                # Asked after it (re-check 2026-12-15: "when is sunrise" in the evening gave this morning's).
+                i, stamp, day = 1, _at(daily, name, 1), "tomorrow"
+            said = _spoken_time(str(stamp)) if stamp else ""
+            return f"{'Sunrise' if rising else 'Sunset'} in {place.name} is at {said} {day}." if said else None
+        if self._HUMID.search(question) and i == 0 and current.get("relative_humidity_2m") is not None:
+            return f"The humidity in {place.name} is {round(current['relative_humidity_2m'])} percent right now."
+        if self._UV.search(question):
+            uv = _at(daily, "uv_index_max", i)
+            return f"The UV index in {place.name} peaks at {round(uv)} {day}." if uv is not None else None
+        amount = self._AMOUNT.search(question)
+        if amount:
+            kind = amount.group(1).lower()
+            value = _at(daily, "precipitation_sum" if kind == "rain" else "snowfall_sum", i)
+            if value is None:
+                return None
+            unit = "inches" if self.fahrenheit else ("centimeters" if kind == "snow" else "millimeters")
+            if not value:
+                return f"No {kind} is expected in {place.name} {day}."
+            return f"About {round(value, 1):g} {unit} of {kind} is expected in {place.name} {day}."
+        if self._FREEZE.search(question):
+            low = _at(daily, "temperature_2m_min", i)
+            if i == 0 and re.search(r"\btonight\b", question, re.I):
+                low = _tonight_low(data) if _tonight_low(data) is not None else low
+            if low is None:
+                return None
+            freezing = 32 if self.fahrenheit else 0
+            return (f"Yes, the low in {place.name} {day} is {round(low)}, below freezing." if low <= freezing
+                    else f"No, the low in {place.name} {day} is {round(low)}, above freezing.")
+        if self._WIND.search(question):
+            speed = "miles per hour" if self.fahrenheit else "kilometers per hour"
+            if i == 0 and current.get("wind_speed_10m") is not None:
+                gusts = current.get("wind_gusts_10m")
+                gust = f", gusting to {round(gusts)}" if gusts and gusts > current["wind_speed_10m"] + 3 else ""
+                return f"The wind in {place.name} is {round(current['wind_speed_10m'])} {speed} right now{gust}."
+            top = _at(daily, "wind_speed_10m_max", i)
+            return f"The wind in {place.name} gets up to {round(top)} {speed} {day}." if top is not None else None
+        return None
+
+
+def _tonight_low(data: dict):
+    """The coldest hour from now until 9 tomorrow morning (re-check 2026-12-15: "will it freeze tonight" read today's low,
+    which came this morning; the night's comes before dawn)."""
+    hourly, now = data.get("hourly") or {}, str((data.get("current") or {}).get("time") or "")
+    times, temps = hourly.get("time") or [], hourly.get("temperature_2m") or []
+    day = _date(now)
+    if not now or day is None:
+        return None
+    until = f"{(day + timedelta(days=1)).isoformat()}T09:00"
+    night = [t for stamp, t in zip(times, temps) if now <= str(stamp) <= until and t is not None]
+    return min(night) if night else None
 
 
 def _drop_empty_last_days(daily: dict) -> None:
@@ -301,6 +378,19 @@ def without_when_words(text: str) -> str:
     left = re.sub(r"\s+", " ", _ASKING_WORDS.sub(" ", _WHEN_WORDS.sub(" ", str(text)))).strip(" ,.?!")
     left = _POLITE_END.sub("", left).strip(" ,.?!")  # not "ok": that's Oklahoma
     return re.sub(r"^(?:in|at|for|on|near)\s+", "", left, flags=re.I)  # "for November 8th in Salem"
+
+
+# What's left after "in" or "at" that's a time, not a town (re-check 2026-12-15: "will it rain in the morning" looked up a
+# place called "the morning", and "snow at night" one called "night").
+_TIME_NOT_PLACE = re.compile(
+    r"^(?:the |a |an |all |any |some )?(?:morning|afternoon|evening|night|nighttime|daytime|day|days|week|weekend|bit|while|"
+    r"moment|minute|minutes|hour|hours|all|time|first|start|end|middle|next (?:\w+ )?(?:hour|hours|day|days|week|weeks|few \w+|"
+    r"couple \w+)|next few \w+|coming (?:days|week|weeks)|few (?:hours|days)|couple (?:of )?(?:hours|days))(?: (?:of|this|the)\b.*)?$",
+    re.I)
+
+
+def is_time_words(text: str) -> bool:
+    return bool(_TIME_NOT_PLACE.match(str(text or "").strip()))
 
 
 def _dates_said(question: str, dates) -> spoken_dates.Said | None:

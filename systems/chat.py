@@ -1,5 +1,6 @@
 import re
 from collections import deque
+import hashlib
 import http.client
 import json
 import os
@@ -44,7 +45,7 @@ from systems.windows_screensaver import WindowsScreensaverManager
 from systems.first_boot import SetupView
 from systems.desktop_idle import DesktopIdleMonitor
 from systems.piper_streaming import PiperSpeechEngine
-from systems.stt_guard import implausible_speech_rate, is_runaway_repetition, output_is_looping
+from systems.stt_guard import implausible_speech_rate, is_runaway_repetition, output_is_looping, ThinkingWatch
 from systems.vad_capture import VoiceEndpointer
 from systems import radar
 from systems.weather import WeatherError, WeatherService, WeatherSettings, geocode, without_when_words
@@ -62,7 +63,7 @@ from systems.apps import (
     host_app_catalog, host_window_probe, launch_argv, open_windows, process_ancestors,
     AppMatch, sounds_like_app, spoken_app_name, wait_for_window, wait_for_windows_gone, window_matches,
 )
-from systems.turn_speech import complete_sentences, ends_in_sentence, completed_prefix, speakable_units
+from systems.turn_speech import complete_sentences, ends_in_sentence, completed_prefix, speakable_units, strip_emoji
 from systems.grounding import CLOCK_TOPICS, HONEST_REPLIES, clock_reply, live_data_topic, unbacked_claim
 from systems.sound_alikes import put_right
 from systems.engineering import EngineeringToolkit, ENGINEERING_TOOL_NAMES, engineering_tool_schemas
@@ -500,6 +501,8 @@ class Chat:
             export_create_zip=config.EXPORT_CREATE_ZIP,
             memory_history_retain=config.PROJECT_MEMORY_HISTORY_RETAIN,
         )
+        # A check or build stops when the owner stops the turn (2026-12-16: Esc waited for a build, up to ten minutes).
+        self.project_manager.cancel_check = self._turn_cancelled
         self.task_ledger = TaskLedger(config.TASKS_ROOT)
         self.file_locator = FileLocator(
             home_root=Path.home(),
@@ -740,8 +743,32 @@ class Chat:
                 "choices": list(getattr(self, "_brain_choice_cache", None) or []),
                 "attached": [path.name for path in self._attachments()], "copying": int(getattr(self, "_copying", 0)),
                 "chat_full": self._chat_fullness_percent(), "typing_locked": self.typing_locked(),
+                "tokens": self._live_tokens(busy),
                 "voice": bool(getattr(settings, "project_voice", True)) if settings is not None else True,
                 "live_user": live_user, "live_assistant": live_assistant}
+
+    def _live_tokens(self, busy):
+        """The live token readout (the owner, 2026-12-15): how big the working chat is out of the room it has (the room
+        less the answer buffer), and while a reply is coming, how big it is so far. None until a reply has been counted."""
+        try:
+            read = int((getattr(self, "_last_prompt_tokens", (0, 0)) or (0, 0))[0])
+            if not read:
+                return None
+            chat = read + int(getattr(self, "_live_last_reply", 0) or 0)
+            space = int(self._effective_context()) - int(self._reply_reserve_tokens())
+            reply = int(getattr(self, "_live_reply", 0) or 0) if busy else None
+            estimated = False
+            first = getattr(self, "_live_first_piece", None)
+            rate = (getattr(self, "_live_rates", {}) or {}).get(getattr(self, "active_profile_name", ""))
+            if busy and first and rate:
+                # The code in a save call arrives all at once at the end, so while one streams the count would sit
+                # still (2026-12-15): from the brain's own writing speed instead, marked as an estimate.
+                guess = int((time.monotonic() - first) * rate)
+                if guess > reply:
+                    reply, estimated = guess, True
+            return {"chat": chat, "space": max(1, space), "reply": reply, "estimated": estimated}
+        except Exception:
+            return None
 
     def _music_on_screen(self):
         """Whether music is playing, for the screen (systems/music_screen.py): asked of the Supervisor at most every
@@ -1138,8 +1165,106 @@ class Chat:
             logger.exception("Could not check the downloads")
 
     # "Remind me ..." or a timer BMO couldn't read: he says how to put it, never a brain's "I'll remind you".
-    _REMINDER_LIKE = re.compile(r"^(?:(?:please|can you|could you) )*(?:remind me (?:to|that|about|in|at|tomorrow|"
-                                r"tonight)\b|(?:set|start) (?:a |an |the )?(?:\w+ )?timer\b|timer\b)")
+    _REMINDER_LIKE = re.compile(r"^(?:(?:please|can you|could you) )*(?:remind me (?:to|that|about|in|at|on|tomorrow|"
+                                r"tonight|next|this)\b|(?:set|start) (?:a |an |the |my )?(?:\w+ )?timer\b|timer\b|"
+                                r"(?:set )?(?:an |my |the )?alarm (?:for|at)\b|wake me up\b|"
+                                r"(?:set|make|create|add) (?:a |an |another )?reminder\b)")
+    # A no to "what should I remind you about?" or "for what time?" (hunt 2026-12-16: "never mind" became a reminder).
+    _NO_REMINDER = re.compile(r"^(?:no|nope|nah|never ?mind|cancel(?: that| it)?|forget (?:it|that|about it)|nothing|"
+                              r"no thanks|no thank you|don ?t|not now|skip it|stop|that s all)$")
+    _QUESTION = re.compile(r"^(?:what|whats|when|where|who|whos|why|how|is|are|can|could|do|does|will|would|should|did|"
+                           r"tell me)\b")
+    REMINDER_ASKS = {
+        "need_task": "What should I remind you about? Say it like: remind me in 2 hours to stretch.",
+        "need_both": "What should I remind you about, and when? Say it like: remind me in 2 hours to stretch.",
+        "reminder": "When should I remind you? Say it like: in 20 minutes, or at 5 PM.",
+        "alarm": "For what time? Say it like: set an alarm for 6:30.",
+        "wake up": "For what time? Say it like: wake me up at 6:30.",
+    }
+
+    def _reminder_answer(self, waiting, said):
+        """The request his question was waiting for, with the answer in it; "" for a no; None when what was said is a
+        command or a question of its own, which is then taken as said (hunt 2026-12-16: within 30 seconds of "what
+        should I remind you about?", "turn the volume up" became a reminder, and "set an alarm" then "play the radio"
+        got "I didn't catch the time")."""
+        from systems import media, music, radio, reminders, sound
+        said = re.sub(r"[.!?,]+$", "", said).strip()
+        if self._NO_REMINDER.match(said):
+            return ""
+        if (self._QUESTION.match(said) or len(said.split()) > 14 or reminders.parse(said) is not None
+                or sound.parse_sound_command(said) is not None or music.request(said) or radio.request(said)
+                or media.control_command(said) or self._is_sleep_command(said) or self._is_good_night(said)):
+            if not re.match(r"^(?:remind me|set (?:a|an) reminder|at|in|on|for|tomorrow|tonight|next)\b", said):
+                return None
+        kind, base = waiting["kind"], waiting["said"]
+        if kind in ("need_task", "need_both"):
+            answer = re.sub(r"^(?:remind me|set (?:a|an) reminder)\b\s*", "", said)  # "Remind me to stretch" as the answer
+            if not answer:
+                return None
+            lead = r"(?:to|that|about)\b" if kind == "need_task" else r"(?:to|that|about|in|at|on|tomorrow|tonight|next|this)\b"
+            answer = answer if re.match(lead, answer) else f"to {answer}"
+            return f"{base} {answer}" if kind == "need_task" else f"remind me {answer}"
+        answer = re.sub(r"^(?:at|for) ", "", said)
+        clock = bool(re.match(r"(?:\d|noon\b|midnight\b)", answer))
+        if waiting.get("what") == "alarm":
+            return f"set an alarm for {answer}"
+        if base.startswith("wake me"):
+            return f"{base} at {answer}" if clock else f"{base} {answer}"
+        return f"{base} at {answer}" if clock else f"{base} {answer}"
+
+    def _handle_reminder_command(self, command):
+        """Timers, reminders and alarms (2026-10-24), read by BMO and kept by the Supervisor so they go off asleep too."""
+        from systems import reminders
+        waiting, self._reminder_waiting = getattr(self, "_reminder_waiting", None), None
+        said = reminders.plain(command)
+        if waiting and time.monotonic() < waiting["until"] and said:
+            # The answer to his question (voice test 2026-12-16: "to stretch" went to Main, and "set an alarm" never
+            # got its time): the request as asked, with it.
+            joined = self._reminder_answer(waiting, said)
+            if joined == "":
+                return self._say_local(command, "Okay, no alarm." if waiting.get("what") in ("alarm", "wake up")
+                                       else "Okay, no reminder.")
+            if joined:
+                command = joined
+        asked = reminders.parse(command)
+        if asked is None:
+            if self._REMINDER_LIKE.match(reminders.plain(command)):
+                return self._say_local(command, "I didn't catch the time. Say it like: set a timer for 10 minutes, "
+                                                "or remind me at 5 PM to water the basil.")
+            return False
+        if (asked.get("action") == "list" and not re.search(r"\b(?:timers?|reminders?|alarms?)\b", command, re.I)
+                and self._movie_running()):
+            return False  # "how long is left" over a movie is the movie's (2026-12-15)
+        if asked.get("action") == "repeating":
+            return self._say_local(command, "I can only do one-time reminders for now. Say it for one time, like: "
+                                            "remind me at 8 to water the plants.")
+        if asked.get("action") in ("need_time", "need_task", "need_both"):
+            # The next thing said answers it, without "Hey BMO" for 20 seconds, as with his other questions.
+            what = asked.get("what") or asked["action"]
+            self._reminder_waiting = {"kind": asked["action"], "what": asked.get("what"),
+                                      "said": reminders.plain(command), "until": time.monotonic() + 30.0}
+            self._say_local(command, self.REMINDER_ASKS.get(what, self.REMINDER_ASKS["reminder"]))
+            try:
+                self.voice_gate.wake()
+                self.voice_gate.followup_armed_until = time.monotonic() + 20.0
+            except Exception:
+                pass
+            return True
+        payload = {"op": asked.pop("action"), **asked}
+        try:
+            reply = self.supervisor.request("reminders", **payload) if self.supervisor is not None else {}
+            if (payload.get("kind") == reminders.ALARM and payload["op"] == "add" and not reply.get("ok")
+                    and "didn't understand" in str(reply.get("say") or "")):
+                # A Supervisor from before 1.40 (it's restarted at the next login): an alarm is a reminder there.
+                reply = self.supervisor.request("reminders", **dict(
+                    payload, kind=reminders.REMINDER, task="your alarm", connector="about"))
+        except SupervisorError:
+            reply = {}
+        if payload["op"] == "stop_ringing" and not (reply.get("ok") is True and reply.get("say")):
+            return False  # no alarm going off: "stop", "turn it off" are the music's, the movie's or the brain's
+        say = str(reply.get("say") or "I can't reach my timer keeper right now, so nothing was set.")
+        logger.info("REMINDERS {} {} -> ok={}", payload["op"], payload.get("kind"), bool(reply.get("ok")))
+        return self._say_local(command, say)
 
     def _personal_notes(self):
         from systems.personal_memory import PersonalNotes
@@ -1190,23 +1315,11 @@ class Chat:
         notes.forget_all()
         return self._say_local(command, "Done. I forgot everything you asked me to remember.")
 
-    def _handle_reminder_command(self, command):
-        """Timers and reminders (2026-10-24), read by BMO and kept by the Supervisor so they go off asleep too."""
-        from systems import reminders
-        asked = reminders.parse(command)
-        if asked is None:
-            if self._REMINDER_LIKE.match(reminders.plain(command)):
-                return self._say_local(command, "I didn't catch the time. Say it like: set a timer for 10 minutes, "
-                                                "or remind me at 5 PM to water the basil.")
-            return False
-        payload = {"op": asked.pop("action"), **asked}
+    def _movie_running(self):
         try:
-            reply = self.supervisor.request("reminders", **payload) if self.supervisor is not None else {}
-        except SupervisorError:
-            reply = {}
-        say = str(reply.get("say") or "I can't reach my timer keeper right now, so nothing was set.")
-        logger.info("REMINDERS {} {} -> ok={}", payload["op"], payload.get("kind"), bool(reply.get("ok")))
-        return self._say_local(command, say)
+            return bool(self._player().running())
+        except Exception:
+            return False
 
     def _handle_update_command(self, command):
         """'Hey BMO, check for updates' (installer plan I5): signed releases only; installing needs Hey BMO, yes."""
@@ -1426,6 +1539,7 @@ class Chat:
             if not state.get("ok"):
                 return self._say_local(command, self._MUSIC_DOWN)
             return self._say_local(command, f"This is {state['song']}." if state.get("song") else "No music is playing.")
+        radio_on = asked == "stop" and bool(self._music("status").get("radio"))  # "stop" said over the radio
         reply = self._music(asked)
         if not reply:
             return self._say_local(command, self._MUSIC_DOWN)
@@ -1435,14 +1549,57 @@ class Chat:
             view = getattr(self, "library_view", None)
             if view is not None and view.active and view.kind == "music":
                 view.close()  # "close the music" with the songs on the screen
-            return self._say_local(command, "Music off.")
+            return self._say_local(command, "Radio off." if radio_on else "Music off.")
         self.state = State.READY  # the music pausing or carrying on is the answer
         return True
+
+    _VAGUE_WATCH = re.compile(r"^(?:a |an |some |something to |anything to )?(?:movie|movies|film|films|show|shows|cartoon|"
+                              r"cartoons|tv|watch|something to watch)$")
+    _VAGUE_LISTEN = re.compile(r"^(?:a |an |some |any )?(?:song|songs|tune|tunes|track|tracks|something|anything|"
+                               r"something good|anything good)$")
+    _AGAIN = re.compile(r"^(?:it|that|this|the song|that song|this song|the last song) (?:again|over)$")
+
+    def _play_by_name(self, command, what, sure):
+        """"Play a movie", "play something", "play it again", "play Bohemian Rhapsody", "play songs by Queen" (hunt
+        2026-12-16: each was "I couldn't find X in your movies, music or games", or went to Main). True when taken."""
+        from systems import music
+        what = re.sub(r"\s+", " ", str(what or "").lower()).strip(" .!?")
+        if self._VAGUE_WATCH.match(what):
+            return self._open_library(command, "movies")
+        if self._VAGUE_LISTEN.match(what):
+            return self._handle_music_command("shuffle my music")
+        if self._AGAIN.match(what):
+            state = self._music("status")
+            if state.get("song"):
+                reply = self._music("again")
+                if not reply.get("ok"):  # a Supervisor from before 1.40: back one and on one is the same song again
+                    self._music("previous")
+                    reply = self._music("next")
+                return self._say_local(command, f"{reply.get('song') or state['song']}, again.")
+            return self._say_local(command, "Play what again? Say play music, or continue watching.")
+        if not sure:
+            return False
+        try:
+            found, by = music.find(what, getattr(config, "MUSIC_DIRS", []))
+        except OSError:
+            found, by = [], ""
+        if not found:
+            return False
+        reply = self._music("play", paths=[str(path) for path in found])
+        if not reply.get("ok"):
+            return self._say_local(command, self._MUSIC_DOWN)
+        logger.info("MUSIC by {}: {} song(s)", by, len(found))
+        if by == "song" or len(found) == 1:
+            return self._say_local(command, f"Playing {reply.get('song')}.")
+        return self._say_local(command, f"Playing {len(found)} songs, starting with {reply.get('song')}.")
 
     def _radio_play(self, command, stations, said):
         """Hand the stations to the music player (the first one plays); `said` is what BMO says, with {name}."""
         from systems import radio
         reply = self._music("play", paths=[s["url"] for s in stations], stations=stations)
+        # Station names only (2026-12-16: "play the radio" went wrong in a voice test and the log said nothing).
+        logger.info("RADIO play {} ({} stations): {}", stations[0].get("name"), len(stations),
+                    "ok" if reply.get("ok") else reply.get("error") or "the music player didn't answer")
         if not reply.get("ok"):
             return self._say_local(command, self._MUSIC_DOWN)
         radio.Stations(config.RADIO_STATE_PATH).played(stations)
@@ -1475,8 +1632,17 @@ class Chat:
         if what == "last":
             last = stations.last()
             if not last:
-                return self._say_local(command, "What kind of radio? Say a style or a station, like play jazz radio, "
-                                                "or play NPR.")
+                # Nothing played yet (the owner, 2026-12-16): the most popular stations, not a question.
+                self._say_local(command, "Tuning in popular stations.")
+                try:
+                    found = radio.popular()
+                except Exception as exc:
+                    logger.warning("Radio search failed: {}", type(exc).__name__)
+                    return self._say_local(command, "I couldn't reach the station list. Is the internet on?")
+                if not found:
+                    return self._say_local(command, "What kind of radio? Say a style or a station, like play jazz "
+                                                    "radio, or play NPR.")
+                return self._radio_play(command, found, "This is {name}.")
             return self._radio_play(command, last, "Here's {name}.")
         if what == "saved":
             saved = stations.saved()
@@ -1522,6 +1688,28 @@ class Chat:
             now = player.now_playing()
             spoken = media.describe(now[0]).spoken if now else None
             return self._say_local(command, f"This is {spoken}." if spoken else "I can't tell what's on right now.")
+        position = media.position_command(command) if running else None
+        if position is not None:
+            now = player.now_playing()
+            if not now:
+                return self._say_local(command, "The player didn't answer.")
+            if position == media.END:  # "go to the end": its last minute (hunt 2026-12-16)
+                if not now[2]:
+                    return self._say_local(command, "I can't tell how long it is.")
+                position = max(0.0, now[2] - 60)
+            if now[2] and position > now[2]:
+                return self._say_local(command, f"It's only {media.spoken_time(now[2])} long.")
+            ok = player.seek(position - now[1])
+            return self._say_local(command, "Okay." if ok else "The player didn't answer.")
+        if running and media.time_left_request(command):
+            now = player.now_playing()
+            if not now or not now[2]:
+                return self._say_local(command, "I can't tell how long it is.")
+            return self._say_local(command, f"About {media.spoken_time(max(0.0, now[2] - now[1]))} left.")
+        if running and media.subtitles_request(command):
+            # The player's subtitles aren't something BMO can reach (2026-12-15: it went to Main, who can't either).
+            return self._say_local(command, "I can't change the movie's subtitles. Press V on the keyboard to turn "
+                                            "them on or off.")
         control = media.control_command(command, titles) if running else None
         if control:
             method, seconds = control
@@ -1541,6 +1729,18 @@ class Chat:
             spoken = {"Pause": "Paused.", "Next": "Next episode.", "Previous": "Previous episode.",
                       "Seek": "Okay."}.get(method, "Okay.")
             return self._say_local(command, spoken if ok else "The player didn't answer.")
+        if re.search(r"\bhow many (?:episodes|seasons|eps)\b", command, re.I):
+            # Counted from the files (live 2026-12-14: Main guessed 29 episodes of Twin Peaks; there are 48).
+            counted = media.count_question(command, media.library(config.MEDIA_DIRS))
+            if counted:
+                return self._say_local(command, counted)
+        if re.search(r"\bhow many (?:movies|films|shows|tv shows|series|videos|songs|tracks)\b", command, re.I):
+            from systems import music
+            asked_songs = re.search(r"\b(?:songs|tracks)\b", command, re.I)
+            counted = media.library_count(command, [] if asked_songs else media.library(config.MEDIA_DIRS),
+                                          len(music.songs(config.MUSIC_DIRS)) if asked_songs else None)
+            if counted:
+                return self._say_local(command, counted)
         from systems import media_phrases
         if not running and media_phrases.continue_watching(command):
             return self._continue_watching(command)
@@ -1585,7 +1785,20 @@ class Chat:
             if library.command(command) and library.command(command)[0] == "play":
                 return self._say_local(command, "Say, show my movies, or show my games, and then the number.")
             return False
-        action = library.command(command)
+        action = None
+        if re.fullmatch(r"(?:(?:play|watch|open|start|pick|choose|select|put on) )?(?:the )?(?:last|final|bottom) "
+                        r"(?:one|item|movie|show|song|game|project)\W*", self._normalize_command_text(command)):
+            # "play the last one" (2026-12-15: it went to the game launcher); before the list's own commands, which
+            # took "the last one" as back a page (hunt 2026-12-16: "That's the top of the list.")
+            action = ("play", len(view.items))
+        action = action or library.command(command)
+        if not action:
+            # A list command after something misheard ("40 episodes in the season two four. Scroll down." went to Main,
+            # live 2026-12-14): the last sentence, when it's one on its own.
+            last = re.split(r"(?<=[.!?])\s+", str(command).strip())[-1]
+            if last != str(command).strip() and len(last.split()) <= 4:
+                action = library.command(last)
+                command = last if action else command
         return self._library_action(command, *action) if action and self._screen_takes(view, action) else False
 
     @staticmethod
@@ -2385,7 +2598,10 @@ class Chat:
 
                     self._awaiting_answer_until = 0.0
                     self._tracer().finish()  # the last turn is over: its stopwatch line is written
-                    if self._chat_mode_full():  # chat mode as full as a project chat gets: move it, or compact it
+                    if getattr(self, "_turn_was_handled", False):  # idle from here on, until something else comes
+                        self._turn_was_handled = False
+                        self._idle_since = time.monotonic()
+                    if self._chat_mode_full() and self._idle_for_tidy_up():  # chat mode as full as a project chat gets: move it, or compact it
                         self._offer_move_or_compact(source)
                         continue
                     if self._open_tidy_due():  # a project left big without its tidy-up (2026-12-10)
@@ -2401,6 +2617,10 @@ class Chat:
                     if not prompt:
                         self.state = State.READY
                         continue
+                    if type(prompt) is str and self._heard_announcement(prompt):
+                        self.state = State.READY
+                        continue
+                    self._turn_was_handled = True
 
                     if isinstance(prompt, (Clicked, BrainPicked, DropHint, ProjectAction)):
                         self.state = State.THINKING
@@ -2468,9 +2688,14 @@ class Chat:
                         self.state = State.DONE
                         continue
 
+                    weak = (not typed and self.voice_gate.weak_wake(
+                        prompt, tuple(getattr(config, "VOICE_WEAK_WAKE_ALIASES", ()))))
                     logger.info("VOICE isolated user turn; microphone capture paused until reply ends")
                     if typed:
                         logger.info("Typed request ({} words)", len(gated_prompt.split()))
+                    elif weak:  # likely room talk: not logged word for word
+                        logger.info("Heard speech after everyday wake words ({} words): BMO's own commands only",
+                                    len(gated_prompt.split()))
                     else:
                         shown = str(gated_prompt)
                         if len(shown) > 400 or "\n" in shown:  # a pasted program: its size, not all of it
@@ -2494,7 +2719,10 @@ class Chat:
                         for request in requests:
                             if self._turn_cancelled():
                                 break
-                            self._handle_request_safely(request)
+                            if weak:
+                                self._weak_wake_request(request)
+                            else:
+                                self._handle_request_safely(request)
                     finally:
                         self._music_quiet("release", 1.5)
                     self.note_user_activity()
@@ -2507,6 +2735,29 @@ class Chat:
             self._restart_after_failure()
         finally:
             self._active_microphone = None
+
+    @staticmethod
+    def _heard_announcement(heard):
+        """A timer, reminder, alarm or alert the Supervisor is saying, heard by the microphone (hunt 2026-12-16)."""
+        try:
+            from systems import announcing
+            if announcing.heard_own(heard):
+                logger.info("VOICE heard the Supervisor's announcement ({} words); not a request", len(str(heard).split()))
+                return True
+        except Exception:
+            logger.exception("Could not check for an announcement")
+        return False
+
+    def _weak_wake_request(self, request):
+        """After "hey people", "he'd be more" or "it'd be most" alone: BMO's own commands, nothing for a brain."""
+        request = self._as_said(request)
+        if self._update_input_locked() or (self._game_or_video_open() and not self._watching_command(request)):
+            return
+        try:
+            if not self._handle_local_command(request):
+                logger.info("VOICE woken by everyday words, and not a command of BMO's: nothing done")
+        except Exception:
+            logger.exception("A request failed; BMO keeps listening")
 
     def _restart_after_failure(self):
         """A failure outside any one command (the microphone, say) used to leave him on screen and deaf until Esc. Now he
@@ -2526,17 +2777,35 @@ class Chat:
         results stay in pairs; the request and the newest result are never touched (2026-10-31: ten
         rounds could each add 10,000 characters unchecked). Returns how many characters were cut."""
         per_token = float(config.PROMPT_CHAR_PER_TOKEN_BUDGET)
+        tools_chars = len(json.dumps(tools or [], default=str))
+        # Measured, not guessed (2026-12-15): the cautious 2.6 characters a token is plain talk, and code is about 3.5,
+        # so the trim came at 37-44K tokens of a 59,392-token room, three times in run 4, each a 7-minute read again.
+        # The characters sent last round against the tokens the engine counted for them, as the history's room does:
+        # within 5% of that, never under the cautious ratio, and only for this turn's own chat.
+        read = int((getattr(self, "_last_prompt_tokens", (0, 0)) or (0, 0))[0] or 0)
+        sent = getattr(self, "_fit_sent", None)
+        if sent and sent[0] is messages and read > 1000 and read != sent[2]:
+            self._fit_ratio = (messages, min(4.5, max(per_token, sent[1] / read * 0.95)))
+        ratio = getattr(self, "_fit_ratio", None)
+        if ratio and ratio[0] is messages:
+            per_token = ratio[1]
         room = int(self._effective_context() * per_token
                    - self._reply_reserve_tokens() * per_token
-                   - len(json.dumps(tools or [], default=str)))
+                   - tools_chars)
 
         def size(message):
-            return len(str(message.get("content", ""))) + len(json.dumps(message.get("tool_calls") or [], default=str))
+            return (len(str(message.get("content", ""))) + len(json.dumps(message.get("tool_calls") or [], default=str))
+                    + len(str(message.get("thinking") or "")))
 
         total = sum(size(m) for m in messages if isinstance(m, dict))
         if total <= room:
+            self._fit_sent = (messages, total + tools_chars, read)
             return 0
         before = total
+        # Well below the room in one cut, not just under it (2026-12-15): a cut changes the prompt from the oldest step
+        # on, and the engine reads it all again from there. Cut just enough and the next step needed another, so in run
+        # 3 every round re-read everything (6,521 of 11,460 seconds); with this, several rounds pass before the next.
+        goal = int(room * float(getattr(config, "TOOL_ROUNDS_CUT_TO", 0.7)))
         last_tool = max((i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "tool"),
                         default=None)
         note = "\n[... shortened to fit; this was used in an earlier step ...]"
@@ -2544,7 +2813,7 @@ class Chat:
         def shrink(keep_result, keep_argument, newest=False):
             nonlocal total
             for i, message in enumerate(messages):
-                if total <= room:
+                if total <= (room if newest else goal):
                     return
                 if not isinstance(message, dict) or (i == last_tool) != newest:
                     continue
@@ -2552,18 +2821,25 @@ class Chat:
                     old = size(message)
                     messages[i] = dict(message, content=str(message["content"])[:keep_result] + note)
                     total -= old - size(messages[i])
-                elif message.get("role") == "assistant" and message.get("tool_calls") and not newest:
+                elif message.get("role") == "assistant" and not newest and (
+                        message.get("tool_calls") or len(str(message.get("thinking") or "")) > keep_argument + len(note)):
                     old = size(message)
-                    calls = []
-                    for call in message["tool_calls"]:
-                        function = dict((call or {}).get("function") or {})
-                        arguments = function.get("arguments")
-                        if isinstance(arguments, dict):
-                            function["arguments"] = {
-                                k: (v[:keep_argument] + note if isinstance(v, str) and len(v) > keep_argument + len(note)
-                                    else v) for k, v in arguments.items()}
-                        calls.append(dict(call, function=function))
-                    messages[i] = dict(message, tool_calls=calls)
+                    updated = dict(message)
+                    if message.get("tool_calls"):
+                        calls = []
+                        for call in message["tool_calls"]:
+                            function = dict((call or {}).get("function") or {})
+                            arguments = function.get("arguments")
+                            if isinstance(arguments, dict):
+                                function["arguments"] = {
+                                    k: (v[:keep_argument] + note if isinstance(v, str) and len(v) > keep_argument + len(note)
+                                        else v) for k, v in arguments.items()}
+                            calls.append(dict(call, function=function))
+                        updated["tool_calls"] = calls
+                    thinking = str(message.get("thinking") or "")
+                    if len(thinking) > keep_argument + len(note):  # an older step's thinking, kept since 2026-12-15
+                        updated["thinking"] = thinking[:keep_argument] + note
+                    messages[i] = updated
                     total -= old - size(messages[i])
 
         shrink(500, 300)            # older results and written contents to an excerpt, oldest first
@@ -2573,8 +2849,40 @@ class Chat:
             keep = max(400, len(str(newest.get("content", ""))) - (total - room) - len(note) - 200)
             note = "\n[... the rest of this result didn't fit; ask for a narrower part if you need it ...]"
             shrink(keep, 0, newest=True)
-        logger.warning("CONTEXT tool rounds outgrew the context: {} -> {} characters (room {})", before, total, room)
+        total += self._standing_at_trim(messages)
+        logger.warning("CONTEXT tool rounds outgrew the context: {} -> {} characters (room {}, {:.2f} a token)", before,
+                       total, room, per_token)
+        self._context_cuts = getattr(self, "_context_cuts", 0) + 1
+        self._fit_sent = (messages, total + tools_chars, read)
         return before - total
+
+    _STANDING = "Where the job stands (BMO's own record):"
+
+    def _standing_at_trim(self, messages):
+        """At a trim, BMO's record of where the job stands goes right after the request, or replaces the one an earlier
+        trim put there (2026-12-15): the steps it summarises were just shortened. The trim changes the prompt from there
+        anyway, so it costs no extra reading. Returns the characters added."""
+        if not (getattr(self, "active_profile", None) or {}).get("project_tools") or not hasattr(self, "_job_standing"):
+            return 0
+        try:
+            if not self._project_mode():
+                return 0
+            standing = self._job_standing(at_trim=True)
+        except Exception:
+            return 0
+        if not standing:
+            return 0
+        for i, message in enumerate(messages):
+            if isinstance(message, dict) and str(message.get("content", "")).startswith(self._STANDING):
+                old = len(str(message.get("content", "")))
+                messages[i] = {"role": "system", "content": standing}
+                return len(standing) - old
+        first_step = next((i for i, m in enumerate(messages) if isinstance(m, dict)
+                           and (m.get("role") == "tool" or m.get("tool_calls"))), None)
+        if first_step is None:
+            return 0
+        messages.insert(first_step, {"role": "system", "content": standing})
+        return len(standing)
 
     @staticmethod
     def _tool_args_summary(arguments):
@@ -2789,8 +3097,41 @@ class Chat:
             logger.exception("A request failed; BMO keeps listening")
             self._say_local(request, "Sorry, something went wrong with that one.")
 
+    # What Whisper leaves at the start of a spoken request after "Hey BMO" (voice test 2026-12-16): the tail of "BMO's",
+    # a "so", or his name as it misheard it ("Kemo sent an alarm for 730 AM", "Memo opened the file manager."), and the
+    # verb it misheard right after it. Only at the very start.
+    # "Memo mode" is the memo's own command, not his name (hunt 2026-12-16: it became "mode").
+    _SAID_LEAD = re.compile(r"^\s*(?:(?:'s|so)\b[\s,.!]*|(?:hey\s+)?(?:bemo|beemo|bmo|b m o|kemo|(?:memo|demo)(?![\s,.!:]+(?:mode|done|"
+                            r"over)\b))\b[\s,.!:]*)+", re.I)
+
+    @classmethod
+    def _as_said(cls, request):
+        """A spoken request without what Whisper left at its start ("So, play the radio." -> "play the radio.")."""
+        text = cls._SAID_LEAD.sub("", str(request))
+        text = re.sub(r"^sent (an?|the|my) ", r"set \1 ", text, flags=re.I)
+        text = re.sub(r"^opened (?=\w)", "open ", text, flags=re.I)
+        return text.strip() or str(request)
+
     def _handle_one_request(self, request):
         """One question or command: BMO's own commands first, then "didn't catch", then the brain."""
+        if type(request) is str:  # spoken (typed and clicked ones carry their own kind)
+            request = getattr(self, "_as_said", lambda said: said)(request)
+        mark = getattr(self, "KEEP_GOING_MARK", "")
+        if mark and not str(request).startswith(mark) and self._owner_continues(request) \
+                and not self._media_holds_keep_going() and any(str(x).startswith(mark) for x in self._typed_inbox()):
+            # Typed while the job was carrying on by itself (2026-12-16): it already is, so not a new job called "keep going".
+            self.speak(self.JOB_STILL_WORKING)
+            return
+        if mark and not str(request).startswith(mark) and getattr(self, "_job_waiting", None) \
+                and self._owner_continues(request) and not self._media_holds_keep_going():
+            # The owner's "keep going" on a job BMO stopped carrying on (2026-12-15): the same job, its record and its
+            # brain, with a fresh count of turns.
+            unfinished, self._job_waiting = self._job_waiting, None
+            self._keep_going = {"count": 0, "progress": None}
+            request = self._keep_going_message(unfinished)
+        if mark and str(request).startswith(mark):
+            self.respond(request)  # BMO carrying a coding job on: straight to the brain, never a local command
+            return
         if self._game_or_video_open():
             # 2026-10-20: while a game or video is on, only game, movie, sound and sleep commands work;
             # nothing else, and nothing goes to a brain. Live: Smash Bros' announcer, heard as "Thun away." and
@@ -2886,8 +3227,23 @@ class Chat:
         """A game, movie, sound or sleep command, said any of the ways BMO knows (2026-10-28)."""
         if self._WATCHING_COMMAND.search(self._plain_words(request)):
             return True
-        from systems import media, media_phrases
-        return bool(media.control_command(request) or media_phrases.close_game(request, game_on=True))
+        from systems import media, media_phrases, reminders, sound
+        # "Go to 10 minutes", "how much time is left?", "turn on subtitles" too (voice test 2026-12-16: dropped as "not a
+        # game or video command" while the episode played).
+        if (media.control_command(request) or media.position_command(request) is not None
+                or media.time_left_request(request) or media.subtitles_request(request)
+                or media_phrases.close_game(request, game_on=True)):
+            return True
+        # And what's on, the sound said any way, good night, timers, reminders and alarms, and the time (hunt
+        # 2026-12-16: "what am I watching?", "it's too loud" and "set a timer" got "I'll answer that once the movie is
+        # off" or "I didn't catch that"). None of them goes to a brain.
+        from systems.grounding import CLOCK_TOPICS, live_data_topic
+        plain = reminders.plain(request)
+        waiting = getattr(self, "_reminder_waiting", None)
+        return bool(media.what_on_request(request) or sound.parse_sound_command(request) is not None
+                    or self._is_good_night(request) or reminders.parse(request) is not None
+                    or self._REMINDER_LIKE.match(plain) or live_data_topic(str(request)) in CLOCK_TOPICS
+                    or (waiting and time.monotonic() < waiting["until"]))
 
     @staticmethod
     def _plain_words(text):
@@ -3271,6 +3627,27 @@ class Chat:
         text = text.lower().strip()
         text = re.sub(r"[^a-z0-9.\- ]+", " ", text)
         return re.sub(r"\s+", " ", text).strip()
+
+    @staticmethod
+    def _is_sleep_command(normalized):
+        """"go to sleep", also after a misheard "Hey BMO" ("Ybemo, go to sleep.") and as the first sentence when
+        Whisper heard more after it ("go to sleep. They must be stopped."): both went to Main, who said he has no
+        sleep mode (live 2026-12-14). A one-word "sleep" still has to be the whole thing."""
+        phrases = set(getattr(config, "VOICE_SLEEP_PHRASES", ("go to sleep",)))
+        said = normalized.strip(" .!?")
+        said = re.sub(r"^(?:(?:hey|hi|a|okay|ok|ay|y)\s*)?(?:bemo|beemo|bmo|be mo|bima|beema)\b[\s,.!]*", "", said).strip(" .!?")
+        if said in phrases:
+            return True
+        first = re.split(r"[.!?]\s+", said, maxsplit=1)[0].strip(" .!?")
+        return first != said and len(first.split()) > 1 and first in phrases
+
+    @staticmethod
+    def _is_good_night(normalized):
+        """Two-word "good night", the way Whisper writes "Hey BMO, goodnight" (voice test 2026-12-16: it went to Main
+        twice). Sleep only after an explicit Hey BMO: said to people in the room, it isn't for him."""
+        said = re.sub(r"^(?:(?:hey|hi|a|okay|ok|ay|y)\s*)?(?:bemo|beemo|bmo|be mo|bima|beema)\b[\s,.!]*", "",
+                      str(normalized or "").lower().strip(" .!?")).strip(" .!?,")
+        return said == "good night"
 
     def _voice_session_active(self, *, now=None):
         return self.voice_gate.is_active(now=now)
@@ -3789,6 +4166,35 @@ class Chat:
         logger.info("WEATHER location saved: {} ({:.2f}, {:.2f})", place.spoken, place.latitude, place.longitude)
         return self._say_local(command, f"Saved. I'll use {place.name} for the weather.")
 
+    def _time_in_reply(self, command):
+        """"What time is it in Tokyo" (2026-12-15: it got the time here): the place's time zone from the weather service's
+        place finder."""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from systems.grounding import time_in_place
+        named = time_in_place(command)
+        if not named:
+            return clock_reply("time")
+        try:
+            place = geocode(named)
+        except WeatherError as exc:
+            return f"{exc}, so I couldn't look up {named}."
+        if place is None or not place.timezone or place.timezone == "auto":
+            return f"I couldn't find a place called {named}."
+        try:
+            there = datetime.now(ZoneInfo(place.timezone))
+        except Exception:
+            return f"I couldn't find a place called {named}."
+        here = datetime.now().astimezone()
+        hour = there.hour % 12 or 12
+        day = "" if there.date() == here.date() else f" on {there.strftime('%A')}"
+        return f"In {place.name}, it's {hour}:{there.minute:02d} {'AM' if there.hour < 12 else 'PM'}{day}."
+
+    @staticmethod
+    def _version_reply():
+        found = re.search(r"\d+(?:\.\d+)+", str(config.APP_VERSION))
+        return f"I'm BMO version {found.group()}." if found else "I don't know my version number."
+
     def _weather_reply(self, topic, command):
         settings, service = self._weather_tools()
         place = settings.load() if getattr(config, "ENABLE_WEATHER", True) else None
@@ -3801,8 +4207,16 @@ class Chat:
         # "weather in Paris": one-off report for that place; the saved one stays.
         elsewhere = re.search(r"\b(?:weather|forecast|radar)\b.*?\b(?:in|for|at)\s+(?P<place>[a-z][\w\s,.'-]*?)\W*$",
                               command, re.I)
+        if not elsewhere:
+            # The one-thing questions name a place too (re-check 2026-12-15: "when is sunset in Paris" answered for home).
+            elsewhere = (re.search(r"\b(?:humidity|humid|u ?v index|wind(?: speed)?|windy|sunrise|sunset|sun (?:rise|set|come up|"
+                                   r"go down)|rain|snow|freeze|frost|freezing|nice|raining|snowing|sunny|cloudy|foggy|stormy|"
+                                   r"cold|hot|warm|chilly)\b.*?\b(?:in|at|near)\s+"
+                                   r"(?P<place>[a-z][\w\s,.'-]*?)\W*$", command, re.I)
+                         or re.search(r"\bhow much (?:rain|snow) will (?!we\b|it\b|there\b)(?P<place>[a-z][\w\s,.'-]*?) get\b", command, re.I))
         named = without_when_words(elsewhere.group("place")) if elsewhere else ""  # "for Friday" isn't a town
-        if named and named.lower() not in {"here", "my area", "my town", "town"}:
+        from systems.weather import is_time_words
+        if named and named.lower() not in {"here", "my area", "my town", "town"} and not is_time_words(named):
             try:
                 other = geocode(named)
             except WeatherError as exc:
@@ -4016,17 +4430,62 @@ class Chat:
             return True
         return self._open_help(heard, help_center.HOME)
 
-    def _open_help(self, command, subject):
+    def _show_help_page(self, subject, pick=0):
+        """The help center's page for `subject` on the screen; the line to say with it."""
         from systems import help_center, library
         cards, line, per_page = help_center.items(subject)
         items = [library.Item(card.get("subject") or card["say"], "help", card.get("subject", ""), data=card) for card in cards]
-        extra = {"page": "home"} if subject == help_center.HOME else {"page": "subject", "subject": subject, "per_page": per_page}
-        if self.library_view.kind == "projects" and not self._close_screen(self.library_view):
-            return True
+        extra = ({"page": "home", "pick": pick} if subject == help_center.HOME
+                 else {"page": "subject", "subject": subject, "per_page": per_page})
         self.library_view.open("help", items, grid=False, per_page=per_page, extra=extra, idle_close=300.0)
         self.note_user_activity()
         logger.info("HELP screen: {}", subject)
-        return self._say_local(command, line)
+        return line
+
+    def _open_help(self, command, subject):
+        if self.library_view.kind == "projects" and not self._close_screen(self.library_view):
+            return True
+        return self._say_local(command, self._show_help_page(subject))
+
+    def help_key(self, key):
+        """The arrows, Enter and the mouse wheel on the help center, from the window's thread (the owner, 2026-12-17):
+        on the subjects, the arrows move the highlight and Enter opens it; on a subject, up and down turn the page and
+        left goes back. Nothing said: the screen is the answer. False when the help center isn't up."""
+        from systems import help_center
+        view = getattr(self, "library_view", None)
+        if view is None or not view.active or view.kind != "help":
+            return False
+        if view.extra.get("page") == "home":
+            count = len(view.items)
+            pick = min(max(0, int(view.extra.get("pick") or 0)), max(0, count - 1))
+            moves = {"up": -2, "down": 2, "left": -1, "right": 1}
+            if key in moves:
+                view.update_extra(view.generation, pick=min(max(0, pick + moves[key]), max(0, count - 1)))
+                view.scroll(0)
+            elif key == "enter" and count:
+                self.help_pick(view.items[pick].key)
+            else:
+                return False
+        elif key in ("up", "pageup"):
+            view.scroll(-1)
+        elif key in ("down", "pagedown"):
+            view.scroll(1)
+        elif key == "left":
+            self.help_pick(help_center.HOME)
+        else:
+            return False
+        self.note_user_activity()
+        return True
+
+    def help_pick(self, subject):
+        """A subject clicked or picked with Enter, or the subjects again ("home"), with the one just left highlighted."""
+        from systems import help_center
+        view = self.library_view
+        left = view.extra.get("subject") if view.kind == "help" else None
+        pick = next((n for n, item in enumerate(help_center.items(help_center.HOME)[0])
+                     if item.get("subject") == left), 0) if subject == help_center.HOME else 0
+        self._show_help_page(subject, pick)
+        return True
 
     def _handle_weather_alerts(self, command):
         """'Any weather alerts?', and turning the spoken ones on and off (2026-11-03; systems/weather_alerts.py)."""
@@ -4251,7 +4710,10 @@ class Chat:
         if source is None or self.stop_event.is_set():
             logger.warning("{} denied {}: no active microphone", tag, target)
             return False
-        affirmative = {"yes", "yes please", "approve", "confirm", *extra_yes}
+        # Everyday yeses too (hunt 2026-12-16: "Hey BMO, yeah" was ignored without a word, and the question ran out as a
+        # no). They still need "Hey BMO" like "yes"; said bare, he says how.
+        affirmative = {"yes", "yes please", "approve", "confirm", "yeah", "yep", "yup", "sure", "okay", "ok", "go ahead",
+                       "do it", "yes do it", "sure thing", "absolutely", "of course", "please do", *extra_yes}
         # Declining is always safe, so Whisper's spellings of "nah" count too
         # (live: "nah" came back as "Ma.").
         negative = {"no", "no thanks", "no thank you", "nope", "nah", "na", "naw", "nay", "ma", "nuh uh",
@@ -4412,7 +4874,13 @@ class Chat:
         if free_now:
             logger.info("Available RAM before model switch: {:.1f} GiB", free_now)
 
-        if not chosen and self._handoff_due(profile_name):  # not back after a tidy-up: the chat is small now
+        handing_off = not chosen and self._handoff_due(profile_name)  # not back after a tidy-up: the chat is small now
+        if not chosen and not handing_off:
+            # No hand-off, so the incoming brain reads the whole chat: tidied first if it's over that brain's own limits,
+            # while the leaving brain still holds it (the owner, 2026-12-15).
+            if self._tidy_for_switch(profile_name) and self._turn_cancelled():
+                return False, "Okay, I stopped."
+        if handing_off:
             self._write_handoff(profile_name)  # while the leaving brain still holds the chat (2026-12-10)
             if self._turn_cancelled():
                 return False, "Okay, I stopped."
@@ -5038,12 +5506,19 @@ class Chat:
             self._project_package_results = {}
             self._project_package_declined = False
             result = self._build_project_executable(build[1].strip(" \"'`"))
-            return self._say_local(command, result.removeprefix("exit=0\n"))
+            full = result.removeprefix("exit=0\n")
+            self.state = State.RESPONDING
+            self.speak(self._package_spoken(result), display_text=full)  # the path and any log on screen, not aloud
+            self._archive_local_exchange(command, full)
+            return True
 
         if normalized in {
             "list projects",
             "what projects do you have",
             "show projects",
+            # 2026-12-15: "what are my projects" went to Main
+            "what are my projects", "what projects do i have", "which projects do i have", "what projects are there",
+            "what are the projects", "name my projects", "tell me my projects",
         }:
             projects = self.project_manager.list_projects()
             if not projects:
@@ -5269,6 +5744,9 @@ class Chat:
                 self.speak(response)
                 self._archive_local_exchange(command, response)
                 return True
+        if re.fullmatch(r"(?:create|new|make|start)(?: me)?(?: a| an)?(?: new)? project\W*", command.strip(), re.I):
+            # No name said (hunt 2026-12-16: "start a new project" went to Main).
+            return self._say_local(command, "What should I call it? Say, create project, and then its name.")
         # "New project called Bench Scratch" was named "called Bench Scratch" (live 2026-12-10 and 12-12).
         create_match = re.match(r"^(?:create|new|make|start)(?: a| an)?(?: new)? project[\s,:]+(?:(?:called|named|"
                                 r"titled)[\s,:]+)?(.+)$", command, re.I)
@@ -5322,7 +5800,8 @@ class Chat:
             self._archive_local_exchange(command, response)
             return True
 
-        if normalized in {"close project", "unload project"}:
+        if normalized in {"close project", "unload project", "close the project", "close this project", "close my project",
+                          "close the current project", "exit the project", "leave the project", "leave this project"}:
             self._compact_before_closing()  # a big project chat is tidied up first (2026-12-10)
             self.project_manager.close_project()
             self._follow_project()
@@ -5351,6 +5830,8 @@ class Chat:
             "snapshot project",
             "save project snapshot",
             "save a project snapshot",
+            "take a snapshot", "save a snapshot", "make a snapshot", "take a project snapshot", "snapshot the project",
+            "take a snapshot of the project", "save the project", "save this project", "save project",
         }:
             if not self.project_manager.active_slug:
                 response = "No project is active."
@@ -5367,11 +5848,10 @@ class Chat:
             self._archive_local_exchange(command, response)
             return True
 
-        if normalized in {
-            "undo last bemo change",
-            "undo your last change",
-            "undo last project change",
-        }:
+        # "Undo last BMO change", as BMO says it and Whisper writes it, and plainer ways (2026-12-15: only "bemo" worked).
+        if re.fullmatch(r"(?:please )?undo(?: (?:that|it|this|what you did|the change|(?:the |your )?last change|"
+                        r"(?:the )?last (?:bemo|bmo|beemo|b m o|project) change|your last (?:bemo|bmo) change))?(?: please)?",
+                        normalized):
             if not self.project_manager.active_slug:
                 response = "No project is active."
             else:
@@ -5407,6 +5887,8 @@ class Chat:
                 normalized,
                 re.I,
             )
+            if export_match and re.fullmatch(r"(?:the |this |my |the current |the active )?project", export_match.group(1)):
+                export_match = None  # the whole project: the project export below (2026-12-15)
             if not export_match:
                 export_match = re.match(
                     r"^put\s+(.+?)\s+on\s+(?:the\s+)?(?:usb|usb drive|removable drive|drive)$",
@@ -5503,12 +5985,12 @@ class Chat:
             self._archive_local_exchange(command, response)
             return True
 
-        if normalized in {
-            "export project",
-            "export project to usb",
-            "export project to drive",
-            "export active project",
-        }:
+        # "Save project" isn't an export (re-check 2026-12-15): copy and save only with the drive named.
+        export_project = (re.fullmatch(r"export (?:the |this |my |the current |the active )?project"
+                                       r"(?: to (?:the |a |my )?(?:usb|usb drive|usb stick|drive|removable drive))?", normalized)
+                          or re.fullmatch(r"(?:copy|save) (?:the |this |my |the current )?project to (?:the |a |my )?"
+                                          r"(?:usb|usb drive|usb stick|drive|removable drive)", normalized))
+        if export_project or normalized == "export active project":
             if not self.project_manager.active_slug:
                 response = "No project is active."
             else:
@@ -5599,7 +6081,11 @@ class Chat:
         # Full-program lifecycle commands are deterministic Supervisor actions,
         # never Linux reboot/shutdown actions. They require an explicit Hey Bemo
         # on that turn. Every accepted utterance is wake-prefixed.
-        if normalized in {"reboot yourself", "reload yourself", "restart yourself"}:
+        # Plain "reboot." went to Main, who play-acted a reboot (live 2026-12-14). Not plain "restart": that's the movie's.
+        if normalized.strip(" .!?") in {"reboot yourself", "reload yourself", "restart yourself", "reboot", "reload",
+                                        "re boot", "reboot bmo", "reboot bemo", "restart bmo", "restart bemo",
+                                        "reload bmo", "reload bemo", "reboot now", "reboot please", "go reboot",
+                                        "reboot your self", "reload your self", "restart your self"}:
             self.state = State.RESPONDING
             if not self._current_turn_explicit_wake:
                 self.speak("Say Hey Bemo, reload yourself.")
@@ -5842,7 +6328,11 @@ class Chat:
 
         # "play Zelda", "let's play Smash Bros", "fire up Custom Robo" (2026-10-28): with "play" / "launch" a game was
         # meant; with "start", "open", "boot", "load" only if it is one of BMO's games (so "open Firefox" stays an app).
+        if re.fullmatch(r"replay (?:it|that|this|the song|that song|this song)", normalized.strip(" .!?")):
+            return self._play_by_name(command, "it again", True)
         game = media_phrases.game_request(command)
+        if game and self._play_by_name(command, game[0], game[1]):
+            return True
         if game and not game[1]:
             try:
                 from systems.games import GameLibrary
@@ -5937,9 +6427,33 @@ class Chat:
     )
     _NOT_AN_APP = re.compile(
         # "files" alone is left out: "open files" usually means the file manager.
-        r"\b(?:file|folder|directory|document|pdf|website|site|url|http|www|tab|page|project|script|link)\b"
+        # "file manager" is an app (2026-12-15: it was refused, and BMO's own hint says to ask for it that way).
+        r"\b(?:file(?! (?:manager|browser|explorer|search))|folder|directory|document|pdf|website|site|url|http|www|tab|"
+        r"page|project|script|link)\b"
         r"|\.(?:com|org|net|py|txt|pdf)\b|/"
     )
+
+    _APP_ALIASES = {"files": "file manager", "my files": "file manager", "email": "mail", "e mail": "mail",
+                    "my email": "mail", "system monitor": "task manager", "activity monitor": "task manager"}
+
+    # "Open downloads", "open my documents folder" (hunt 2026-12-16: "I couldn't find an app called downloads"). Music,
+    # videos and pictures need "folder": "open my music" is the music on BMO's screen.
+    _HOME_FOLDER = re.compile(r"\b(?:my |the )?(?:(downloads?|documents?|desktop|home)(?: folder| directory)?|"
+                              r"(music|videos?|movies|pictures?|photos)(?: folder| directory))\b")
+    _FOLDER_NAMES = {"download": "Downloads", "document": "Documents", "desktop": "Desktop", "music": "Music",
+                     "video": "Videos", "movie": "Videos", "picture": "Pictures", "photo": "Pictures"}
+
+    def _open_home_folder(self, command, which):
+        from pathlib import Path
+        which = which.rstrip("s") if which not in ("home",) else which
+        path = Path.home() if which == "home" else Path.home() / self._FOLDER_NAMES.get(which, which.title())
+        spoken = "home" if which == "home" else path.name
+        if not path.is_dir():
+            return self._say_local(command, f"There's no {spoken} folder here.")
+        result = self._app_action("open", {"path": str(path)})
+        logger.info("FOLDER open {}: {}", spoken, "ok" if result.get("ok") else result.get("error"))
+        return self._say_local(command, f"Opening your {spoken} folder." if result.get("ok")
+                               else f"I couldn't open your {spoken} folder.")
 
     def _handle_app_launch(self, command, normalized):
         """Open an installed app by name, without any model, and verify it.
@@ -5954,11 +6468,16 @@ class Chat:
         if not found:
             return False
         verb, query = found.group(1), found.group(2).strip().rstrip(".!?,").strip()
+        folder = self._HOME_FOLDER.fullmatch(query.lower())
+        if folder:
+            return self._open_home_folder(command, folder.group(1) or folder.group(2))
         if self._NOT_AN_APP.search(query) or len(query.split()) > 5:
             return False  # files, folders, websites: the model + computer_control path
         catalog, probe = self._app_tools()
         if catalog is None:
             return False
+        # What people call them (2026-12-15: "files" asked between Catfish and another, "email" found nothing).
+        query = getattr(self, "_APP_ALIASES", {}).get(re.sub(r"^(?:the|my|an?)\s+", "", query.lower()), query)
         match = catalog.find(query)
         if match.entry is None or (verb == "start" and match.score < 90):
             if verb == "start":
@@ -7431,6 +7950,13 @@ class Chat:
 
     def _handle_maintenance_command(self, command):
         normalized = self._normalize_command_text(command)
+        # As Whisper writes it (2026-12-15: "back up BMO" and "backup BMO" weren't recognised, only "backup bemo").
+        normalized = re.sub(r"\b(?:bmo|beemo|b m o)\b", "bemo", re.sub(r"\bback up\b", "backup", normalized))
+        # Never a bare "back up": over a movie that means going back.
+        normalized = re.sub(r"^(?:(?:make|do|run|start) a (?:full )?backup|(?:full )?backup(?: of)? (?:everything|all|my data|"
+                            r"my stuff|bemo|yourself))$", "backup bemo", normalized)
+        normalized = re.sub(r"^(?:make a |do a )?(?:full )?backup(?: of)?(?: (?:everything|bemo|yourself))? to "
+                            r"(?:the )?(?:usb|usb drive|usb stick|drive)$", "backup bemo to usb", normalized)
 
         if normalized in {
             "backup bemo",
@@ -7609,7 +8135,9 @@ class Chat:
         # Session control is always local and never consumes an LLM turn. It is
         # intentionally not archived as conversation/project memory.
         # Whisper often ends it with a full stop ("go to sleep." went to Main twice, live 2026-10-20).
-        if normalized.strip(" .!?") in set(getattr(config, "VOICE_SLEEP_PHRASES", ("go to sleep",))):
+        if getattr(self, "_current_turn_explicit_wake", False) and self._is_good_night(normalized):
+            normalized = config.CANONICAL_SLEEP_PHRASE  # "Hey BMO, good night" (voice test 2026-12-16)
+        if self._is_sleep_command(normalized):
             # 2026-10-20: means back to standby (as "shutdown yourself" does): the
             # Supervisor stops BMO and his brain is unloaded; the next "Hey BMO" starts him again.
             self._compact_before_closing()  # a big project chat is tidied up first (2026-12-10)
@@ -7662,6 +8190,12 @@ class Chat:
             self.speak(response, display_text=shown)
             self._archive_local_exchange(command, shown)
             return True
+
+        from systems import pc_status
+        status_asked = pc_status.asked(normalized)
+        if status_asked:
+            return self._say_local(command, pc_status.temperature_reply() if status_asked == "temperature"
+                                   else pc_status.disk_reply())
 
         if self._HARDWARE_QUESTION.search(normalized):
             # Portability plan P3: what is inside this computer, read now and saved.
@@ -7754,6 +8288,10 @@ class Chat:
         if topic:
             if topic in CLOCK_TOPICS:
                 response = clock_reply(topic)
+            elif topic == "time_in":
+                response = self._time_in_reply(command)
+            elif topic == "version":
+                response = self._version_reply()
             elif topic in ("weather", "location"):
                 response = self._weather_reply(topic, command)
                 if not response:
@@ -8001,6 +8539,12 @@ class Chat:
                 logger.exception("Could not reinforce retrieved conversation memory")
         return "\n".join(pieces)
 
+    @staticmethod
+    def _date_line(now=None):
+        from datetime import datetime
+        now = now or datetime.now()
+        return f"Today is {now.strftime('%A')}, {now.strftime('%B')} {now.day}, {now.year}."
+
     def _ollama_messages(self, user_input="", *, tool_schema_chars=0, prefix_only=False, recorded=True):
         """Build a bounded, prefix-cache-friendly Ollama prompt.
 
@@ -8047,6 +8591,12 @@ class Chat:
             if owner_notes:
                 messages.append({"role": "system", "content": owner_notes})
                 used += len(owner_notes)
+        if not self.active_profile.get("project_tools"):
+            # Today's date (hunt 2026-12-16: "what year is it?" and "how many days until Christmas?" were guessed). The
+            # day only, here near the start: it changes once a day, so the reading of the chat is kept all day.
+            today = self._date_line()
+            messages.append({"role": "system", "content": today})
+            used += len(today)
         brains = self._project_brains()
         measurement_recall = ""
         if brains:
@@ -8206,8 +8756,10 @@ class Chat:
         log_given = False
 
         if config.ENABLE_TASK_LEDGER and turn_budget > 200:
+            # On a turn a job carries on into, the request is the chat's first message already (2026-12-16).
+            carried_on = str(user_input or "").startswith(getattr(self, "KEEP_GOING_MARK", "\0"))
             task_context = self.task_ledger.prompt_context(
-                max_checkpoints=config.TASK_CONTEXT_MAX_CHECKPOINTS
+                max_checkpoints=config.TASK_CONTEXT_MAX_CHECKPOINTS, **({"request_limit": 400} if carried_on else {})
             )
             if task_context:
                 cap = min(turn_budget - turn_used, min(max(900, int(budget * 0.16)), 6500))
@@ -8262,6 +8814,9 @@ class Chat:
             and self.project_manager.active_slug
             and turn_budget - turn_used > 300
             and self._project_context_wanted(user_input)
+            # Not on a turn a job carries on into (2026-12-15): its record says where things stand and he reads the
+            # files himself; the snippets (about 13,000 characters) cost a minute and could be out of date.
+            and not str(user_input or "").startswith(getattr(self, "KEEP_GOING_MARK", "\0"))
         ):
             try:
                 project_context = self.project_manager.context_for_query(user_input)
@@ -8615,17 +9170,18 @@ class Chat:
                 "type": "function",
                 "function": {
                     "name": "computer_control",
-                    "description": (
+                    "description": getattr(self, "_computer_control_description", lambda: "")() or (
                         "Operate the logged-in Bemo user's computer through the Supervisor. Every role may use it. "
                         "Actions and args: status {}; list {path,limit}; read_text {path,start_line,start_column,max_lines,max_bytes}; "
-                        "write_text {path,content}; mkdir {path,parents,exist_ok}; copy/move {path,destination}; "
+                        "write_text {path,content}; append_text {path,content} (adds to the end: big files in parts); mkdir {path,parents,exist_ok}; copy/move {path,destination}; "
                         "delete {path,recursive}; open {path}; launch/run/admin_run {argv,cwd,stdin,timeout}; "
                         "processes {query,limit}; terminate {pid,force}; screenshot {path?}; desktop_status {}; "
                         "mouse_move {x,y}; mouse_click {button,clicks}; scroll {amount}; type_text {text,delay_ms}; "
                         "key_press {key}; hotkey {keys}. Destructive/high-impact actions pause for user confirmation. "
                         "Never claim an app action you did not do. To press a named button or tab in an app, do not "
                         "click blindly: tell the owner to say 'Hey BMO, press <name> in <app>'. "
-                        "admin_run always requires confirmation plus OS authorization. Never bypass confirmation."
+                        "admin_run always requires confirmation plus OS authorization. Never bypass confirmation. "
+                        "For files in the open project, use the project tools instead."
                     ),
                     "parameters": {
                         "type": "object",
@@ -8634,7 +9190,8 @@ class Chat:
                             "action": {
                                 "type": "string",
                                 "enum": [
-                                    "status", "list", "read_text", "write_text", "mkdir", "copy", "move", "delete",
+                                    "status", "list", "read_text", "write_text", "append_text", "mkdir", "copy", "move",
+                                    "delete",
                                     "open", "launch", "run", "admin_run", "processes", "terminate", "screenshot",
                                     "desktop_status", "mouse_move", "mouse_click", "scroll", "type_text", "key_press", "hotkey"
                                 ],
@@ -8831,23 +9388,40 @@ class Chat:
                 is_execution = action in {"run", "launch", "open"}
                 if is_execution:
                     self._computer_execution_attempted = True
+                nested = arguments.get("args")
+                payload = dict(nested) if isinstance(nested, dict) else {k: v for k, v in arguments.items() if k not in {"action", "args"}}
+                if action in {"write_text", "append_text"} and (not str(payload.get("path") or "").strip()
+                                                                 or payload.get("content") is None):
+                    # Its path or its text never arrived (2026-12-16: a two-minute write came through as the action
+                    # alone, and the Supervisor's own error was all he heard back).
+                    logger.info("COMPUTER {} arrived without its path or content", action)
+                    return (f"Not done: that {action} arrived without its path or its content, so nothing was saved. "
+                            "Send it again with both" + (f", or save the file with {self._whole_file_tool()}"
+                                                          if self._writes_whole_files() else "") + ".")
+                if (action not in self._JOB_COMPUTER_ACTIONS and self.active_profile.get("project_tools")
+                        and self._project_mode()):
+                    # 2026-12-16: run and admin_run reached the Supervisor, whose replies were about the format, so he
+                    # took them for his mistake and tried seven more ways to install a launcher.
+                    self._note_owner_wall()
+                    return ("Not done: during a project job, computer control only lists, reads and writes files; "
+                            "programs don't run and the desktop isn't used. Test with run_project_check. "
+                            + self.OWNER_STEP)
+                # A file in the open project is the project's own business: it needs no Supervisor (2026-12-15).
+                in_project = self._project_file_action(action, payload, writable=bool(self.active_profile.get("project_tools")))
+                if in_project is not None:
+                    return in_project
                 if not self.supervisor:
                     if is_execution:
                         self._computer_execution_last_error = "Supervisor is not connected."
                     return "Computer control is unavailable because the Supervisor is not connected."
-                nested = arguments.get("args")
-                payload = dict(nested) if isinstance(nested, dict) else {k: v for k, v in arguments.items() if k not in {"action", "args"}}
-                in_project = self._project_file_action(action, payload, writable=bool(self.active_profile.get("project_tools")))
-                if in_project is not None:
-                    return in_project
                 if self.active_profile.get("project_tools"):
                     if action == "write_text":
                         payload = self._keep_earlier_program(self._code_file_destination(payload))
                     else:
                         payload = self._follow_code_redirects(payload)
-                    if action in {"open", "launch"} and not self._OPEN_ASKED.search(
-                            str(getattr(self, "_agent_request", ""))):
+                    if action in {"open", "launch"} and not self._OPEN_ASKED.search(self._owners_words()):
                         # Live 2026-10-19: Coding opened the game in an editor nobody asked for.
+                        self._note_owner_wall()
                         return ("Not done: the owner didn't ask to open or run anything. Say where the file "
                                 "is saved instead.")
                 missing = self._missing_path_reply(action, payload)
@@ -8863,6 +9437,17 @@ class Chat:
                         float(payload.get("timeout", config.COMPUTER_ACTION_TIMEOUT_SECONDS) or config.COMPUTER_ACTION_TIMEOUT_SECONDS) + 5.0,
                     ),
                 )
+                if result.get("confirmation_required") and self.active_profile.get("project_tools") and self._project_mode():
+                    # A coding brain on a job doesn't stop to wait for an OK nobody's there to give (the owner,
+                    # 2026-12-15: "completes it all on his own without approvals"): checks need none, so he's sent
+                    # there and keeps working. Other programs on the computer still wait for the owner.
+                    logger.info("COMPUTER {} needs the owner's OK; the coding brain is sent to run_project_check", action)
+                    self._note_owner_wall()
+                    return ("Not run: that needs the owner's OK, and they may be away, so don't wait for it. In this "
+                            "project, run tests and checks with run_project_check instead: python-unittest or pytest "
+                            "for tests (they can start the relay or server themselves), python-gui-smoke to start the "
+                            "app on a hidden screen, python-package to build the executable. They need no OK. "
+                            + self.OWNER_STEP)
                 if result.get("confirmation_required"):
                     self._computer_action_pending = True
                     self._computer_action_pending_summary = str(result.get("summary") or action)
@@ -8888,7 +9473,7 @@ class Chat:
                     if value not in self._selected_image_paths:
                         self._selected_image_paths.append(value)
                     self.task_ledger.add_asset(value, kind="image")
-                return json.dumps(result, indent=2, default=str)
+                return json.dumps(result, indent=2, default=str) + self._outside_import_note(action, result)
             if name == "set_project_fact":
                 fact = self.project_manager.set_project_fact(
                     arguments["key"],
@@ -9011,6 +9596,27 @@ class Chat:
             {
                 "type": "function",
                 "function": {
+                    "name": "replace_project_lines",
+                    "description": ("Replace lines start_line to end_line of a project file (numbered as read_project_file "
+                                    "shows them) with new_text, so old code isn't typed out again. first_line is the "
+                                    "current text of start_line, as a check. Use it for large changes; empty new_text "
+                                    "deletes the lines."),
+                    "parameters": {
+                        "type": "object",
+                        "required": ["path", "start_line", "end_line", "first_line", "new_text"],
+                        "properties": {
+                            "path": {"type": "string"},
+                            "start_line": {"type": "integer", "minimum": 1},
+                            "end_line": {"type": "integer", "minimum": 1},
+                            "first_line": {"type": "string"},
+                            "new_text": {"type": "string"},
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
                     "name": "show_project_diff",
                     "description": "Show the current uncommitted Git diff for the active project.",
                     "parameters": {"type": "object", "properties": {}},
@@ -9021,19 +9627,29 @@ class Chat:
                 "function": {
                     "name": "run_project_check",
                     "description": ("Run a predefined project check or build, never an arbitrary shell command. "
-                                    "python-gui-smoke starts each Tkinter app on a hidden screen and presses every "
-                                    "button once. python-unittest discovers and runs standard-library Python tests. "
+                                    "python-gui-smoke starts each Tkinter or Qt app on a hidden screen and presses every "
+                                    "button once. python-unittest discovers and runs standard-library Python tests; "
+                                    "pattern runs one test file, such as test_protocol.py. python-import imports each of "
+                                    "the project's own modules inside the project. python-libraries lists the libraries "
+                                    "installed in the Python the checks use. "
+                                    "java-test runs a Maven project's tests when it has a pom.xml; otherwise it compiles every "
+                                    ".java file and runs each class whose name ends in Test or Tests through its main method, "
+                                    "so JUnit needs a pom.xml. "
                                     "python-package builds the saved Python entry point into a standalone "
-                                    "Linux executable and returns its path. Include any dynamic asset files in data."),
+                                    "Linux executable named name, starts it on a hidden screen for 10 seconds, and returns "
+                                    "its path. Include any dynamic asset files in data."),
                     "parameters": {
                         "type": "object",
                         "required": ["kind"],
                         "properties": {
                             "kind": {
                                 "type": "string",
-                                "enum": ["python-compile", "python-unittest", "python-gui-smoke", "python-package", "pytest", "npm-test", "cargo-test",
-                                         "go-test"],
+                                "enum": ["python-compile", "python-unittest", "python-import", "python-libraries",
+                                         "python-gui-smoke", "python-package", "pytest", "npm-test", "cargo-test",
+                                         "go-test", "java-test"],
                             },
+                            "pattern": {"type": "string", "description": "One test file for python-unittest."},
+                            "name": {"type": "string", "description": "The executable's name for python-package."},
                             "path": {"type": "string", "description": "Saved Python entry point for python-package."},
                             "data": {"type": "array", "items": {"type": "string"},
                                      "description": "Extra files to bundle for python-package, relative to the entry point."},
@@ -9083,35 +9699,80 @@ class Chat:
                 if not arguments["old_text"] and not pm._safe_workspace_path(path, writing=True).exists():
                     result = pm.write_workspace_file(path, arguments["new_text"])
                 elif not arguments["old_text"]:
-                    raise ValueError("Use write_project_file to write a whole file.")
+                    raise ValueError(f"That file already exists: to replace all of it, use {self._whole_file_tool()} "
+                                     "with its path; to change part, use replace_project_lines or give the exact "
+                                     "old_text.")
                 else:
                     result = pm.replace_workspace_text(path, arguments["old_text"], arguments["new_text"],
                                                        int(arguments.get("count", 1)))
                 self._project_tool_wrote = True
                 return result + (self._record_moved_file(raw, path) if moved else "")
+            if name == "replace_project_lines":
+                path = self._moved_name(arguments["path"])
+                if pm.outside_workspace(path):
+                    raise ValueError("Use the project-relative path of the file to edit.")
+                result = pm.replace_workspace_lines(path, int(arguments["start_line"]), int(arguments["end_line"]),
+                                                    str(arguments.get("first_line", "")), str(arguments.get("new_text", "")))
+                self._project_tool_wrote = True
+                return result
             if name == "show_project_diff":
                 return pm.git_diff()
             if name == "run_project_check":
                 kind = str(arguments.get("kind", ""))
                 if kind == "python-package":
-                    return self._build_project_executable(arguments.get("path", ""), arguments.get("data", ()))
+                    return self._build_project_executable(arguments.get("path", ""), arguments.get("data", ()),
+                                                          name=str(arguments.get("name") or ""))
                 if not self._project_check_approved(kind):
                     return ("Not run: the owner didn't approve running the project's code this time. The files are "
                             "saved; the check runs when they ask for it.")
                 timeout = config.PROJECT_TOOL_CHECK_TIMEOUT_SECONDS
+                if re.sub(r"[^a-z0-9]+", "-", kind.lower()).strip("-") in {"python-unittest", "pytest"}:
+                    timeout = int(getattr(config, "PROJECT_TEST_TIMEOUT_SECONDS", timeout))  # integration tests need longer
                 if re.sub(r"[^a-z0-9]+", "-", kind.lower()).strip("-") == "python-gui-smoke":
                     apps = pm.gui_smoke_apps(pm.active_slug)
                     report = pm.run_project_check(kind, timeout, apps=apps)
                     if report.startswith("exit="):
                         self._gui_checked = {**getattr(self, "_gui_checked", {}), **apps}
-                    return report
-                return pm.run_project_check(kind, timeout)
+                    return report + self._missing_module_note(report, pm.active_workspace)
+                one = str(arguments.get("pattern") or "")
+                report = pm.run_project_check(kind, timeout, **({"pattern": one} if one else {}))
+                return report + self._missing_module_note(report, pm.active_workspace)
             return f"Unknown project tool: {name}"
+        except FileNotFoundError as exc:
+            # "Tool error: FileNotFoundError: tests" left Heavy guessing (live 2026-12-14): say what it means.
+            logger.info("Project tool {}: {} isn't in the project", name, exc)
+            return (f"Not found: there's no {exc} in the project. list_project_files shows what's there; "
+                    f"{self._whole_file_tool()} makes a new file (its folders too).")
+        except ValueError as exc:  # an edit that didn't match, a line that isn't there: the brain's to fix, not a crash
+            logger.info("Project tool {} refused: {}", name, type(exc).__name__)
+            return f"Tool error: {type(exc).__name__}: {exc}"
         except Exception as exc:
             logger.exception("Project tool {} failed", name)
             return f"Tool error: {type(exc).__name__}: {exc}"
 
-    def _build_project_executable(self, path, data=()):
+    @staticmethod
+    def _missing_module_note(report, workspace=None):
+        """A check that failed on a library BMO's own Python doesn't have says so plainly (2026-12-15: checks run on BMO's
+        Python, which has no websockets or pytest, so a WebSocket relay's tests can only fail that way)."""
+        missing = sorted(set(re.findall(r"\bNo module named '?([A-Za-z0-9_]+)\b", str(report))))
+        missing = [m for m in missing if m not in {"__main__"}]
+        if workspace is not None:
+            # His own module (protocol.py, a package folder): an import path problem, not a library to install.
+            ours = [m for m in missing if any(Path(workspace).rglob(f"{m}.py")) or any(
+                p.is_dir() for p in Path(workspace).rglob(m) if ".git" not in p.parts)]
+            missing = [m for m in missing if m not in ours]
+            if ours and not missing:
+                names = ", ".join(ours)
+                return (f"\n[{names} is your own module in this project, not a library: the check couldn't import it "
+                        "from where the tests run. Fix the import path (or the test's location) and run the check again.]")
+        if not missing:
+            return ""
+        names = ", ".join(missing)
+        return (f"\n[{names} isn't installed in the Python the checks run on, and you can't install it yourself. Don't "
+                f"retry or rewrite for it: list it in requirements.txt, say in your summary that the owner must install "
+                f"it (pip install {' '.join(missing)}), and test everything you can with the standard library.]")
+
+    def _build_project_executable(self, path, data=(), *, name=""):
         pm = self.project_manager
         if not pm.active_slug:
             return "Open the project containing the Python file first."
@@ -9134,18 +9795,40 @@ class Chat:
             return f"I couldn't read the Python source. {exc}"
         try:
             options = {"data": data} if data else {}
-            report = pm.run_project_check("python-package", 180, path=str(path), **options)
+            name = name or getattr(self, "_project_package_names", {}).get(str(path), "")
+            if name:
+                options["name"] = name
+                self.__dict__.setdefault("_project_package_names", {})[str(path)] = name
+            # Ten minutes (2026-12-15): a PySide6 app takes several to collect and pack; three cut it off.
+            report = pm.run_project_check("python-package", int(getattr(config, "PROJECT_PACKAGE_TIMEOUT_SECONDS", 600)),
+                                          path=str(path), **options)
         except (OSError, ValueError) as exc:
             report = f"Executable build failed. {exc}"
         self._project_package_results = {**getattr(self, "_project_package_results", {}),
                                          str(path): (report, digest, tuple(data))}
         return report
 
+    PACKAGE_BUILT = "I built the executable. It's in the project's dist folder."
+    PACKAGE_FAILED = "The executable build didn't work."
+
+    def _package_spoken(self, report):
+        """What's said about a build: a sentence, never the path or the build log (run 3, 2026-12-15: "Executable built
+        at /home/bemo/.cache/..." was read aloud, and a failure would have read up to 4,000 characters of log)."""
+        text = str(report or "")
+        if text.startswith("exit=0\n") and "Executable built at" in text:
+            return self.PACKAGE_BUILT
+        if text.startswith("exit=") or "Executable build failed" in text or len(text) > 300:
+            return self.PACKAGE_FAILED + self._details_hint()
+        return text
+
     @staticmethod
     def _wants_project_executable(request):
         for line in re.split(r"[.!?](?:\s+|$)|\n", str(request)):
-            if (re.search(r"\b(?:build|package|bundle|turn|make|compile|create)\b.{0,90}\bexecutable\b", line, re.I)
-                    and not re.search(r"\b(?:don't|do not|never|without)\b", line, re.I)):
+            asked = (re.search(r"\b(?:build|building|built|package|packaged|packaging|bundle|turn|make|compile|create)\b.{0,90}\bexecutable\b",
+                               line, re.I)
+                     or re.search(r"\bexecutable\b.{0,60}\b(?:python-package|pyinstaller)\b", line, re.I)
+                     or re.search(r"\bpython-package\b", line, re.I))
+            if asked and not re.search(r"\b(?:don't|do not|never|without)\b", line, re.I):
                 return True
         return False
 
@@ -9165,12 +9848,42 @@ class Chat:
                     report = self._build_project_executable(path, data)
             return report.removeprefix("exit=0\n")
         pm = self.project_manager
-        written = getattr(pm, "written", ()) or ()
-        paths = dict.fromkeys(str(path) for path in written if str(path).lower().endswith(".py"))
+        # Every file the job saved, over all its turns (2026-12-15: a job finished by a keep-going turn looked only at
+        # that turn's files, and one fixed protocol.py would have been built as the app).
+        written = list(getattr(self, "_job_files", []) or []) + list(getattr(pm, "written", ()) or ())
+        paths = dict.fromkeys(str(path) for path in written if str(path).lower().endswith(".py")
+                              and (pm.active_workspace / str(path)).is_file())
+        # The app is the one that opens a window and starts itself (2026-12-15: BMO asked the owner which file mid-job):
+        # asked only when that isn't one file. A test or helper module is never built as the app.
+        apps = [p for p in paths if self._starts_a_window(p)]
+        if not apps:
+            # The window's file started by another (2026-12-16: main.py starts ui.py): that file is the app.
+            workspace = pm.active_workspace
+            windows = [p for p in paths if "tests" not in Path(p).parts
+                       and re.search(r"\b(?:mainloop\(|QApplication\(|pygame\.display\.set_mode\b|exec\(\))",
+                                     (workspace / p).read_text(encoding="utf-8", errors="replace"))]
+            apps = list(dict.fromkeys(e for w, e in ((w, pm._app_entry(workspace, w)) for w in windows)
+                                      if self._starts_a_window(e) or e != w and pm._MAIN_GUARD.search(
+                                          (workspace / e).read_text(encoding="utf-8", errors="replace"))))
+        if len(apps) == 1:
+            paths = {apps[0]: None}
+        elif not apps:
+            paths = {p: None for p in paths if "tests" not in Path(p).parts and not Path(p).name.startswith("test_")}
         if len(paths) == 1:
             return self._build_project_executable(next(iter(paths))).removeprefix("exit=0\n")
         return ("I need the Python entry point to build the executable. "
                 "Say or type build executable followed by its .py path.")
+
+    def _starts_a_window(self, relative):
+        """A Python file that runs itself and opens a desktop window (Tkinter, Qt, pygame): the app to package."""
+        try:
+            text = self.project_manager._safe_workspace_path(relative).read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            return False
+        if "tests" in Path(relative).parts or Path(relative).name.startswith("test_"):
+            return False
+        return (bool(re.search(r"\bif __name__ == ['\"]__main__['\"]", text))
+                and bool(re.search(r"\b(?:mainloop\(|QApplication\(|pygame\.display\.set_mode\b|exec\(\))", text)))
 
     def _into_project(self, path):
         """A file a brain names by a path outside the open project goes in the project under its own name, where
@@ -9186,11 +9899,36 @@ class Chat:
             return text, ""
         return name, self._moved_tool_note(name)
 
+    # What a brain on a job is told when the step it wants is the owner's to do (2026-12-16: told only "keep working",
+    # Heavy spent 27 minutes trying every other way to put a launcher in the owner's menu).
+    OWNER_STEP = ("If what's left can only be done outside the project or on the owner's computer, stop and say exactly "
+                  "what the owner should do in your final answer.")
+
+    # What computer control does on a project job: files, and a look at what's running.
+    _JOB_COMPUTER_ACTIONS = frozenset({"status", "list", "read_text", "write_text", "append_text", "mkdir", "copy", "move",
+                                       "delete", "processes"})
+    # Asked once a job when what's left is partly the owner's (2026-12-16: "I'll create the launcher file in the project,
+    # then give you the exact commands to install it:" ended the job without the commands).
+    OWNER_GAP = "Some of what's left can only be done by the owner, so the final answer should give the exact steps."
+
+    def _note_owner_wall(self):
+        """This turn ran into something only the owner can do: a program run, a place outside the project."""
+        self._turn_owner_walls = getattr(self, "_turn_owner_walls", 0) + 1
+
+    def _owners_words(self):
+        """The owner's own request this turn: on a turn a job carried on into, the request that started the job, not
+        BMO's own "keep going" (2026-12-16: a launch was refused as unasked-for, and a place the owner named was missed)."""
+        request = str(getattr(self, "_agent_request", "") or "")
+        if request.startswith(getattr(self, "KEEP_GOING_MARK", "\0")):
+            request = str(getattr(self, "_job_request", "") or "")
+        return request
+
     @staticmethod
     def _moved_tool_note(name):
-        return f" (The path you gave is outside the project, so it's in the project as {name}.)"
+        return f" (The path you gave is outside the project, so it's in the project as {name}. {Chat.OWNER_STEP})"
 
     def _record_moved_file(self, raw, destination):
+        self._note_owner_wall()
         if not hasattr(self, "_moved_paths"):
             self._moved_paths = {}
         self._moved_paths[str(Path(raw).expanduser())] = destination
@@ -9207,7 +9945,7 @@ class Chat:
         """Whether the owner's request names this place: the whole path, or a folder of it by name ("save it to my
         Desktop"). Then a file goes there, by a computer action; any other place outside the project is a brain's slip
         and the file lands in the project (2026-12-13: one rule for every way a file is written)."""
-        request = str(getattr(self, "_agent_request", "") or "").lower()
+        request = self._owners_words().lower()
         if not request:
             return False
         path = Path(path)
@@ -9254,6 +9992,9 @@ class Chat:
     def _moved_name(self, path):
         """A file the brain wrote this turn by a path outside the project is read back from where it went."""
         text = str(path or "").strip()
+        draft = (getattr(self, "_turn_drafts", None) or {}).get(text)
+        if draft:
+            return draft
         if not self.project_manager.outside_workspace(text):
             return path
         return getattr(self, "_moved_paths", {}).get(str(Path(text).expanduser()), path)
@@ -9281,8 +10022,8 @@ class Chat:
             return False
 
     # The owner's approved wording (2026-12-13); it had been changed without their OK in c516f5f.
-    TRIED_APP_WORKS = "I tried {name} on a hidden screen: it started, and every button worked."
-    TRIED_APP_CRASHED = "I tried {name} on a hidden screen, and it crashed. Say fix it, and I'll fix it."
+    TRIED_APP_WORKS = "I tried the app on a hidden screen: it started, and every button worked."
+    TRIED_APP_CRASHED = "I tried the app on a hidden screen, and it crashed."
 
     def _try_new_app(self):
         """After a coding turn that saved a Tkinter app without trying it, BMO tries it himself (python-gui-smoke), with
@@ -9326,11 +10067,311 @@ class Chat:
             return {}
         return pm.gui_smoke_apps(pm.active_slug, getattr(pm, "written", ()), limit=None)
 
+    # A coding job keeps going by itself (the owner, 2026-12-15: "gets the job and completes it all on his own"): when a
+    # turn ends with work still open, the next turn is queued like a typed message, up to KEEP_GOING_TURNS times in a
+    # row, and only while each turn saves something or runs a check. Esc or "stop" ends it, as for any turn.
+    KEEP_GOING_MARK = "[BMO, keep going] "
+
+    def _queue_job_continuation(self, unfinished):
+        if not (getattr(self, "active_profile_name", None) and self.active_profile.get("project_tools")
+                and self._project_mode()) or self._turn_cancelled() or getattr(self, "_turn_abort_reason", None):
+            return
+        pm = self.project_manager
+        # This turn's own work: both lists start empty each turn (the work log takes the written files).
+        progress = len(getattr(pm, "written", ()) or ()) + len(getattr(self, "_project_check_evidence", []) or [])
+        state = getattr(self, "_keep_going", None) or {"count": 0, "progress": None}
+        stopped = ""
+        if state["count"] and not progress:
+            stopped = "the last turn saved nothing and ran no checks"
+        elif state["count"] >= int(getattr(config, "KEEP_GOING_TURNS", 6)):
+            stopped = f"{state['count']} turns in a row already"
+        if stopped:
+            logger.info("JOB not continued: {}", stopped)
+            # Said, not only logged (2026-12-15), and "keep going" carries the same job on (_handle_one_request).
+            self._job_waiting = unfinished
+            try:
+                self.speak(self.JOB_PAUSED)
+            except Exception:  # the job's end isn't held up by the voice
+                logger.warning("JOB paused, but saying so failed")
+            return
+        self._keep_going = {"count": state["count"] + 1, "progress": progress}
+        from systems.typing_box import Typed
+        self._typed_inbox().append(Typed(self._keep_going_message(unfinished)))
+        logger.info("JOB continues by itself ({} of {})", self._keep_going["count"], getattr(config, "KEEP_GOING_TURNS", 6))
+
+    JOB_PAUSED = "I've stopped working on this job by myself for now. Say keep going to carry on."
+    JOB_STILL_WORKING = "I'm still working on that job."
+
+    def _drop_queued_keep_going(self):
+        """BMO's own "keep going" queued for the last job, dropped when the owner asks something new (2026-12-16: it
+        would have run after the owner's new request, carrying the old job's "still open")."""
+        inbox = self._typed_inbox()
+        for queued in [x for x in list(inbox) if str(x).startswith(self.KEEP_GOING_MARK)]:
+            inbox.remove(queued)
+
+    def _keep_going_message(self, unfinished):
+        """BMO's own message that carries a coding job on into its next turn."""
+        standing = self._job_standing()
+        return (f"{self.KEEP_GOING_MARK}Keep going on the job you were given; it isn't finished. Still open: {unfinished} "
+                "Don't start over and don't stop at a plan: finish the remaining files, run the checks with "
+                "run_project_check, fix what fails, then give the final summary." + (f"\n\n{standing}" if standing else ""))
+
+    # The owner carrying a paused job on (2026-12-15), with the other ways to say it and Whisper's versions.
+    _OWNER_CONTINUES = re.compile(
+        r"^(?:(?:ok|okay|yes|yeah|sure|please|alright|all right|go ahead and|now)\s+)*"
+        r"(?:keep going|keep on going|keep working|keep at it|carry on|go on|continue|keep go in|keep goin|keep doing it|"
+        r"finish (?:it|the job|the project|up)|get back to (?:it|work|the job)|resume(?: the job)?|"
+        r"fix (?:it|that|the app|the crash|the bug)|fix it please)"
+        r"(?:\s+(?:on|with)\s+(?:it|the job|the project|the code|the app))?(?:\s+(?:please|then|now))*$")
+
+    def _media_holds_keep_going(self):
+        """"Keep going" resumes a movie, a game's video or music first (the pause / resume command), paused music too
+        (2026-12-16)."""
+        for check in ("_game_or_video_open", "_music_playing", "_music_paused"):
+            try:
+                if getattr(self, check)():
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _music_paused(self):
+        """Music is on but paused, so "keep going" is for it."""
+        try:
+            status = self._music("status")
+            return bool(status.get("paused")) and bool(status.get("song") or status.get("station"))
+        except Exception:
+            return False
+
+    def _owner_continues(self, request):
+        try:
+            said = self._heard(request)
+        except Exception:
+            said = re.sub(r"[^a-z ]+", " ", str(request or "").lower())
+        said = re.sub(r"^(?:hey\s+)?(?:bmo|bemo|beemo)\s+", "", re.sub(r"\s+", " ", said).strip())
+        return bool(self._OWNER_CONTINUES.match(said))
+
+    def _nudge(self, messages, text):
+        """BMO's word to a brain mid-run. A brain that thinks but can't keep its thinking in the prompt (Engineering:
+        no preserve_thinking in its chat format) gets it inside the last tool result, since a new message there
+        rewrites how every earlier step is shown and the engine reads the whole run again (2026-12-16). The others get
+        it as its own message, as before."""
+        model = str((getattr(self, "active_profile", None) or {}).get("model") or "")
+        spec = (getattr(config, "ENGINE_MODELS", {}) or {}).get(model) or {}
+        thinks_unkept = "--reasoning-format" in [str(f) for f in spec.get("flags", [])] and not spec.get("keep_thinking")
+        if thinks_unkept and messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool":
+            messages[-1] = dict(messages[-1], content=f"{messages[-1].get('content', '')}\n\n[BMO: {text}]")
+        else:
+            messages.append({"role": "system", "content": text})
+
+    def _job_wants_tests(self, user_input):
+        """The job asked for its tests to run (2026-12-16: the question after unchecked code added a round to every one
+        of Fast Coding's quick edits). A turn the job carried on into is judged on the owner's request."""
+        request = str(user_input or "")
+        if request.startswith(getattr(self, "KEEP_GOING_MARK", "\0")):
+            request = getattr(self, "_job_request", "") or ""
+        return bool(self._PROJECT_VERIFICATION.search(request))
+
+    # The last sentence announcing more work: "Let me try a different approach", "Now I'll write the client:". Not "Let
+    # me know if you need anything else" or "I'll be here".
+    _ANNOUNCES_MORE = re.compile(
+        r"(?:^|[.!?:]\s+)(?:let me (?!know)|let's |next,? i |now i(?:'ll| will) |i'm going to |i need to |"
+        r"i(?:'ll| will) (?:now |next |then )?(?:try|fix|write|add|update|create|run|rewrite|implement|change|finish|"
+        r"build|test|check|make|move|save)\b)[^.!?]*[.!?:]?\s*$", re.I)
+
+    # Files a request names for the job to make: code and docs, never a data file like habits.json that the app makes
+    # when it runs.
+    _NAMED_FILE = re.compile(r"(?<![\w./-])((?:[\w-]+/)*[\w-]+\.(?:py|md)|requirements(?:-[\w-]+)?\.txt|pyproject\.toml)(?![\w-])")
+    # Words just before a name that mean it isn't wanted in the end: "delete old.py", "rename a.py to b.py", "no README".
+    _NOT_WANTED = re.compile(r"\b(?:delete|deleting|remove|removing|rename|renaming|move|moving|drop|without|instead of|"
+                             r"replace|replacing|don't|do not|never|no|skip|old)\b[^.\n]*$", re.I)
+    _GAP_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".pytest_cache", ".mypy_cache"}
+
+    def _named_files_missing(self, request, workspace):
+        """The files the request names that aren't in the project (2026-12-16: the client's tests and requirements.txt
+        never existed, and the job was called done; ui.py was deleted along the way). "store.py" is found as
+        habit_tracker/store.py, and so is a file moved into a folder. The README has its own sentence."""
+        wanted = []
+        for found in self._NAMED_FILE.finditer(request):
+            named = found.group(1)
+            if (named in wanted or Path(named).name.lower().startswith("readme")
+                    or self._NOT_WANTED.search(request[max(0, found.start() - 40):found.start()])):
+                continue
+            wanted.append(named)
+        if not wanted:
+            return []
+        have = set()
+        for folder, dirs, files in os.walk(workspace):
+            dirs[:] = [d for d in dirs if d not in self._GAP_SKIP_DIRS and not d.startswith(".")]
+            relative = Path(folder).relative_to(workspace).as_posix()
+            have.update(f if relative == "." else f"{relative}/{f}" for f in files)
+        return [n for n in wanted if not any(h == n or h.endswith("/" + n) for h in have)]
+
+    # An answer that needs the owner: their OK, or something done outside the project or on their computer.
+    _NEEDS_OWNER = re.compile(
+        r"\b(?:approv(?:e|al|ed|ing)|permission|the owner|your ok(?:ay)?|sudo|root access|admin(?:istrator)? (?:rights|"
+        r"access)|system (?:location|folder|directory)|outside (?:the|this) project|prompt you|on your (?:computer|system|"
+        r"desktop|machine)|you(?:'ll| will)? need to|please (?:run|install|copy|move|open))\b", re.I)
+
+    def _job_gaps(self, user_input, answer, verification=""):
+        """What still keeps a coding job from being done, from BMO's own look at it (2026-12-16: a job was called done
+        while main.py held a placeholder and didn't compile, the app check had crashed, the network tests were skipped,
+        and his last words were "Let me try a different approach"). '' when nothing does."""
+        try:
+            if not (self.active_profile.get("project_tools") and self._project_mode()):
+                return ""
+            pm = self.project_manager
+            workspace = pm._workspace(pm.active_slug)
+        except Exception:
+            return ""
+        request = str(user_input or "")
+        carried_on = request.startswith(getattr(self, "KEEP_GOING_MARK", "\0"))
+        if carried_on:
+            request = getattr(self, "_job_request", "") or ""
+        elif not getattr(pm, "written", None):
+            return ""  # nothing made this turn: a question about the project, not a job to carry on
+        gaps = []
+        names = list(dict.fromkeys(list(getattr(self, "_job_files", []) or []) + list(getattr(pm, "written", ()) or ())))
+        broken, notes = [], []
+        for name in names:
+            path = workspace / name
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if self._BMO_NOTE.search(text.strip()):
+                notes.append(name)
+            elif name.endswith(".py"):
+                try:
+                    compile(text, name, "exec")
+                except SyntaxError:
+                    broken.append(name)
+        if notes:
+            gaps.append(f"{', '.join(notes[:4])} holds BMO's note instead of real content.")
+        if broken:
+            gaps.append(f"{', '.join(broken[:4])} doesn't compile.")
+        tests = str(verification or "") + "\n" + str(getattr(self, "_last_test_output", "") or "")
+        skipped = re.search(r"skipped=(\d+)", tests)
+        if skipped and self._PROJECT_VERIFICATION.search(request):
+            gaps.append(f"{skipped.group(1)} tests were skipped, so what they cover isn't tested.")
+        missing = self._named_files_missing(request, workspace)
+        if missing:
+            gaps.append(f"{', '.join(missing[:4])} {'isn' if len(missing) == 1 else 'aren'}'t written yet.")
+        if (re.search(r"\bREADME\b", request, re.I) and not self._NOT_WANTED.search(request.split("README")[0][-40:])
+                and not any((workspace / n).is_file() and (workspace / n).stat().st_size > 0
+                            for n in ("README.md", "README.txt", "README"))):
+            gaps.append("The README isn't written yet.")
+        checks = getattr(self, "_job_checks", None) or {}
+        if checks.get("python-gui-smoke", (True, ""))[0] is False:
+            gaps.append("The app check found a crash.")
+        tail = str(answer or "").strip()[-300:]
+        # Not a step only the owner can do (2026-12-16: "I need to write the desktop file to the correct system location"
+        # carried the job on for 27 minutes of refused actions): what it needs from them, or a turn that ran into such a
+        # wall and checked nothing.
+        walled = getattr(self, "_turn_owner_walls", 0) and not (getattr(self, "_project_check_evidence", None) or [])
+        if self._ANNOUNCES_MORE.search(tail):
+            if not (walled or self._NEEDS_OWNER.search(tail)):
+                gaps.append("The last answer said there was more to do.")
+            elif not getattr(self, "_owner_steps_asked", False):
+                self._owner_steps_asked = True  # once a job: a second time, his answer stands
+                gaps.append(self.OWNER_GAP)
+        return " ".join(gaps)
+
+    def _code_unchecked(self):
+        """Code was saved this turn and no check has passed on the files as they are now."""
+        revision = self._code_revision()
+        if not revision or not self._project_mode():
+            return False
+        evidence = getattr(self, "_project_check_evidence", None) or []
+        return not any(passed and rev == revision for _kind, passed, rev in evidence)
+
+    def _failing_check_unchanged(self):
+        """The kind of this turn's last check when it failed and no code has changed since, else None."""
+        evidence = getattr(self, "_project_check_evidence", None) or []
+        if not evidence or not self._project_mode():
+            return None
+        kind, passed, revision = evidence[-1]
+        return kind if passed is False and revision == self._code_revision() else None
+
+    def _job_standing(self, at_trim=False):
+        """Where the job stands, from BMO's own record, for the turn it carries on into (2026-12-15: that turn started
+        with an empty checkpoint and none of the last turn's steps, so Heavy spent 9 minutes reading his files again
+        and didn't know which check had failed or why). Files with their length and whether they compile, each check's
+        last result with the end of a failure, and the edits that failed. '' when there's nothing to say."""
+        pm = self.project_manager
+        lines = []
+        try:
+            workspace = pm._workspace(pm.active_slug)
+            names = list(dict.fromkeys(list(getattr(self, "_job_files", []) or []) + list(getattr(pm, "written", ()) or ())))
+            files = []
+            for name in names[-15:]:
+                path = workspace / name
+                if not path.is_file():
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                count = text.count("\n") + (0 if text.endswith("\n") or not text else 1)
+                note = f"{name} ({count} lines"
+                if name.endswith(".py"):
+                    try:
+                        compile(text, name, "exec")
+                        note += ", compiles"
+                    except SyntaxError as exc:
+                        note += f", does NOT compile: {exc.msg} at line {exc.lineno}"
+                files.append(note + ")")
+            if files:
+                lines.append("- Files: " + "; ".join(files))
+        except Exception:
+            pass
+        checks = getattr(self, "_job_checks", None) or {}
+        if checks:
+            lines.append("- Last checks: " + "; ".join(
+                f"{kind} passed" if passed else f"{kind} FAILED: ...{tail}" for kind, (passed, tail) in checks.items()))
+        failed = (getattr(self, "_turn_failed_edits", None) or [])[-4:]
+        if failed:
+            when = "so far this turn" if at_trim else "last turn"
+            lines.append(f"- Edits that failed {when} (nothing changed): " + "; ".join(failed))
+        return (self._STANDING + "\n" + "\n".join(lines))[:2400] if lines else ""
+
+    def _saved_python_note(self, name, arguments, reply=""):
+        """After a Python file is saved in the project: its length, and whether it compiles, or the exact syntax error.
+        Compiling runs none of its code. Live 2026-12-14: Heavy rewrote a 25,000-character file whole three times,
+        hearing back only "wrote draw_chat.py"; with the error and its line he can fix that line instead."""
+        if not self.active_profile.get("project_tools") or not getattr(self.project_manager, "active_slug", None):
+            return ""
+        nested = arguments.get("args") if isinstance(arguments.get("args"), dict) else arguments
+        saved = re.match(r"wrote (\S+?\.py)\b", str(reply).strip())  # the file really written (a draft can be renamed)
+        raw = saved.group(1) if saved else (nested or {}).get("path") or arguments.get("path")
+        if not raw or not str(raw).lower().endswith(".py"):
+            return ""
+        try:
+            path = self.project_manager._safe_workspace_path(self._project_write_path(raw) or str(raw))
+            text = path.read_text(encoding="utf-8")
+            relative = path.relative_to(self.project_manager._workspace(self.project_manager.active_slug)).as_posix()
+        except Exception:
+            return ""
+        lines = text.count("\n") + (0 if text.endswith("\n") or not text else 1)
+        try:
+            compile(text, relative, "exec")
+        except SyntaxError as exc:
+            where = f"line {exc.lineno}" + (f": {exc.text.strip()[:120]}" if exc.text else "")
+            # A big file: fixed where it broke, not written out again (2026-12-16: one edit left a 380-line test file
+            # not compiling, and he spent 6 minutes writing all 15,000 characters again to change 10).
+            fix = (" Fix it there with replace_project_lines; the rest of the file is saved, so there's no need to write "
+                   "it all again." if lines >= 100 else "")
+            return f"\n[{relative}: {lines} lines. It does NOT compile: {exc.msg} at {where}.{fix}]"
+        except Exception:
+            return ""
+        return f"\n[{relative}: {lines} lines; compiles.]"
+
     def _project_check_approved(self, kind):
         """Tests and npm scripts run the project's code, including files the brain just wrote without asking
         (new files are saved freely), so a check asks first, like any other program (review 2026-11-24).
         One spoken yes covers the project's checks for PROJECT_CHECK_OK_SECONDS; compiling runs no code."""
-        if re.sub(r"[^a-z0-9]+", "-", kind.strip().lower()).strip("-") == "python-compile":
+        if re.sub(r"[^a-z0-9]+", "-", kind.strip().lower()).strip("-") in {"python-compile", "python-libraries"}:
+            return True  # neither runs any of the project's code
+        coding = bool(getattr(self, "active_profile_name", None) and self.active_profile.get("project_tools"))
+        if coding and self._project_mode():
+            # The owner's call (2026-12-15): a coding brain given a job in a project does all of it on his own, checks
+            # and builds included, with no spoken OK ("this has been a nightmare"). The checks run in the project.
             return True
         slug = self.project_manager.active_slug
         approved = getattr(self, "_project_check_ok", None)
@@ -9354,19 +10395,32 @@ class Chat:
         r"|\b(?:test|verify)\s+(?:it|them|that|whether|the (?:feature|app|client|relay|program|implementation))\b",
         re.I,
     )
-    _FUNCTIONAL_CHECKS = {"python-unittest", "pytest", "npm-test", "cargo-test", "go-test"}
+    _NOT_CODE = (".md", ".txt", ".rst")
+
+    def _code_revision(self):
+        """How many code saves this turn: a check counts for the files as they are until one changes. Notes don't
+        (2026-12-15: a README written after the tests, as a last step usually is, made the passing tests not count)."""
+        written = getattr(getattr(self, "project_manager", None), "written", ()) or ()
+        return sum(1 for path in written if not str(path).lower().endswith(self._NOT_CODE)
+                   and Path(str(path)).name not in {"LICENSE", ".gitignore"})
+
+    _FUNCTIONAL_CHECKS = {"python-unittest", "pytest", "npm-test", "cargo-test", "go-test", "java-test"}
 
     def _finish_coding_verification(self, request):
         """Use results for this revision only. Run one discoverable Python test suite after saving if needed."""
         pm = self.project_manager
+        if str(request).startswith(getattr(self, "KEEP_GOING_MARK", "\0")):
+            # BMO's own keep-going message says "run the checks", which read as the owner asking for tests (2026-12-15):
+            # a project without tests could never finish. The owner's request decides.
+            request = getattr(self, "_job_request", "") or ""
         if not pm.active_slug or not self._PROJECT_VERIFICATION.search(request):
             return "", ""
-        writes = len(pm.written)
+        writes = self._code_revision()
         checks = {kind: passed for kind, passed, revision in getattr(self, "_project_check_evidence", [])
                   if revision == writes and kind in self._FUNCTIONAL_CHECKS}
         report = ""
         workspace = pm.active_workspace
-        if not checks and workspace and (any(workspace.glob("test_*.py")) or any((workspace / "tests").glob("test_*.py"))):
+        if not checks and workspace and any((workspace / pm.unittest_start_directory()).glob("test_*.py")):
             kind = "pytest" if re.search(r"\bpytest\b", request, re.I) else "python-unittest"
             arguments = {"kind": kind}
             output = self._execute_project_tool("run_project_check", arguments)
@@ -9463,9 +10517,13 @@ class Chat:
                         moved.append(rel)
                         self._record_moved_file(item.path, rel)
                     continue
-                replace = path.exists() and editing_existing and self._confirm_by_voice(
+                # A coding brain on a job in project mode replaces it without a spoken OK (2026-12-15: it stopped to ask,
+                # and with nobody there saved app_2.py beside it); the turn's snapshot keeps the old one for undo.
+                on_job = (in_project and getattr(self, "_project_mode", lambda: False)()
+                          and bool(self.active_profile.get("project_tools")))
+                replace = path.exists() and editing_existing and (on_job or self._confirm_by_voice(
                     f"{rel} already exists. Replace it? Say Hey BMO, yes, or just say no.",
-                    tag="CODE_OVERWRITE", target=rel)
+                    tag="CODE_OVERWRITE", target=rel))
                 if not replace:
                     named = rel
                     rel, existing = versioned_destination(rel, item.content, target)
@@ -9609,7 +10667,7 @@ class Chat:
         if not path.exists():
             created.add(str(path))
             return payload
-        if changes_existing(str(getattr(self, "_agent_request", ""))):
+        if changes_existing(getattr(self, "_owners_words", lambda: str(getattr(self, "_agent_request", "")))()):
             return payload
         fresh = path.parent / alternative_name(path.name, lambda name: (path.parent / name).exists())
         created.add(str(fresh))
@@ -9775,23 +10833,32 @@ class Chat:
             elif category == "instruments" and self.active_profile.get("instrument_tools"):
                 allowed.update({"instrument_telemetry", "data_logger"})
             elif category == "coding" and self.active_profile.get("project_tools") and self.project_manager.active_slug:
-                allowed.update({"list_project_files", "read_project_file", "search_project", "write_project_file", "replace_project_text", "show_project_diff", "run_project_check"})
-        if getattr(config, "CODE_SAVE_BLOCKS", True):
+                allowed.update({"list_project_files", "read_project_file", "search_project", "write_project_file", "replace_project_text", "replace_project_lines", "show_project_diff", "run_project_check"})
+        if getattr(config, "CODE_SAVE_BLOCKS", True) and not getattr(self, "_writes_whole_files", lambda: False)():
             # Whole files arrive as code blocks that BMO saves (_save_code_blocks); a
             # whole program inside one tool call broke Ollama's parser (2026-10-18).
             allowed.discard("write_project_file")
         if hasattr(self, "_recent_3d_part") and self._recent_3d_part():
             allowed.update({"make_cad_part", "make_cad_model"})  # "make it taller" names no part
-        if self._project_mode():
-            # In a project the tools a brain has been offered stay offered (2026-12-10): they come first in what it
-            # reads, so a tool coming and going made it read the whole chat again (live: 33 s and 98 s). Only a tool
-            # it hasn't had before still changes the start.
-            if not hasattr(self, "_project_tools_offered"):
-                self._project_tools_offered = {}
-            offered = self._project_tools_offered.setdefault(
-                (self.project_manager.active_slug, self.active_profile_name), set())  # each brain its own, as it read
-            offered.update(allowed & {item.get("function", {}).get("name") for item in tools})
-            allowed = allowed | offered
+        # The tools a brain has been offered stay offered (in a project since 2026-12-10; in chat mode too since
+        # 2026-12-15): they come first in what it reads, so a tool coming and going made it read the whole chat again
+        # (live: 33 s and 98 s in a project; in chat mode 31 of Main's 99 requests in a week, 20 s each). Only a tool
+        # it hasn't had before still changes the start.
+        if not hasattr(self, "_project_tools_offered"):
+            self._project_tools_offered = {}
+        where = self.project_manager.active_slug if self._project_mode() else "chat mode"
+        offered = self._project_tools_offered.setdefault((where, self.active_profile_name), set())  # each brain its own
+        offered.update(allowed & {item.get("function", {}).get("name") for item in tools})
+        allowed = allowed | offered
+        if (self.active_profile.get("project_tools") and not self.active_profile.get("vision")
+                and getattr(self, "_project_mode", lambda: False)()):
+            # A coding brain on a project job has no use for the app clicker or picture tools (2026-12-15): they were
+            # read at the start of every turn and every trim. Left out the same way every time, so the start stays put;
+            # the clicker stays for a click task handed over in the middle (gui_task escalated).
+            allowed -= {"select_image", "select_project_image"} | (set() if gui_task.get("escalated") else {"gui"})
+            # Offered every time, so the warm-up's tools are the job's (2026-12-16: the warm-up's sentence named no
+            # project work, so it went without this one, and the job's first request read all 4,473 tokens again).
+            allowed.add("request_local_tools")
         if self.active_profile.get("project_tools") and firmware_authoring_only(user_input):
             allowed -= FIRMWARE_HOST_TOOLS | {
                 "select_project_image", "checkpoint_task", "set_project_fact", "supersede_project_fact",
@@ -9801,7 +10868,7 @@ class Chat:
                 allowed.discard("get_project_facts")
             if slug and next(self.project_manager._iter_all_project_files(slug), None) is None:
                 allowed -= {"list_project_files", "read_project_file", "search_project", "search_project_assets",
-                            "replace_project_text", "show_project_diff"}
+                            "replace_project_text", "replace_project_lines", "show_project_diff"}
         selected = [item for item in tools if item.get("function", {}).get("name") in allowed]
         # Advertise only routes actually supported by the ORIGINAL task.
         # Models previously hallucinated GENERAL_IMAGE_READ with zero images,
@@ -9882,16 +10949,64 @@ class Chat:
         content = str(content)
         relative, existing = versioned_destination(relative, content, lambda rel: pm._safe_workspace_path(rel, writing=True))
         if existing:
-            return f"{relative} is already saved in the project with exactly this content. Nothing was written."
+            return self._already_saved(relative, content)
         result = pm.write_workspace_file(relative, content)
         self._project_tool_wrote = True
         name = pm._read_metadata(pm.active_slug).get("name") or pm.active_slug
         logger.info("PROJECT file written into the open project: {}", relative)
         return f"{result} in the {name} project (the open project, where its files belong)"
 
-    _PROJECT_WRITE_TOOLS = {"write_project_file", "replace_project_text", "run_project_check"}
+    @staticmethod
+    def _already_saved(relative, content):
+        """A save of what the file already holds (2026-12-16: "already saved … Nothing was written" made Heavy think the
+        save tool wasn't writing, and he went on to save his files by other means)."""
+        lines = len(str(content).splitlines())
+        return f"{relative} already has exactly this content ({lines} line{'' if lines == 1 else 's'}), so the file is up to date."
 
-    _PROJECT_FILE_ACTIONS = {"write_text", "append_text", "read_text", "delete", "mkdir"}
+    def _write_project_draft(self, relative, content):
+        """Update a draft written this turn, keeping pre-turn files protected."""
+        pm = self.project_manager
+        drafts = getattr(self, "_turn_drafts", None)
+        if drafts is None:
+            return self._write_into_project(relative, content)
+        target = drafts.get(relative, relative)
+        if relative not in drafts and relative in (getattr(self, "_job_files", None) or ()):
+            # Written earlier in this job, in a turn it carried on into by itself: still the job's own draft, so it's
+            # replaced, not kept with the new one beside it as client_2.py (2026-12-15). The turn's snapshot keeps it.
+            drafts[relative] = relative
+            if pm._safe_workspace_path(relative, writing=True).exists():
+                from systems.code_blocks import same_file_content
+                if same_file_content(pm._safe_workspace_path(relative, writing=True), str(content)):
+                    return self._already_saved(relative, content)
+                self._project_tool_wrote = True
+                return pm.write_workspace_file(relative, str(content))
+        existing = pm._safe_workspace_path(relative, writing=True)
+        if (relative not in drafts and getattr(self, "_turn_snapshot_ok", False) and existing.is_file()
+                and self.active_profile.get("project_tools")):
+            # Rewritten in a new job (2026-12-15): "fix the client" saved client_2.py beside client.py, and the app and
+            # its tests went on using the broken one. The turn's snapshot holds the old version; undo brings it back.
+            from systems.code_blocks import same_file_content
+            drafts[relative] = relative
+            if same_file_content(existing, str(content)):
+                return self._already_saved(relative, content)
+            self._project_tool_wrote = True
+            return (pm.write_workspace_file(relative, str(content))
+                    + " (replaced; its earlier version is in the project's history)")
+        if relative in drafts and target in pm.written:
+            from systems.code_blocks import same_file_content
+            if same_file_content(pm._safe_workspace_path(target, writing=True), str(content)):
+                return self._already_saved(target, content)
+            self._project_tool_wrote = True
+            return pm.write_workspace_file(target, str(content))
+        previous = len(pm.written)
+        result = self._write_into_project(relative, content)
+        if len(pm.written) > previous:
+            drafts[relative] = pm.written[-1]
+        return result
+
+    _PROJECT_WRITE_TOOLS = {"write_project_file", "replace_project_text", "replace_project_lines", "run_project_check"}
+
+    _PROJECT_FILE_ACTIONS = {"write_text", "append_text", "read_text", "delete", "mkdir", "copy", "move"}
 
     def _project_file_action(self, action, payload, *, writable=True):
         """A computer action on a file inside the open project, done with the project's own file tools: saved in its
@@ -9910,6 +11025,32 @@ class Chat:
             return None  # outside the project: the computer's, with its own rules
         if not writable and action != "read_text":
             return "Not done: this brain can only list and read project files."
+        if action in ("copy", "move"):
+            # Inside the project, with its own tools (2026-12-16): BMO's data folder is guarded, so a move there asked for
+            # an OK a job turns down. The turn's snapshot keeps what was there.
+            try:
+                dest = Path(str(payload.get("destination") or "")).expanduser()
+                if not dest.is_absolute():
+                    dest = workspace / dest
+                if not dest.resolve().is_relative_to(workspace):
+                    # 2026-12-16: the reply was Python's own "is not in the subpath of", and he tried other ways.
+                    self._note_owner_wall()
+                    return (f"Not done: {payload.get('destination')} is outside the project, so nothing was "
+                            f"{'copied' if action == 'copy' else 'moved'}. {self.OWNER_STEP}")
+                dest_rel = dest.resolve().relative_to(workspace).as_posix()
+                source = pm._safe_workspace_path(relative, must_exist=True, writing=action == "move")
+                target = pm._safe_workspace_path(dest_rel, writing=True)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if action == "copy":
+                    shutil.copy2(source, target)
+                else:
+                    os.replace(source, target)
+                pm.written.append(dest_rel)
+                pm._last_index_time[pm.active_slug] = 0.0
+                self._project_tool_wrote = True
+                return f"{'copied' if action == 'copy' else 'moved'} {relative} to {dest_rel}"
+            except (ValueError, OSError) as exc:
+                return f"Not done: {exc}"
         try:
             if action in ("write_text", "append_text"):
                 self._project_tool_wrote = True
@@ -9931,12 +11072,13 @@ class Chat:
             return f"Not done: {exc}"
 
     _WRITE_ARGUMENTS = {"write_project_file": ("content",), "computer_control": ("content",),
-                        "replace_project_text": ("old_text", "new_text")}
+                        "replace_project_text": ("old_text", "new_text"), "replace_project_lines": ("new_text",)}
 
-    def _shorten_written(self, assistant_message, written):
+    def _shorten_written(self, assistant_message, written, saved=True):
         """Once a file is written, its whole text in this step of the chat becomes a note: the file has it. Done right
         away, it's the newest step, so the engine reads only a few lines again (2026-12-12: two 20 KB writes took a
-        coding task to 14,569 tokens and 174 s a step)."""
+        coding task to 14,569 tokens and 174 s a step). A save or edit that failed (saved=False) becomes a note that
+        nothing changed (2026-12-15)."""
         calls = list(assistant_message.get("tool_calls") or [])
         for index in written:
             if index >= len(calls):
@@ -9953,17 +11095,177 @@ class Chat:
                 value = holder.get(key)
                 if isinstance(value, str) and len(value) > 400:
                     lines = value.count("\n") + 1
-                    shortened[key] = (f"[{lines} lines, replaced in the file]" if key == "old_text" else
-                                      f"[{lines} lines, saved in the file: read it back if you need them]")
+                    shortened[key] = self._removed_note(lines, "failed" if not saved else
+                                                        "replaced" if key == "old_text" else "saved")
             if shortened:
                 holder = {**holder, **shortened}
                 arguments = dict(arguments, args=holder) if "args" in arguments and isinstance(arguments["args"], dict) \
                     else holder
-                calls[index] = dict(calls[index], function=dict(function, arguments=arguments))
+            elif function.get("name") == "computer_control" and isinstance(arguments.get("args"), str) \
+                    and len(arguments["args"]) > 400:
+                # Its args came as one long text instead of fields (2026-12-15: a 52,000-character file that way).
+                lines = arguments["args"].count("\n") + 1
+                arguments = dict(arguments, args=self._removed_note(lines, "saved" if saved else "failed"))
+            else:
+                continue
+            calls[index] = dict(calls[index], function=dict(function, arguments=arguments))
         assistant_message["tool_calls"] = calls
 
+    def _count_save(self):
+        """The save just made went through: one more of its kind toward the identical-save check."""
+        key, self._save_pending = getattr(self, "_save_pending", None), None
+        if key is not None:
+            saves = self.__dict__.setdefault("_turn_saves", {})
+            saves[key] = saves.get(key, 0) + 1
+
+    def _keeps_saved_text(self):
+        """Whether this brain's saves and edits keep their text in the turn's steps: a brain that keeps its thinking
+        (Heavy). With the text swapped for BMO's note right after he wrote it, he copied that note as his next file's
+        content in 4 of 12 saves (2026-12-16), though the note said it isn't content. His engine keeps what it has read,
+        so the text costs room but no reading again, and the trim makes room when it's needed. A failed one still becomes
+        a note."""
+        model = str((getattr(self, "active_profile", None) or {}).get("model") or "")
+        return bool(((getattr(config, "ENGINE_MODELS", {}) or {}).get(model) or {}).get("keep_thinking"))
+
+    @staticmethod
+    def _removed_note(lines, kind):
+        """What stands in a step of the chat for text BMO took out of it (2026-12-16: "[36 lines, saved in the file: read
+        it back if you need them]" read like content, and Heavy saved it as files' content 71 times one night). Said
+        plainly to be BMO's, not the file's; and a save of it is refused (_bmo_note)."""
+        what = {"saved": "the file has them", "replaced": "they were replaced in the file",
+                "failed": "this call failed, so nothing in the file changed"}[kind]
+        return f"(BMO removed these {lines} lines from this step to save room; {what}. This note is not file content.)"
+
+    # BMO's own notes and markers, never a file's content (2026-12-16): the note above, the old bracketed one, and the
+    # marks a trim leaves in shortened text.
+    _BMO_NOTE = re.compile(
+        r"^\s*(?:\(BMO removed these \d+ lines\b[^)]*\)|\[\d+ lines?(?:, (?:saved|replaced) in the file|: this call failed)"
+        r"[^\]]*\])\s*$"
+        r"|\[\.\.\. shortened to fit; this was used in an earlier step \.\.\.\]"
+        r"|\[\.\.\. the rest of this result didn't fit\b")
+
+    NOT_SAVED_NOTE = ("Not saved: that text is BMO's note standing in for lines it removed from your earlier steps, not "
+                      "real file content. Nothing was written. Save the file's actual content.")
+
+    def _save_target(self, name, arguments):
+        """(tool kind, path, the text it would put in a file) for a save or edit, else None."""
+        if not isinstance(arguments, dict):
+            return None
+        if name == "write_project_file":
+            return "write", str(arguments.get("path") or ""), arguments.get("content")
+        if name in ("replace_project_text", "replace_project_lines"):
+            return "edit", str(arguments.get("path") or ""), arguments.get("new_text")
+        if name == "computer_control" and str(arguments.get("action", "")).strip().lower() in {"write_text", "append_text"}:
+            nested = arguments.get("args") if isinstance(arguments.get("args"), dict) else {}
+            return "write", str(nested.get("path") or ""), nested.get("content")
+        return None
+
+    def _writes_whole_files(self):
+        """Whether this brain saves a whole file with write_project_file: on BMO's engine (2026-12-15). The tool was
+        taken away when a whole program in one call broke Ollama's parser (2026-10-18); on the engine a file's text goes
+        as it is (Qwen's format writes text fields raw, no escaping), where computer_control's fields are escaped as one
+        long string, and an 18-minute save of client.py was lost that way in run 4."""
+        model = str((getattr(self, "active_profile", None) or {}).get("model") or "")
+        return bool(getattr(config, "ENGINE_READY", False) and model in getattr(config, "ENGINE_MODELS", {}))
+
+    def _outside_import_note(self, action, result):
+        """A Python import check that failed on the project's own module (2026-12-15): the free check runs outside the
+        project, isolated, and only sees installed libraries, so "import draw_chat.client" could never work there."""
+        if action != "run" or not isinstance(result, dict) or result.get("ok"):
+            return ""
+        argv = [str(a) for a in (result.get("argv") or [])]
+        missing = re.findall(r"\bNo module named '?([A-Za-z0-9_]+)", str(result.get("stderr") or ""))
+        workspace = getattr(getattr(self, "project_manager", None), "active_workspace", None)
+        if not (argv and Path(argv[0]).name.startswith("python") and "-c" in argv and missing and workspace):
+            return ""
+        ours = [m for m in missing if (Path(workspace) / f"{m}.py").exists() or (Path(workspace) / m).is_dir()
+                or any(Path(workspace).glob(f"*/{m}.py"))]
+        if not ours:
+            return ""
+        return ("\n[That check runs outside the project and only sees installed libraries, so the project's own "
+                f"{ours[0]} can't import there. Use run_project_check with kind python-import instead.]")
+
+    def _computer_control_description(self):
+        """computer_control's description for a coding brain on a project job (2026-12-15): files and programs only,
+        without the mouse, keyboard and desktop actions it never uses there (about 1,700 characters every turn). ''
+        elsewhere, for the full one."""
+        profile = getattr(self, "active_profile", None) or {}
+        try:
+            in_project = bool(profile.get("project_tools") and self._project_mode())
+        except Exception:
+            in_project = False
+        if not in_project:
+            return ""
+        return ("Use the computer through the Supervisor. Actions and args: status {}; list {path,limit}; read_text "
+                "{path,start_line,start_column,max_lines,max_bytes}; write_text {path,content}; append_text "
+                "{path,content} (adds to the end: big files in parts); mkdir {path,parents,exist_ok}; copy/move "
+                "{path,destination}; delete {path,recursive}; processes {query,limit}. For files in the open project, "
+                "use the project tools; they need no OK. Programs don't run during a project job: test with "
+                "run_project_check. Never claim an action you didn't do.")
+
+    def _whole_file_tool(self):
+        """The tool this brain saves a whole file with, as BMO's messages to it name it."""
+        return "write_project_file" if self._writes_whole_files() else "computer_control write_text"
+
+    def _note_failed_edit(self, name, arguments, output_text):
+        """A save or edit that failed this turn, for the next turn's picture of the job (2026-12-15)."""
+        nested = arguments.get("args") if isinstance(arguments.get("args"), dict) else arguments
+        path = str((nested or {}).get("path") or arguments.get("path") or "a file")
+        reason = re.sub(r"\s+", " ", str(output_text)).strip()[:160]
+        self.__dict__.setdefault("_turn_failed_edits", []).append(f"{name} on {path}: {reason}")
+
     def _execute_tool(self, name, arguments):
+        if isinstance(arguments, dict) and "__unreadable__" in arguments:
+            # The engine couldn't read the call's arguments (2026-12-16): said, instead of the call vanishing.
+            return ("Not done: that call's arguments arrived broken, so nothing was done. Send it again; split a long "
+                    "file into parts of under 20,000 characters.")
         pm = getattr(self, "project_manager", None)
+        if name == "computer_control" and isinstance(arguments, dict) and isinstance(arguments.get("args"), str):
+            # Its args as one text instead of fields (2026-12-15: an 18-minute, 52,000-character save of client.py
+            # came back "nothing written"): read as fields when it is them, line breaks inside strings and all.
+            text = arguments["args"].strip()
+            try:
+                parsed = json.loads(text, strict=False) if text.startswith("{") else None
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                arguments = dict(arguments, args=parsed)
+            elif str(arguments.get("action", "")).strip().lower() in {"write_text", "append_text"}:
+                if self._writes_whole_files():
+                    return ("Not done: nothing was saved, because the args didn't arrive as separate fields. Save a "
+                            "project file with write_project_file (path and content) instead.")
+                return "Not done: nothing was saved, because the args didn't arrive as separate fields (path, content)."
+        target = self._save_target(name, arguments)
+        if target and isinstance(target[2], str) and self.active_profile.get("project_tools"):
+            kind, path, text = target
+            if self._BMO_NOTE.search(text):
+                logger.info("JOB refused a save of BMO's own note ({})", name)
+                return self.NOT_SAVED_NOTE
+            if kind == "write" and text.count("\n") >= 1:
+                from systems.projects import ProjectManager
+                plain = ProjectManager._without_read_numbers(text.rstrip("\n"))
+                if plain is not None:  # copied from a read with its "12: " numbers (2026-12-16): saved without them
+                    text = plain + ("\n" if text.endswith("\n") else "")
+                    if name == "computer_control":
+                        arguments = dict(arguments, args=dict(arguments["args"], content=text))
+                    else:
+                        arguments = dict(arguments, content=text)
+            # The same text to the same place a third time in a turn is a loop (2026-12-16: one note saved over and over
+            # for half an hour), refused with a word instead of written again. The same place: the same file, and for
+            # an edit the same lines or old text; and only saves that went through count (2026-12-16: a failed edit and
+            # one to other lines, with the same new line, made a third "identical" one).
+            saves = self.__dict__.setdefault("_turn_saves", {})
+            where = ""
+            if name == "replace_project_lines":
+                where = f"{arguments.get('start_line')}-{arguments.get('end_line')}"
+            elif name == "replace_project_text":
+                where = hashlib.sha1(str(arguments.get("old_text") or "").encode("utf-8", "replace")).hexdigest()
+            key = (kind, path, where, hashlib.sha1(text.encode("utf-8", "replace")).hexdigest())
+            if saves.get(key, 0) >= 2:
+                logger.info("JOB refused a third identical save ({})", name)
+                return (f"Not saved again: exactly this text went to {path} twice already this turn. Look at what the file "
+                        "needs and save that instead.")
+            self._save_pending = key  # counted once it has gone through (_count_save)
         can_write = bool(self.active_profile.get("project_tools"))
         if not can_write and (name in self._PROJECT_WRITE_TOOLS or name in self._FILE_WRITE_NAMES):
             # Only brains made for project work change project files; the others list and read them.
@@ -9971,7 +11273,7 @@ class Chat:
                     "the Coding brain's job.")
         if pm is not None and pm.active_slug and can_write and isinstance(arguments, dict):
             relative = None
-            if name in self._FILE_WRITE_NAMES and arguments.get("content") is not None:
+            if (name in self._FILE_WRITE_NAMES or name == "write_project_file") and arguments.get("content") is not None:
                 relative, content = self._project_write_path(arguments.get("path")), arguments.get("content")
             elif name == "replace_project_text" and not arguments.get("old_text"):
                 # "Replace nothing" in a file that isn't there yet means writing it (live 2026-10-23).
@@ -9985,7 +11287,16 @@ class Chat:
                     relative, content = self._project_write_path(nested.get("path")), nested.get("content")
             if relative:
                 try:
-                    return self._write_into_project(relative, content)
+                    result = self._write_project_draft(relative, content)
+                    raw = nested.get("path") if name == "computer_control" else arguments.get("path")
+                    drafts = getattr(self, "_turn_drafts", None)
+                    if drafts and relative in drafts:
+                        drafts[str(raw)] = drafts[relative]
+                    if Path(str(raw or "")).expanduser().is_absolute() and pm.outside_workspace(str(raw)):
+                        # Said, as every other way of writing says it (2026-12-16: a launcher meant for the owner's menu
+                        # landed in the project without a word, and he sent the same write three more times).
+                        result += self._record_moved_file(str(raw), relative)
+                    return result
                 except Exception as exc:
                     logger.exception("Could not write into the open project")
                     return f"Tool error: {type(exc).__name__}: {exc}"
@@ -10158,6 +11469,10 @@ class Chat:
         back from both display and TTS so internal supervisor routing is never
         spoken aloud.
         """
+        self._thinking_looped = False
+        self._live_reply = 0  # this reply so far, in tokens (each streamed piece is about one), for the screen
+        self._live_first_piece = None  # when the reply started coming, for the estimate while a save streams
+        thinking_watch = ThinkingWatch()  # catches a thinking loop as it streams, one piece at a time (2026-12-15)
         kwargs = {
             "model": self.active_model,
             "stream": True,
@@ -10265,6 +11580,15 @@ class Chat:
                         logger.info("LATENCY first hidden-reasoning stream chunk {:.3f}s", time.monotonic() - llm_started)
                     thinking_char_count += len(thinking_piece)
                     thinking_parts.append(thinking_piece)
+                    self._live_reply += 1
+                    self._live_first_piece = self._live_first_piece or time.monotonic()
+                    if thinking_watch.feed(thinking_piece):
+                        # Caught, not capped (the owner, 2026-12-15): this round is stopped and the brain told to act.
+                        logger.warning("GENERATION stopped: hidden thinking is going in circles ({} chars; {})",
+                                       thinking_char_count, thinking_watch.numbers())
+                        self._thinking_looped = True
+                        tool_calls = []
+                        break
 
                 chunk_message = self._response_message(chunk)
                 chunk_calls = self._message_tool_calls(chunk_message)
@@ -10278,12 +11602,16 @@ class Chat:
                         speech.cancel_pending()
 
                 piece = self._chunk_content(chunk)
+                if piece and "".join(content_parts).count("```") % 2 == 0:
+                    piece = strip_emoji(piece)  # never any emoji (owner 2026-12-14); code blocks are left as written
                 if not piece:
                     continue
                 if not first_text_logged:
                     first_text_logged = True
                     logger.info("LLM first text token in {:.2f}s", time.monotonic() - llm_started)
                 content_parts.append(piece)
+                self._live_reply += 1
+                self._live_first_piece = self._live_first_piece or time.monotonic()
                 full_text = "".join(content_parts)
                 if len(content_parts) % 32 == 0 and output_is_looping(full_text):
                     logger.warning("GENERATION aborted: output is repeating itself ({} chars)", len(full_text))
@@ -10366,6 +11694,11 @@ class Chat:
                 pe = int(completed_metadata.get("prompt_eval_count") or 0)
                 eg = int(completed_metadata.get("eval_count") or 0)
                 self._last_prompt_tokens = (pe, self._effective_context())  # for auto-compact's trigger
+                self._live_reply, self._live_last_reply = eg or self._live_reply, eg  # the engine's exact count
+                decode_s = (completed_metadata.get("eval_duration") or 0) / 1e9
+                if eg > 200 and decode_s > 1:  # this brain's writing speed, for the estimate while a save streams
+                    self.__dict__.setdefault("_live_rates", {})[self.active_profile_name] = eg / decode_s
+                self._live_first_piece = None
                 if pe and self._project_mode():
                     if not hasattr(self, "_project_read_tools"):
                         self._project_read_tools = {}
@@ -10379,14 +11712,14 @@ class Chat:
                 pd = ms("prompt_eval_duration")
                 ed = ms("eval_duration")
                 self._tracer().note(load_s=ms("load_duration"), prefill_s=pd, prefill_tokens=pe,
-                                    cached_tokens=completed_metadata.get("prompt_eval_cached_count"),
                                     decode_s=ed, decode_tokens=eg)
                 logger.info(
                     "LATENCY Ollama result wall={:.3f}s total={:.3f}s load={:.3f}s prefill={:.3f}s "
-                    "prompt_tokens={} cached_tokens={} prefill_tok_s={:.1f} decode={:.3f}s output_tokens={} decode_tok_s={:.1f}",
+                    "prompt_tokens={} decode={:.3f}s output_tokens={} decode_tok_s={:.1f}",
                     time.monotonic()-llm_started, ms("total_duration"), ms("load_duration"),
-                    pd, pe, completed_metadata.get("prompt_eval_cached_count"), pe/pd if pd>0 else 0.0,
-                    ed, eg, eg/ed if ed>0 else 0.0,
+                    # How much of the prompt was read fresh is the engine's own line ("ENGINE ... read N new of M"):
+                    # the client BMO talks to it through drops that count (2026-12-16), so no reading speed here.
+                    pd, pe, ed, eg, eg/ed if ed>0 else 0.0,
                 )
                 if pd >= float(config.LONG_READ_SECONDS):
                     # A long read before the answer (2026-12-10): a brain's first look at a chat, or something early in
@@ -10394,9 +11727,10 @@ class Chat:
                     logger.warning("CONTEXT long read: {} read {} tokens in {:.0f}s before answering ({} project)",
                                    self.active_profile_name, pe, pd,
                                    "in a" if self.project_manager.active_slug else "no")
+                self._last_thinking_chars = thinking_char_count
                 if thinking_char_count:
-                    logger.info("LATENCY hidden-reasoning chars={} visible_chars={} (contents not logged)",
-                                thinking_char_count, sum(map(len, content_parts)))
+                    logger.info("LATENCY hidden-reasoning chars={} visible_chars={} loop watch: {} (contents not logged)",
+                                thinking_char_count, sum(map(len, content_parts)), thinking_watch.numbers())
             else:
                 logger.warning("LATENCY no Ollama completion metrics (cancelled or interrupted); wall={:.3f}s", time.monotonic()-llm_started)
 
@@ -10547,7 +11881,7 @@ class Chat:
                     model=self.active_model, messages=self._for_brain(completion_messages),
                     stream=False, options=opts, keep_alive=self._keep_alive(),
                 )
-                extra = str(self._response_content(response) or "").strip()
+                extra = strip_emoji(str(self._response_content(response) or "")).strip()  # never any (2026-12-16)
             except Exception:
                 logger.exception("GENERATION bounded Main completion failed")
                 break
@@ -10581,10 +11915,18 @@ class Chat:
     def _run_model_agent(self, user_input, *, suppress_handoffs=False):
         """Run one role, with a no-handoff recovery path for rejected routes."""
         self._last_done_reason = None
+        self._cut_off_saves = 0
+        self._context_cuts = 0  # trims of older steps this turn: a read after one can be asked again
+        self._turn_failed_edits = []
+        self._turn_saves = {}  # each save's text this turn, to catch the same one again and again
+        self._save_pending = None
+        self._turn_owner_walls = 0  # things only the owner can do that this turn ran into
         self._coding_work_stalled = False
+        self._turn_drafts = {}
         self._thinking_notices_said = 0
         self._project_tool_wrote = False
-        self._project_package_results = {}
+        if not str(user_input or "").startswith(getattr(self, "KEEP_GOING_MARK", "\0")):
+            self._project_package_results = {}  # a build earlier in the job still counts in its later turns
         self._project_package_declined = False
         self._agent_request = str(user_input or "")
         self._code_path_redirects = {}
@@ -10613,6 +11955,8 @@ class Chat:
             baseline = self.project_manager.snapshot("Pre-Bemo safety snapshot")
             if not baseline.get("ok") and baseline.get("reason") != "git-not-installed":
                 logger.warning("Could not make pre-change snapshot: {}", baseline)
+        # The project's files as they were are in its history: a file rewritten this turn can replace its old version.
+        self._turn_snapshot_ok = bool(baseline and baseline.get("ok"))
 
         firmware_only = bool(self.active_profile.get("project_tools") and firmware_authoring_only(user_input))
         tools = self._tool_schemas_for_active_profile(user_input)
@@ -10720,6 +12064,11 @@ class Chat:
         final_response = ""
         calls_made = set()
         stalled_round = False
+        earlier_results = {}  # what each call returned, for a brain that asks again
+        repeat_rounds = 0
+        failing_pushes = 0  # times told not to finish on a failing check, for the code as it is now
+        failing_revision = 0  # the code revision those were for
+        unchecked_asked = None  # the code revision he was last asked about whether he's finished
         try:
             while True:
                 if self._turn_cancelled() or getattr(self, "_turn_abort_reason", None):
@@ -10744,16 +12093,47 @@ class Chat:
                         content = rest
                         assistant_message["content"] = rest
                         assistant_message["tool_calls"] = recovered
+                thought = str(assistant_message.get("thinking") or "")
+                if not tool_calls and not (content or "").strip() and "<function=" in thought:
+                    # A tool call written inside his thinking, where nothing looked (2026-12-15: three empty answers in
+                    # a row ended run 4's first round, cause unseen). Used as the call it is; only the fact is logged.
+                    # Only the call(s) his thinking ends with (2026-12-16): one he drafted and then thought past may be
+                    # one he decided against.
+                    from systems.tool_text import recover_tool_calls, trailing_calls
+                    offered = {str(x.get("function", {}).get("name", "")) for x in tools if isinstance(x, dict)}
+                    before, closing = trailing_calls(thought)
+                    recovered = recover_tool_calls(closing, offered)[0] if closing else []
+                    logger.info("TOOLS {} tool call(s) found at the end of {}'s thinking", len(recovered),
+                                self.active_profile_name)
+                    if recovered:
+                        tool_calls = recovered
+                        assistant_message["thinking"] = before.strip()
+                        assistant_message["tool_calls"] = recovered
                 if not tool_calls:
                     if not (content or "").strip():
                         messages.pop()
-                        if stalled_round:
+                        # A coding brain on a job gets three chances here too (live 2026-12-15: an empty answer after 4
+                        # minutes of thinking, and one more would have ended the job).
+                        on_job = bool(self.active_profile.get("project_tools") and self._project_mode())
+                        repeat_rounds += 1
+                        if repeat_rounds > (3 if on_job else 1):
                             self._coding_work_stalled = writing_code
                             break
                         stalled_round = True
-                        messages.append({"role": "system", "content": (
-                            "The previous response was empty. Continue with the available tools or give a factual "
-                            "status with any finished files and the work that remains.")})
+                        logger.info("JOB nudge: {}", "thinking loop" if getattr(self, "_thinking_looped", False)
+                                    else "empty answer")
+                        if getattr(self, "_thinking_looped", False):
+                            # Caught going in circles while thinking (owner 2026-12-15: catch loops, never cap reasoning).
+                            nudge = ("Your thinking was going in circles, repeating itself, so that step was stopped "
+                                     "before anything happened. You've already worked out enough: take the next "
+                                     f"concrete step now (write the next file with {self._whole_file_tool()}, edit "
+                                     "one, or run run_project_check), then carry on step by step. " + self.OWNER_STEP)
+                        elif on_job:  # no invitation to stop at a status mid-job (2026-12-16)
+                            nudge = "The previous response was empty. Take the next step of the job now with the tools."
+                        else:
+                            nudge = ("The previous response was empty. Continue with the available tools or give a "
+                                     "factual status with any finished files and the work that remains.")
+                        self._nudge(messages, nudge)
                         continue
                     tool_names = {
                         str(x.get("function", {}).get("name", "")) for x in tools
@@ -10793,46 +12173,110 @@ class Chat:
                             ),
                         })
                         continue
+                    failing = self._failing_check_unchanged() if writing_code and use_project_tools else None
+                    revision_now = self._code_revision() if use_project_tools else 0
+                    if failing_revision != revision_now:  # new code since: the reminders can come again (2026-12-16)
+                        failing_revision, failing_pushes = revision_now, 0
+                    if not failing and writing_code and use_project_tools and unchecked_asked != revision_now \
+                            and self._job_wants_tests(user_input) and self._code_unchecked():
+                        # Code changed this turn and no check has passed on it (2026-12-15): an answer like "Now I'll
+                        # write the client." ended the turn, and the next one started without his steps. Asked once a
+                        # turn whether he's finished.
+                        unchecked_asked = revision_now
+                        logger.info("JOB nudge: unchecked code")
+                        messages.append({"role": "system", "content": (
+                            "If the job isn't finished, carry on with the next step now. If it is, run its tests with "
+                            "run_project_check, then give the final summary.")})
+                        continue
+                    if failing and failing_pushes < 2:
+                        # Finishing on a check that failed, with nothing changed since (2026-12-15): told in this same
+                        # turn, where his steps are still in front of him, instead of a new turn that starts without
+                        # them. Twice at most; then his answer stands and the job carries on as before.
+                        failing_pushes += 1
+                        logger.info("JOB nudge: failing check")
+                        messages.append({"role": "system", "content": (
+                            f"The last {failing} check failed, and nothing has changed since. Fix the failure and run the "
+                            "check again before you finish.")})
+                        continue
                     final_response = content
                     break
 
                 if self._last_done_reason == "length":
                     logger.warning("TOOLS ignored a tool call from a response cut off at its token limit")
+                    cut_saves = getattr(self, "_cut_off_saves", 0)
+                    saving = any(self._tool_call_parts(call)[0] in {"computer_control", "write_project_file",
+                                                                    "replace_project_text", "replace_project_lines"}
+                                 for call in tool_calls)
+                    if saving and self.active_profile.get("project_tools") and cut_saves < 2:
+                        # Live 2026-12-14: Heavy wrote one save for 58 minutes, it was cut off at his answer limit and
+                        # dropped, and he started the same save again. He's told, and saves in parts instead.
+                        self._cut_off_saves = cut_saves + 1
+                        assistant_message.pop("tool_calls", None)
+                        logger.info("JOB nudge: cut-off save")
+                        messages.append({"role": "system", "content": (
+                            "That file save was cut off at your answer limit, so NOTHING was saved. Don't send the whole "
+                            "file in one call again. Split the program into smaller modules of under about 300 lines and "
+                            f"save each with {self._whole_file_tool()}, or save it in parts of under 20,000 characters "
+                            f"each: the first part with {self._whole_file_tool()}, each later part with computer_control "
+                            "append_text to the same path. Then run run_project_check.")})
+                        continue
                     final_response = content
                     break
                 fresh_calls = []
+                fresh_keys, repeated = [], []
                 offered = {schema["function"]["name"] for schema in tools} if firmware_only else set()
                 for call in tool_calls:
                     name, arguments = self._tool_call_parts(call)
                     denied = firmware_only and name not in offered
-                    # Reads and tests can legitimately be repeated after project files change.
+                    # Reads and tests can legitimately be repeated after project files change, and after older steps
+                    # were shortened to fit (2026-12-15: after a trim Heavy asked for the lines he needed for an edit
+                    # and got 600 characters of the old answer). A file read through computer_control counts too: it
+                    # was "already ran" even after he had changed that file.
                     revision = None
-                    if name in {"list_project_files", "read_project_file", "search_project", "run_project_check"}:
-                        revision = len(getattr(self.project_manager, "written", ()))
+                    if name in {"list_project_files", "read_project_file", "search_project", "run_project_check"} or (
+                            name == "computer_control"
+                            and str(arguments.get("action", "")).strip().lower() in {"read_text", "list"}):
+                        revision = (len(getattr(self.project_manager, "written", ())), getattr(self, "_context_cuts", 0))
                     elif name == "gui" and arguments.get("action") == "observe":
                         revision = (getattr(self, "_gui_task", None) or {}).get("steps", 0)
                     key = json.dumps((name, {} if denied else arguments, revision), sort_keys=True, default=str)
                     if key not in calls_made:
                         calls_made.add(key)
                         fresh_calls.append(call)
+                        fresh_keys.append(key)
+                    else:
+                        repeated.append((name, earlier_results.get(key, "")))
                 if len(fresh_calls) < len(tool_calls):
                     if not fresh_calls:
                         assistant_message.pop("tool_calls", None)
                         if not content:
                             messages.pop()
-                        if stalled_round:
+                        repeat_rounds += 1
+                        # A coding brain on a job gets three chances, with the answers it asked for again; one repeat
+                        # ended Heavy's Draw Chat job 4 minutes in (live 2026-12-15). Others stop after one, as before.
+                        patience = 3 if self.active_profile.get("project_tools") and self._project_mode() else 1
+                        if repeat_rounds > patience:
                             self._coding_work_stalled = writing_code
                             final_response = content
                             break
                         stalled_round = True
-                        messages.append({"role": "system", "content": (
-                            "Those calls already ran with the same inputs. Use their results, choose a different "
-                            "action, or report what remains.")})
+                        earlier = "\n".join(f"- {name} returned: {result[:600] or '(see above)'}"
+                                            for name, result in repeated)
+                        nudge = ("Those calls already ran with the same inputs. Use their results, choose a different "
+                                 "action, or report what remains.")
+                        logger.info("JOB nudge: repeated calls")
+                        if patience > 1:
+                            nudge = ("Those calls already ran with the same inputs, so they weren't run again. What they "
+                                     f"returned:\n{earlier}\nDon't repeat them. Take the next step of the job now: write "
+                                     f"the next file ({self._whole_file_tool()}), edit one, or run run_project_check. "
+                                     + self.OWNER_STEP)
+                        self._nudge(messages, nudge)
                         continue
                     assistant_message["tool_calls"] = [self._tool_call_for_message(call) for call in fresh_calls]
                 stalled_round = False
+                repeat_rounds = 0
                 part_saved = None
-                written = []
+                written, failed_writes = [], []
                 for number, call in enumerate(fresh_calls):
                     if self._turn_cancelled() or getattr(self, "_turn_abort_reason", None):
                         return ""
@@ -10842,10 +12286,20 @@ class Chat:
                     if firmware_only and name not in offered:
                         output = "That tool is unavailable for this firmware request. Continue with the source and build instructions."
                     else:
+                        self._save_pending = None  # set again by this call if it's a save
                         output = self._execute_tool(name, arguments)
                     output_text = str(output)
-                    if name in self._WRITE_ARGUMENTS and re.match(r"wrote |replaced |\{.*\"ok\": true\b", output_text.strip()):
-                        written.append(number)
+                    unchanged = bool(re.search(r" already has exactly this content \(\d+ lines?\), so the file is up to "
+                                               r"date\.$", output_text.strip()))
+                    if name in self._WRITE_ARGUMENTS and (unchanged or re.match(
+                            r"wrote |replaced |\{.*\"ok\": true\b", output_text.strip())):
+                        written.append(number)  # the file has it: one already holding it isn't a failed edit (2026-12-16)
+                        output_text += self._saved_python_note(name, arguments, output_text)
+                        self._count_save()
+                    elif name in self._WRITE_ARGUMENTS and (name != "computer_control" or str(
+                            arguments.get("action", "")).strip().lower() in {"write_text", "append_text"}):
+                        failed_writes.append(number)
+                        self._note_failed_edit(name, arguments, output_text)
                     self._note_tool_for_work_log(name, arguments, output_text)
                     logger.info("Bemo tool done: {} in {:.2f} s ({} characters back)", name,
                                 time.monotonic() - started, len(output_text))
@@ -10865,8 +12319,15 @@ class Chat:
                         "content": output_text,
                         "tool_name": name,
                     })
-                if written and isinstance(assistant_message.get("tool_calls"), list):
+                    if number < len(fresh_keys):
+                        earlier_results[fresh_keys[number]] = output_text
+                if written and isinstance(assistant_message.get("tool_calls"), list) and not self._keeps_saved_text():
                     self._shorten_written(assistant_message, written)
+                if failed_writes and isinstance(assistant_message.get("tool_calls"), list):
+                    # A save or edit that failed keeps none of its text in the chat either (2026-12-15: three failed
+                    # ones left 13,500, 9,400 and 8,600 tokens behind, each read again and each pushing the chat over
+                    # its trim).
+                    self._shorten_written(assistant_message, failed_writes, saved=False)
                 if part_saved:
                     # The part passed its size, hole and one-piece checks: BMO says so himself instead of a
                     # second brain round (live 2026-10-23 that round took two minutes).
@@ -11065,6 +12526,8 @@ class Chat:
         query = fact_query.parse(said)
         if query is None:
             return False
+        if query.get("kind") == "changed" and not query.get("when") and not fact_query._about_words(query):
+            return False  # a bare "what changed" is about the files (2026-12-15: it said "No changes match that")
         self._sync_file_fields(self.project_manager.active_slug)
         facts = self.project_manager.project_facts(self.project_manager.active_slug, include_superseded=True)
         if not fact_query.names_a_fact(facts, query):
@@ -11890,6 +13353,11 @@ class Chat:
         thinks first (minutes), nor again soon after one that didn't help."""
         if not self._project_mode():
             return False
+        if not self._idle_for_tidy_up():
+            return False  # never while he's working: only once he's finished and been idle a while (owner 2026-12-14)
+        gave_up = (getattr(self, "_compact_gave_up", None) or {}).get(self.project_manager.active_slug)
+        if gave_up is not None and self.chat_history_ids and int(self.chat_history_ids[-1]) == gave_up:
+            return False  # it couldn't be tidied, and nothing new has been said since
         tokens, ctx = getattr(self, "_last_prompt_tokens", (0, 0))
         if ctx and tokens >= float(config.COMPACT_PROMPT_TOKENS) * ctx:
             return True  # near the brain's whole context: tried again at once, nothing is ever dropped (2026-12-10)
@@ -11900,6 +13368,27 @@ class Chat:
         warned = getattr(self, "_compact_warned", None) == self.project_manager.active_slug
         return ((warned and self._chat_fullness() >= float(config.COMPACT_MUST_AT))
                 or bool(ctx and tokens >= float(config.COMPACT_PROMPT_TOKENS) * ctx))
+
+    def _idle_for_tidy_up(self):
+        """A tidy-up may start: no task left open, and nothing asked or done for TIDY_IDLE_SECONDS, on any brain (owner
+        2026-12-14: "Only once he is actually idle... Never ever when working")."""
+        if self._task_still_open():
+            return False
+        # Typing or clicking counts too (2026-12-15: a tidy-up could lock the typing box while a message was being typed).
+        last = max(float(getattr(self, "_idle_since", 0.0) or 0.0),
+                   float(getattr(self, "_last_user_activity_monotonic", 0.0) or 0.0))
+        return time.monotonic() - last >= float(getattr(config, "TIDY_IDLE_SECONDS", 120))
+
+    def _task_still_open(self):
+        """The project's task isn't finished: a turn ended with work left, a check failed, or it was stopped. A turn
+        marks it complete only when nothing is left open (systems/tasks.py)."""
+        if not getattr(config, "ENABLE_TASK_LEDGER", True) or getattr(self, "task_ledger", None) is None:
+            return False
+        try:
+            task = self.task_ledger.active_task()
+        except Exception:
+            return False
+        return bool(task) and task.get("status") not in {"completed", "cancelled"}
 
     def _update_input_locked(self):
         view = getattr(self, "update_view", None)
@@ -11920,6 +13409,44 @@ class Chat:
     # the power, the PC shutting down), it's tidied up when it opens, before anything else.
     COMPACT_ON_OPEN = ("This project wasn't tidied up when it last closed, so I'm doing that first. It takes a minute or "
                        "two.")
+
+    # A switch is a natural break (the owner, 2026-12-15): a brain taking over reads the whole chat when there's no hand-off
+    # (from Engineering, a chat it has read before, or a small one), so it's tidied first when it's over the incoming
+    # brain's own tidy-up point. In the middle of a job (Heavy asking Vision to look at a screenshot) only when it
+    # wouldn't fit the incoming brain's working space at all, so a quick side task doesn't stop the work.
+    COMPACT_ON_SWITCH = "Before I switch, I'm tidying up the chat so {brain} can read all of it. It takes a minute or two."
+
+    def _switch_limits(self, target):
+        """(tidy-up point, working space) of `target`, in tokens: its room less its answer buffer is what it can read."""
+        profile = config.MODEL_PROFILES.get(target, {})
+        room = int(profile.get("num_ctx") or (getattr(config, "ENGINE_MODELS", {}).get(profile.get("model")) or {}).get("ctx")
+                   or config.OLLAMA_NUM_CTX)
+        working = room - int(profile.get("reply_reserve") or profile.get("num_predict") or 0)
+        return int(config.compact_tokens_for(target)), max(1, working)
+
+    def _tidy_for_switch(self, target):
+        """Tidies the project chat before `target` takes over, when its own limits call for it. Whether it did."""
+        if not self._project_mode() or target == self.active_profile_name or getattr(self, "_switch_tidy_running", False):
+            return False
+        tidy_point, working = self._switch_limits(target)
+        mid_job = self._task_still_open()
+        limit = int(0.95 * working) if mid_job else min(tidy_point, int(0.95 * working))
+        held = 0 if self._handoff_view() else self._held_tokens()
+        tokens = held or self._estimated_project_tokens()
+        if tokens <= limit:
+            return False
+        logger.info("COMPACT before switching to {}: {} tokens over its {} of {} ({})", target, tokens,
+                    "working space" if mid_job else "tidy-up point", limit, "mid-job" if mid_job else "a natural break")
+        slug = self.project_manager.active_slug
+        self._switch_tidy_running = True
+        try:
+            done = self._compact_locked(self.COMPACT_ON_SWITCH.format(brain=self._brain_menu_name(target)),
+                                        work=lambda cancel: self._compact(slug, cancel, asked=True))
+        finally:
+            self._switch_tidy_running = False
+        if done:
+            self._record_closed()
+        return bool(done)
 
     def _close_compaction_due(self):
         """The open project's chat is big enough that opening it again would mean a long read from scratch."""
@@ -12014,7 +13541,12 @@ class Chat:
     def _compact_before_talking(self):
         """Says so, and tidies up a nearly full chat now, before BMO listens to anything else. Called from the
         listening loop between turns, after his answer has been spoken."""
+        slug = self.project_manager.active_slug
         done = self._compact_locked(self.COMPACT_NOTICE)
+        if not done and self.chat_history_ids:
+            # Not again, aloud, every 10 minutes for nothing new to fold (live 2026-12-12: 8 times in 70 minutes, a chat
+            # of a few long messages): the next try waits for a new message.
+            self.__dict__.setdefault("_compact_gave_up", {})[slug] = int(self.chat_history_ids[-1])
         self.state = State.RESPONDING
         self.speak(self.COMPACT_DONE if done else self.COMPACT_FAILED)
         self.state = State.DONE
@@ -13253,6 +14785,22 @@ class Chat:
         self.note_user_activity()
         return True
 
+    def escape_screen(self):
+        """Esc with a screen up (help, weather, the sky, movies, music, games), from the window's thread: that screen
+        closes, as "close" does, and BMO stays (hunt 2026-12-16: Esc closed BMO). The projects screen is
+        leave_project_mode's."""
+        view = getattr(self, "library_view", None)
+        if view is None or not view.active or view.kind == "projects":
+            return False
+        if view.kind == "help" and view.extra.get("page") != "home":
+            from systems import help_center
+            return self.help_pick(help_center.HOME)  # a subject: back to the subjects first (2026-12-17)
+        kind = view.kind
+        view.close()
+        self.note_user_activity()
+        logger.info("SCREEN {} closed with Esc", kind)
+        return True
+
     def show_notes(self):
         """A click on the compact wall, from the window's thread: the project's running notes in place of the chat."""
         view = getattr(self, "library_view", None)
@@ -13491,7 +15039,7 @@ class Chat:
                                    messages=[{"role": "system", "content": self.PLAN_DRAFT_SYSTEM},
                                              {"role": "user", "content": ask}],
                                    options=self._ollama_options(summary=True), keep_alive=self._keep_alive())
-            steps = plan.parse_draft(self._response_content(response))
+            steps = plan.parse_draft(strip_emoji(str(self._response_content(response) or "")))  # no emoji (2026-12-16)
         except Exception:
             logger.exception("Could not draft a plan")
             steps = []
@@ -13653,6 +15201,8 @@ class Chat:
             return "cargo-test" if shutil.which("cargo") else None
         if any(n.endswith(".go") for n in names) and (workspace / "go.mod").exists():
             return "go-test" if shutil.which("go") else None
+        if any(n.endswith(".java") for n in names):
+            return "java-test" if shutil.which("javac") else None
         if not any(n.endswith(".py") for n in names):
             return None
         if importlib.util.find_spec("pytest") is not None:
@@ -13728,9 +15278,11 @@ class Chat:
             if passed is not None:
                 kind = str((arguments or {}).get("kind", "check")) if isinstance(arguments, dict) else "check"
                 record["checks"].append({"kind": kind, "passed": passed})
-                self.__dict__.setdefault("_project_check_evidence", []).append(
-                    (kind, passed, len(getattr(self.project_manager, "written", ())))
-                )
+                self.__dict__.setdefault("_project_check_evidence", []).append((kind, passed, self._code_revision()))
+                tail = re.sub(r"\s+", " ", str(output_text)).strip()[-300:]
+                self.__dict__.setdefault("_job_checks", {})[kind] = (passed, "" if passed else tail)
+                if kind in self._FUNCTIONAL_CHECKS:
+                    self._last_test_output = str(output_text)[-2000:]
         if name in ("make_cad_part", "make_cad_model"):
             try:
                 stl = Path(json.loads(output_text).get("stl_path", ""))
@@ -13747,6 +15299,7 @@ class Chat:
             return
         pm = self.project_manager
         files = record["files"] + (pm.take_written() if hasattr(pm, "take_written") else [])
+        self.__dict__.setdefault("_job_files", []).extend(files)  # the whole job's, for its executable
         outcome = "done"
         if failed:
             outcome = "error"
@@ -13782,6 +15335,16 @@ class Chat:
         if getattr(self, "turn_trace", None) is not None:
             self.turn_trace.note(kind="brain")  # the stopwatch: this turn went to a brain
         self._active_user_text = str(user_input or "")
+        keep_going_turn = self._active_user_text.startswith(getattr(self, "KEEP_GOING_MARK", "\0"))
+        if not keep_going_turn:
+            self._keep_going = {"count": 0, "progress": None}  # the owner asked something: a fresh count
+            self._job_request = self._active_user_text  # what a keep-going turn is judged on
+            self._job_files, self._job_task_id = [], None  # the job's files and task, across its turns
+            self._job_checks = {}  # each check's last result in this job, for the next turn's picture of it
+            self._job_waiting = None  # something new asked: a paused job's "keep going" no longer applies
+            self._owner_steps_asked = False
+            self._project_package_results = {}
+            getattr(self, "_drop_queued_keep_going", lambda: None)()
         if self.cancel_turn_event is not None:
             self.cancel_turn_event.clear()
         self._turn_abort_reason = None
@@ -13836,9 +15399,12 @@ class Chat:
                 user_input,
                 project_slug=self.project_manager.active_slug,
                 current_role=starting_role,
-                resume_task_id=resume_task_id,
+                # A keep-going turn carries on the job's own task, with its checkpoint and the owner's request, instead
+                # of starting one named after BMO's message (2026-12-15).
+                resume_task_id=resume_task_id or (getattr(self, "_job_task_id", None) if keep_going_turn else None),
             )
             self._active_task_id = str(task.get("id"))
+            self._job_task_id = self._active_task_id
             self._selected_image_paths = [
                 str(item.get("path"))
                 for item in (task.get("selected_assets") or [])
@@ -13851,8 +15417,12 @@ class Chat:
         self._attach_screenshot_for_vision(user_input)
 
         completed_profile_name = self.active_profile_name
-        self._record_message("user", self._take_attachments(user_input) if hasattr(self, "_take_attachments")
-                             else user_input)
+        recorded_input = user_input
+        if str(user_input).startswith(getattr(self, "KEEP_GOING_MARK", "\0")):
+            # Without "where the job stands": the turn reads it whole, and later turns needn't see old ones (2026-12-16).
+            recorded_input = str(user_input).split("\n\n" + self._STANDING, 1)[0]
+        self._record_message("user", self._take_attachments(recorded_input) if hasattr(self, "_take_attachments")
+                             else recorded_input)
         recent_routing_context = self._recent_routing_context()
         self._recent_routing_context_cache = recent_routing_context
         self.state = State.THINKING
@@ -13891,11 +15461,12 @@ class Chat:
                         user_input, config.MAIN_MODEL_PROFILE if brains == "auto" else self.active_profile_name,
                         images_selected=bool(self._selected_image_paths),
                         recent_context=recent_routing_context,
-                    ) if route_hops == 0 and not getattr(self, "_plan_step", None) else None  # a plan's step: its brain
-                )
+                    ) if route_hops == 0 and not getattr(self, "_plan_step", None) and not keep_going_turn else None
+                )  # a plan's step: its brain. A keep-going turn: the brain doing the job (2026-12-15: "A functional check
+                # failed on the current files" sent Heavy's job to Engineering, which can't save project files)
                 if deterministic_route and deterministic_route == role_before:
                     deterministic_route = None  # already the brain for it
-                if (not deterministic_route and brains == "auto" and route_hops == 0
+                if (not deterministic_route and brains == "auto" and route_hops == 0 and not keep_going_turn
                         and not getattr(self, "_plan_step", None) and not self._selected_image_paths
                         and self.active_profile_name in getattr(config, "SLOW_BRAIN_HEADS_UP", {})
                         and not needs_engineering(user_input)):
@@ -13911,12 +15482,21 @@ class Chat:
                     task_should_complete = False
                     reason = getattr(self, "_turn_abort_reason", None) or "cancelled"
                     logger.warning("TURN ended without an answer: {}", reason)
+                    if reason == "cancelled" and self.active_profile.get("project_tools") and self._project_mode():
+                        # Stopped mid-job by the owner (2026-12-16): "keep going" carries this same job on, not a new
+                        # one called "keep going" without the job's record or its tests.
+                        self._job_waiting = "You were stopped partway through this turn; carry on from where the job stands."
                     self._set_live_assistant_text("")
                     if not self.stop_event.is_set():
                         announce = ("Sorry, my answer started looping, so I stopped it."
                                     if reason == "runaway output" else "Okay, I stopped.")
                     if config.ENABLE_TASK_LEDGER:
-                        self.task_ledger.cancel(f"Turn stopped: {reason}")
+                        if getattr(self, "_job_waiting", None) and reason == "cancelled":
+                            # Paused, not ended (2026-12-16): "keep going" carries on this same task, with the owner's
+                            # request; cancelled, it began a new one named after BMO's own message.
+                            getattr(self.task_ledger, "interrupt", self.task_ledger.cancel)(f"Turn stopped: {reason}")
+                        else:
+                            self.task_ledger.cancel(f"Turn stopped: {reason}")
                     break
                 route_label = (
                     parse_route_signal(candidate)
@@ -13961,7 +15541,8 @@ class Chat:
                 if not route_label:
                     role = ((getattr(self, "active_profile", None) or {}).get("role") or self.active_profile_name)
                     package_requested = (role == "coding" and self.project_manager.active_slug
-                                         and self._wants_project_executable(user_input))
+                                         and self._wants_project_executable(
+                                             getattr(self, "_job_request", "") if keep_going_turn else user_input))
                     source_response = candidate
                     candidate = self._ground_execution_response(user_input, candidate)
                     if role == "coding":
@@ -13990,11 +15571,22 @@ class Chat:
                                 unfinished_work = "The response reached its length limit. Finish and verify the remaining files."
                             if self._coding_work_stalled:
                                 unfinished_work = "The coding run stopped making progress. The task is still open."
+                            answer_text = full_response  # his own words: what's said, not the check reports after them
                             verification, verification_pending = self._finish_coding_verification(user_input)
                             if verification:
-                                full_response = f"{full_response}\n\n{verification}"
+                                # The end of the report is kept in the chat; later turns needn't read it all (2026-12-16).
+                                full_response = f"{full_response}\n\n{verification[-1200:]}"
                             if verification_pending:
                                 unfinished_work = f"{unfinished_work} {verification_pending}".strip()
+                            # The app check before "done" is decided (2026-12-16: it ran after, so a crash couldn't keep
+                            # the job going).
+                            tried = ("" if package_requested and getattr(self, "_project_package_declined", False)
+                                     else getattr(self, "_try_new_app", lambda: "")())
+                            if tried:  # kept in the chat, so "fix it" has what the check found
+                                full_response = f"{full_response}\n\n{tried[-1800:]}"
+                            gaps = getattr(self, "_job_gaps", lambda *a: "")(user_input, answer_text, verification)
+                            if gaps:
+                                unfinished_work = f"{unfinished_work} {gaps}".strip()
                             moved = [n for n in getattr(self, "_moved_into_project", []) if n not in saved_note]
                             if moved:  # a brain's tool wrote a file named outside the project into it
                                 saved_note = (saved_note + " " if saved_note else "") + self._moved_sentence(moved)
@@ -14004,8 +15596,8 @@ class Chat:
                                 saved_note = self._turn_written_note
                             # An answer with no code, like "what did we just make?", is read out from its start, as Main's
                             # are; the short summary skipped its lists and began part way through (voice test 2026-12-13).
-                            summary = (full_response if "```" not in full_response
-                                       else self._coding_spoken_text(full_response))
+                            summary = (answer_text if "```" not in answer_text
+                                       else self._coding_spoken_text(answer_text))
                             if saved_note:
                                 # Kept in the conversation with the full path, so Coding
                                 # knows where the file is on later turns.
@@ -14021,14 +15613,12 @@ class Chat:
                                 f"{saved_note} {summary}".strip() if saved_note else summary,
                                 display_text=full_response,
                             )
-                            if package_requested:
+                            if package_requested and not unfinished_work:  # not a half-done job (2026-12-15)
                                 packaged = self._finish_requested_package()
-                                self.speak(packaged)
+                                self.speak(self._package_spoken(packaged), display_text=packaged)
                                 full_response = f"{full_response}\n\n{packaged}"
-                            tried = ("" if package_requested and getattr(self, "_project_package_declined", False)
-                                     else getattr(self, "_try_new_app", lambda: "")())
-                            if tried:  # kept in the chat, so "fix it" has what the check found
-                                full_response = f"{full_response}\n\n{tried}"
+                                if not str(packaged).startswith("Executable built at"):  # the job isn't done (2026-12-16)
+                                    unfinished_work = "The requested executable isn't built yet."
                         elif not self._last_agent_streamed_speech:
                             # Fallback for TTS-off mode, disabled streaming, or a
                             # future backend that cannot use the streaming pipeline.
@@ -14178,6 +15768,7 @@ class Chat:
                         summary="Project work is still open.", completed_work=saved_note,
                         remaining_work=unfinished_work, files=list(getattr(self.project_manager, "written", ())),
                     )
+                self._queue_job_continuation(unfinished_work)
             if full_response:
                 self._record_message("assistant", full_response)
                 summary_started = time.monotonic()
@@ -14215,6 +15806,7 @@ class Chat:
                     logger.exception("Could not checkpoint failed task")
         finally:
             self._finish_work_log(user_input, full_response, failed=turn_failed, incomplete=bool(unfinished_work))
+            self._turn_drafts = None
             self._active_user_text = ""
             self._routing_hops_in_turn = 0
             self._recent_routing_context_cache = ""

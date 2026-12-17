@@ -8,7 +8,7 @@ The longer benchmark-derived policies used during qualification are preserved un
 |---|---|---|---|---|---|
 | Main Brain | `normal` | Qwen3-30B-A3B-Instruct-2507 | locked | `main_personality.md` + `main_brain.md` | `benchmark_notes/main_brain_detailed.md` |
 | Emergency / Recovery Brain | `emergency` | Qwen3-4B-Instruct-2507 | fallback | `emergency.md` | none |
-| Heavy Coding | `coding` | Qwen3-Coder-30B-A3B | locked | `heavy_coding.md` | `benchmark_notes/heavy_coding_detailed.md` |
+| Heavy Coding | `coding` | Qwen3-Coder-30B-A3B | locked | `heavy_coding.md` + `coding_files_engine.md` (`coding_files_blocks.md` without BMO's engine) | `benchmark_notes/heavy_coding_detailed.md` |
 | Engineering / Deep Reasoning | `engineering` | Qwen3-30B-A3B-Thinking-2507 | locked | `engineering.md` + `engineering_tools.md` | `benchmark_notes/engineering_detailed.md` |
 | Fast / General Vision | none | Qwen3-VL-30B-A3B-Instruct | dropped 2026-10-24 | none | `benchmark_notes/fast_vision_detailed.md` |
 | Fast Coding | none | Qwen2.5-Coder-3B | dropped | none | none |

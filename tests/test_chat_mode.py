@@ -163,7 +163,7 @@ class ChatMode(unittest.TestCase):
     def test_the_listening_loop_asks_before_listening(self):
         loop = (ROOT / "systems" / "chat.py").read_text()
         loop = loop[loop.index("self._tracer().finish()  # the last turn is over"):]
-        self.assertLess(loop.index("if self._chat_mode_full():"), loop.index("prompt = self.listen(source"))
+        self.assertLess(loop.index("if self._chat_mode_full() and self._idle_for_tidy_up():"), loop.index("prompt = self.listen(source"))
 
     def test_another_chat_starts_without_the_old_notes(self):
         self.c._chat_notes = "Goal and where it stands\nold"

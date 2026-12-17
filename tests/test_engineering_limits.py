@@ -19,7 +19,7 @@ from systems.render import FaceRenderer
 
 
 # On ik_llama.cpp Engineering holds the project chat up to the 33% point beside its thinking (2026-12-10).
-ENGINEERING_ROOM = 32768 if config.ENGINE_READY else 16384
+ENGINEERING_ROOM = 49152 if config.ENGINE_READY else 16384
 
 
 def chat_on(profile):
@@ -49,6 +49,8 @@ class TheLimits(unittest.TestCase):
 
     def test_engineering_remembers_more_of_the_conversation(self):
         self.assertGreaterEqual(Chat.history_char_budget(config.MODEL_PROFILES["engineering"]), 36000)
+        # About its 32,768-token working space in characters, so its own budget never cuts the chat first (2026-12-15).
+        self.assertEqual(Chat.history_char_budget(config.MODEL_PROFILES["engineering"]), 96000)
         self.assertEqual(Chat.history_char_budget(config.MODEL_PROFILES["normal"]), config.HISTORY_CONTEXT_CHAR_BUDGET)
 
     def test_the_supervisor_loads_it_at_that_size(self):
@@ -59,7 +61,7 @@ class TheLimits(unittest.TestCase):
     def test_it_fits_in_memory(self):
         # Qwen3-30B-A3B: 48 layers x 4 KV heads x 128 x 2 (K and V) x 2 bytes per token (1 on ik_llama.cpp: 8-bit).
         kv_gb = ENGINEERING_ROOM * 48 * 4 * 128 * 2 * (1 if config.ENGINE_READY else 2) / 1024 ** 3
-        self.assertLess(kv_gb, 2.0)
+        self.assertLess(kv_gb, 2.5)  # 48k of room (owner 2026-12-14): about 2.25 GB, fine on a 28 GB PC
 
 
 class StillThinking(unittest.TestCase):

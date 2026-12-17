@@ -165,7 +165,7 @@ class Saying(unittest.TestCase):
         keep = [n for n in cls.body if (isinstance(n, ast.FunctionDef) and n.name in ("_handle_radio_command", "_radio_play"))
                 or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_MUSIC_DOWN")]
         cfg = types.SimpleNamespace(ENABLE_RADIO=True, RADIO_STATE_PATH=Path(tempfile.mkdtemp()) / "radio.json")
-        ns = {"config": cfg, "logger": types.SimpleNamespace(warning=lambda *a, **k: None),
+        ns = {"config": cfg, "logger": types.SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None),
               "State": types.SimpleNamespace(READY="ready")}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(
             name="Mini", bases=[], keywords=[], body=keep, decorator_list=[])], type_ignores=[])), "m", "exec"), ns)
@@ -200,10 +200,27 @@ class Saying(unittest.TestCase):
             chat._handle_radio_command("play polka radio")
         self.assertEqual(chat.said[-1], "I couldn't find a polka station.")
 
-    def test_the_first_time_he_asks_what_kind(self):
+    def test_the_first_time_the_most_popular_play(self):
         chat = self.chat()
-        chat._handle_radio_command("play the radio")
+        found = [{"name": "Top One", "url": "http://a/top", "about": "pop - US"}]
+        with mock.patch.object(radio, "popular", return_value=found):
+            self.assertTrue(chat._handle_radio_command("play the radio"))
+        self.assertEqual(chat.said, ["Tuning in popular stations.", "This is Top One."])
+        self.assertEqual(chat.sent[-1], ("play", {"paths": ["http://a/top"], "stations": found}))
+        with mock.patch.object(radio, "popular", return_value=[]):  # nothing came back: he asks, as before
+            self.chat()._handle_radio_command("play the radio")
+        chat = self.chat()
+        with mock.patch.object(radio, "popular", return_value=[]):
+            chat._handle_radio_command("play the radio")
         self.assertIn("What kind of radio?", chat.said[-1])
+
+    def test_popular_sends_only_the_country(self):
+        asked = []
+        rows = [{"name": "Top One", "url_resolved": "http://a/top", "tags": "pop", "countrycode": "US"}]
+        found = radio.popular(fetch=lambda params, timeout: asked.append(params) or rows)
+        self.assertEqual(found, [{"name": "Top One", "url": "http://a/top", "about": "pop - US"}])
+        self.assertEqual(set(asked[0]), {"countrycode", "limit", "hidebroken", "order", "reverse"})
+        self.assertEqual((asked[0]["order"], asked[0]["reverse"]), ("votes", "true"))
 
     def test_while_the_radio_plays(self):
         station = {"name": "Jazz One", "url": "http://a/1", "about": "jazz - US"}

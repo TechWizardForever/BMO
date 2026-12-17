@@ -197,7 +197,7 @@ class TheBox(unittest.TestCase):
 def mini_chat(names, extra=None):
     """Chat's own methods `names`, on a bare class (as tests/test_gui_tasks.py does)."""
     chat = next(n for n in ast.parse(SOURCE).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
-    body = [n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    body = [n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name in set(names) | {"_update_input_locked"}]
     clock = types.SimpleNamespace(t=0.0)
     clock.monotonic = lambda: clock.t
     ns = {"config": config, "re": re, "Typed": Typed, "deque": __import__("collections").deque,

@@ -16,6 +16,8 @@ from systems.render import FaceRenderer
 from systems.typing_box import TypingBox
 
 
+HELP_KEYS = {pygame.K_UP: "up", pygame.K_DOWN: "down", pygame.K_LEFT: "left", pygame.K_RIGHT: "right",
+             pygame.K_RETURN: "enter", pygame.K_KP_ENTER: "enter", pygame.K_PAGEUP: "pageup", pygame.K_PAGEDOWN: "pagedown"}
 DOUBLE_CLICK_SECONDS = 0.45  # two clicks on a project this close together rename it
 
 # The install screen's keys (systems/first_boot.py). Space works as Enter for a one-handed setup.
@@ -187,6 +189,8 @@ class App:
             self.chat.submit_project_action(action[1], action[2])
         elif action[0] == "notes":
             self.chat.show_notes()
+        elif action[0] == "help":
+            self.chat.help_pick(action[1])  # a subject on the help center, or back to the subjects (2026-12-17)
         elif action[0] == "side_bar":
             from systems import project_screen
             self._dragging_side = True  # the project list follows the mouse until it's let go (2026-12-12)
@@ -297,6 +301,13 @@ class App:
         setting_up = setup is not None and setup.active
         if self._project_chat_scroll(event):
             return
+        # The help center: the arrows, Enter, Page Up / Down and the wheel move around it (2026-12-17).
+        helping = getattr(self.chat, "help_key", None) if not setting_up else None
+        if helping and event.type == pygame.MOUSEWHEEL and helping("up" if event.y > 0 else "down"):
+            return
+        if (helping and event.type == pygame.KEYDOWN and event.key in HELP_KEYS
+                and not (self.typing_box is not None and self.typing_box.visible) and helping(HELP_KEYS[event.key])):
+            return
         if event.type == pygame.DROPFILE and self.chat and not setting_up:
             # A file dropped on his window (2026-12-09): into the open project in project mode, with the typing box
             # open for what to do with it.
@@ -328,6 +339,8 @@ class App:
                 self.face_renderer.brain_menu_open = False
             elif event.key == K_ESCAPE and self.chat and self.chat.leave_project_mode():
                 pass  # live 2026-12-09: Esc pressed to leave the projects screen closed BMO
+            elif event.key == K_ESCAPE and self.chat and getattr(self.chat, "escape_screen", lambda: False)():
+                pass  # and any other screen: it closes, BMO stays (hunt 2026-12-16)
             elif event.key == K_ESCAPE:
                 print("BMO window: Esc pressed", flush=True)
                 self._running = False
