@@ -35,7 +35,8 @@ from pathlib import Path
 LOG = logging.getLogger("bemo-updates")
 KEEP_BACKUPS = 3
 BACKUP_SKIP = {"models", "wine-screensavers", "screensavers", "games", "install-cache", "runtime", "logs",
-               "update-backups", "source-upgrade-backups", "cache"}
+               "update-backups", "source-upgrade-backups", "cache",
+               "python"}  # BMO's own Python, 164 MB in each backup (2026-12-23); installer/own_python.sh gets it again
 # The brains' saved readings (engine/saved-chats, 5 GB here): made again as they read, so not backed up (2026-12-13).
 BACKUP_SKIP_INSIDE = {"engine": ("saved-chats",)}
 DONE_MARK = ".complete"
@@ -62,12 +63,23 @@ _APT_INSTALL_EACH = (
     '/usr/bin/apt-get -o DPkg::Lock::Timeout=120 -o APT::Update::Error-Mode=any update; '
     'install() { DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get -y --no-remove -o DPkg::Lock::Timeout=120 '
     '-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install -- "$@"; }; '
-    'install "$@" || for p in "$@"; do install "$p" || true; done'
-)
+    'install "$@" || for p in "$@"; do install "$p" || case "$p" in rustc-*|cargo-*) install "${p%%-*}" || true;; esac; done'
+)  # the plain rustc and cargo where there's no versioned Rust (Debian, 2026-12-23)
+# Fedora and Arch (2026-12-23): the same, with their own tools and their own names (installer/system_packages.py)
+_OTHER_INSTALL = {"dnf": '/usr/bin/dnf install -y "$@"', "pacman": '/usr/bin/pacman -S --needed --noconfirm "$@"'}
+_OTHER_INSTALL_EACH = {kind: f'install() {{ {line}; }}; install "$@" || for p in "$@"; do install "$p" || true; done'
+                       for kind, line in _OTHER_INSTALL.items()}
+_SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9+._-]*")  # Fedora's names have capitals (Xvfb) and _ (lm_sensors)
 
 
 def _ignore_progress(key, status, detail=""):
     pass
+
+
+def _system_packages():
+    """installer/system_packages.py: each Linux's names for BMO's packages, and how to check and install them."""
+    from installer import system_packages
+    return system_packages
 
 
 def version_of(text: str) -> tuple[int, ...] | None:
@@ -98,6 +110,7 @@ class Updater:
                  python: str = sys.executable, clock=time.time):
         self.app, self.data, self.remote = Path(app_root), Path(data_root), remote
         self._run, self.python, self.clock = run, python, clock
+        self.package_manager = None  # apt, dnf or pacman; found on first use (tests set it)
         self.state_path = self.data / "install" / "update.json"
 
     # --- git ---
@@ -360,14 +373,47 @@ class Updater:
     def missing_system_packages(self, listed: str = "installer/apt-packages.txt") -> list[str]:
         """Return the declared Linux packages that dpkg does not report as installed."""
         text = (self.app / listed).read_text(encoding="utf-8")
-        wanted = [name for line in text.splitlines() for name in line.split("#")[0].split()]
+        return self._not_installed([name for line in text.splitlines() for name in line.split("#")[0].split()])
+
+    def _manager(self) -> str:
+        if self.package_manager is None:
+            self.package_manager = _system_packages().manager() or "apt"
+        return self.package_manager
+
+    def _not_installed(self, wanted: list[str]) -> list[str]:
+        """Of these Debian names, the ones not installed here; on Fedora and Arch each is checked by its own names."""
         if not wanted:
             return []
-        done = self._run(["dpkg-query", "-W", "-f=${Package} ${Status}\n", *wanted], capture_output=True,
-                         text=True, timeout=60, check=False, env=dict(os.environ, LC_ALL="C"))
-        have = {line.split()[0].split(":")[0] for line in str(done.stdout or "").splitlines()
-                if line.strip().endswith("install ok installed")}
-        return [name for name in wanted if name not in have]
+        packages, kind = _system_packages(), self._manager()
+        own = packages.names(wanted, kind)
+        if not own:
+            return []
+        done = self._run(packages.installed_check(kind, own), capture_output=True, text=True, timeout=60, check=False,
+                         env=dict(os.environ, LC_ALL="C"))
+        have = packages.installed_from(kind, done.stdout)
+        return [name for name in wanted if any(n not in have for n in packages.names([name], kind))]
+
+    def _install_command(self, missing: list[str], each: bool = False) -> list[str] | None:
+        """The fixed shell line that installs `missing` (Debian names) with this Linux's tool, and its names after it;
+        None when a name isn't a plain package name."""
+        kind = self._manager()
+        own = _system_packages().names(missing, kind)
+        if not own or any(not _SAFE_NAME.fullmatch(name) for name in own):
+            return None
+        line = (_APT_INSTALL_EACH if each else _APT_INSTALL) if kind == "apt" else \
+            (_OTHER_INSTALL_EACH if each else _OTHER_INSTALL)[kind]
+        return ["/usr/bin/pkexec", "--disable-internal-agent", "/bin/sh", "-c", line,
+                "BMO coding languages" if each else "BMO system dependencies", *own]
+
+    def _apt_has(self, name: str) -> bool:
+        """APT has a version of this package to install."""
+        try:
+            done = self._run(["apt-cache", "policy", name], capture_output=True, text=True, timeout=60, check=False,
+                             env=dict(os.environ, LC_ALL="C"))
+        except (OSError, subprocess.TimeoutExpired):
+            return True  # can't tell: still missing, as before
+        out = str(done.stdout or "")
+        return "Candidate:" in out and "Candidate: (none)" not in out
 
     def _install_system_packages(self, progress) -> str:
         """One desktop authorization for APT refresh and install. Only package names cross into the fixed command."""
@@ -381,16 +427,14 @@ class Updater:
         if not missing:
             progress("system", "skipped", "Already installed")
             return ""
-        if any(not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", name) for name in missing):
+        command = self._install_command(missing)
+        if command is None:
             error = "the Linux package list contains an invalid name"
         else:
             progress("system", "running", "Approve the administrator prompt")
             try:
-                done = self._run(
-                    ["/usr/bin/pkexec", "--disable-internal-agent", "/bin/sh", "-c", _APT_INSTALL,
-                     "BMO system dependencies", *missing], cwd="/", stdin=subprocess.DEVNULL,
-                    capture_output=True, text=True, timeout=1800, check=False,
-                )
+                done = self._run(command, cwd="/", stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                 timeout=1800, check=False)
                 if done.returncode in (126, 127):
                     error = "Linux package installation was not authorized"
                 elif done.returncode or self.missing_system_packages():
@@ -407,6 +451,12 @@ class Updater:
         """(Linux packages, Python packages) for coding jobs that aren't installed here."""
         import importlib.metadata as md
         apt = self.missing_system_packages(CODING_APT) if (self.app / CODING_APT).is_file() else []
+        # Debian has no versioned Rust (2026-12-23): there its plain rustc and cargo stand in, or every update would ask
+        versioned = [name for name in apt if self._manager() == "apt" and re.fullmatch(r"(?:rustc|cargo)-[0-9.]+", name)
+                     and not self._apt_has(name)]
+        if versioned:
+            plain_missing = set(self._not_installed(sorted({name.split("-")[0] for name in versioned})))
+            apt = [name for name in apt if name not in versioned or name.split("-")[0] in plain_missing]
         pip = []
         lock = self.app / CODING_LOCK
         for line in (lock.read_text(encoding="utf-8").splitlines() if lock.is_file() else []):
@@ -424,11 +474,11 @@ class Updater:
         """The coding extras that are missing: Linux ones behind one administrator prompt, then Python ones. What didn't
         install is returned and logged, never raised."""
         apt, pip = self.missing_coding_packages()
-        if apt and all(re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", name) for name in apt):
+        command = self._install_command(apt, each=True) if apt else None
+        if command:
             try:
-                self._run(["/usr/bin/pkexec", "--disable-internal-agent", "/bin/sh", "-c", _APT_INSTALL_EACH,
-                           "BMO coding languages", *apt], cwd="/", stdin=subprocess.DEVNULL, capture_output=True,
-                          text=True, timeout=3600, check=False)
+                self._run(command, cwd="/", stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3600,
+                          check=False)
             except (subprocess.TimeoutExpired, OSError):
                 LOG.exception("The coding languages didn't install")
         if pip:
@@ -501,6 +551,11 @@ class Updater:
             self.save(record)
             line = f"I'm updated to version {spoken_version(tuple(record.get('to_version') or ()))}."
             line += self.start_coding_packages()
+            try:  # onto BMO's own Python, quietly in the background (2026-12-22): an OS upgrade can't break him then
+                from systems import own_python
+                own_python.start_in_background(self.app, self.data)
+            except Exception:
+                LOG.exception("Could not start moving BMO onto his own Python")
             added = self.new_downloads()
             what = added.get("what") or "vision brain"
             if added.get("error"):

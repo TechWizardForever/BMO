@@ -249,7 +249,7 @@ def main():
     autostart_desktop = autostart_manager.render_desktop_entry()
     assert "ExecStart=/bin/bash" in autostart_unit and "start.sh" in autostart_unit
     assert "Restart=always" in autostart_unit
-    assert "OnlyShowIn=XFCE;" in autostart_desktop
+    assert "OnlyShowIn" not in autostart_desktop  # every desktop, not Xfce only
     assert "bemo-session-start.sh" in autostart_desktop
     lightdm_cfg = render_lightdm_autologin("bemo", session="xfce")
     assert "autologin-user=bemo" in lightdm_cfg
@@ -672,7 +672,9 @@ def main():
         assert delete_dir.get("confirmation_required") and nested.exists()
         client.cancel_computer_action(delete_dir.get("confirmation_id"))
         assert nested.exists()
-        run = client.computer_action("run", {"argv": [__import__("sys").executable, "--version"]})
+        # The system's python3, not BMO's: BMO's own Python lives in the home folder (2026-12-22), and programs there
+        # rightly need a yes first
+        run = client.computer_action("run", {"argv": ["python3", "--version"]})
         assert run.get("ok") and run.get("returncode") == 0
         privileged = client.computer_action("run", {"argv": ["sudo", "echo", "no"]})
         assert not privileged.get("ok") and privileged.get("admin_required")
@@ -977,7 +979,7 @@ def main():
         unit = manager.render_unit()
         desktop = manager.render_desktop_entry()
         assert "Restart=always" in unit and "start.sh" in unit
-        assert "OnlyShowIn=XFCE;" in desktop and "bemo-session-start.sh" in desktop
+        assert "OnlyShowIn" not in desktop and "bemo-session-start.sh" in desktop
 
         # Active project selection itself is durable across process recreation.
         pm2 = make_project_manager(root, export_root)

@@ -51,10 +51,20 @@ screensavers when nobody's using him. He also updates himself from this repo, bu
 
 ## What you need
 
-- Linux Mint 22.3 Xfce, 64-bit. Other Ubuntu-based systems might work, but I haven't tried them.
+- 64-bit Linux. How sure I am about each one:
+
+  | Linux | How sure |
+  |---|---|
+  | Linux Mint 22.3 Xfce | Works. It's what BMO runs on every day. |
+  | Linux Mint 27 Xfce, Ubuntu 26.04, Debian 12 and 13, Fedora 44, Arch | Should work. In a test copy of each one his installer's steps worked and his self-test passed, but nobody has used him on them yet. |
+  | Linux Mint 22.3 Cinnamon or MATE, Ubuntu 24.04 and its flavors | A guess. They're close relatives of the ones above. |
+  | Anything else | A guess. On Wayland desktops (the default on Ubuntu, KDE and Fedora) he can't switch windows, click for you or dim the screen. |
+
 - 32 GB of RAM and a CPU with AVX2 (8 threads or more is better). Everything runs on the CPU, so no graphics
   card needed.
 - Around 100 GB of free space. The brains alone are about 78 GB.
+- Or BMO Lite (`./install.sh --lite`): one smaller brain and no project mode, for a PC with 16 GB of RAM (8 GB free
+  while he runs) and around 20 GB of free space.
 - A mic, speakers, and internet for the install.
 
 ## Installing

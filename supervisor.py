@@ -1022,12 +1022,9 @@ class SupervisorService:
                     # a supervisor traceback storm.
                     LOG.debug("Supervisor client disconnected before reply")
 
-        class ThreadedUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-            daemon_threads = True
-            allow_reuse_address = True
-
-        self.server = ThreadedUnixServer(str(self.socket_path), Handler)
-        os.chmod(self.socket_path, 0o600)
+        # A user-only Unix socket; on Windows a port of this PC and a token (systems/adapters/supervisor_link, 2026-12-23)
+        from systems.adapters import supervisor_link
+        self.server = supervisor_link.serve(self.socket_path, Handler)
         self.server_thread = threading.Thread(
             target=self.server.serve_forever,
             name="bemo-supervisor-socket",
@@ -1132,7 +1129,8 @@ def _watching_something(service: SupervisorService) -> bool:
     if {"games", "game-session", "media"} & {key for key, proc in service.apps.items() if proc.poll() is None}:
         return True
     try:
-        return subprocess.run(["pgrep", "-x", "celluloid"], capture_output=True, check=False, timeout=5).returncode == 0
+        # Celluloid, or plain mpv where there's no Celluloid (2026-12-23)
+        return subprocess.run(["pgrep", "-x", "celluloid|mpv"], capture_output=True, check=False, timeout=5).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 

@@ -375,10 +375,23 @@ class VersionAndCodingExtras(unittest.TestCase):
 
     def test_the_update_needs_nothing_new(self):
         import subprocess
-        for name in ("installer/requirements.lock", "installer/build-tools.lock", "installer/apt-packages.txt"):
+        for name in ("installer/requirements.lock", "installer/build-tools.lock"):
             before = subprocess.run(["git", "show", f"v1.40.0:{name}"], cwd=ROOT, capture_output=True, text=True)
             if before.returncode == 0:  # tags present (not in a bare copy)
-                self.assertEqual(before.stdout, (ROOT / name).read_text(), name)
+                now = (ROOT / name).read_text()
+                if name.endswith("requirements.lock"):
+                    # The owner's OK (2026-12-23): av 19.0.1 was withdrawn on PyPI for a memory bug, and the drawing
+                    # chat's websockets joins BMO's own list. Nothing else.
+                    now = now.replace("av==19.0.2\n", "av==19.0.1\n").replace("websockets==17.4\n", "")
+                self.assertEqual(before.stdout, now, name)
+        # The Linux list may only name what 1.40.0's already installed: policykit-1 became its own parts, pkexec and
+        # polkitd, which every PC with policykit-1 has (2026-12-23: Ubuntu 26.04, Mint 27 and Debian 13 have only those)
+        before = subprocess.run(["git", "show", "v1.40.0:installer/apt-packages.txt"], cwd=ROOT, capture_output=True,
+                                text=True)
+        if before.returncode == 0:
+            names = lambda text: {w for line in text.splitlines() for w in line.split("#")[0].split()}
+            self.assertLessEqual(names((ROOT / "installer" / "apt-packages.txt").read_text()),
+                                 names(before.stdout) | {"pkexec", "polkitd"})
         self.assertIn("PySide6==", (ROOT / "installer" / "coding-packages.lock").read_text())
         self.assertIn("rustc-1.97", (ROOT / "installer" / "apt-packages-coding.txt").read_text())
         self.assertNotIn("PySide6", (ROOT / "requirements.txt").read_text())

@@ -1,10 +1,12 @@
 # Linux packages BMO needs, installed by install.sh and built into the disk image (tools/image).
 python3-venv python3-dev portaudio19-dev libsndfile1 git curl ca-certificates
-xdg-utils xdotool scrot policykit-1 tesseract-ocr lm-sensors smartmontools
+xdg-utils xdotool scrot tesseract-ocr lm-sensors smartmontools
+# The administrator prompt (2026-12-23: policykit-1, what they replaced, is gone from Ubuntu 26.04, Mint 27 and Debian 13)
+pkexec polkitd
 wmctrl python3-pyatspi at-spi2-core zstd alsa-utils
 # BMO's file chooser for Open file (tools/pick_files.py, 2026-12-12)
 python3-gi gir1.2-gtk-3.0
-nvme-cli pciutils usbutils software-properties-common x11-xserver-utils dbus-x11 ffmpeg
+nvme-cli pciutils usbutils x11-xserver-utils dbus-x11 ffmpeg
 # 3D models from the Engineering brain (2026-10-20)
 openscad
 # BMO's own engine (ik_llama.cpp), built on each PC for its processor (2026-12-12, systems/vision_upgrade.py)

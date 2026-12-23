@@ -1,9 +1,10 @@
-"""Linux Mint Xfce autostart management for Bemo.
+"""Autostart management for Bemo.
 
 Bemo uses an XDG desktop-autostart bridge to start its systemd user service only
-after the graphical Xfce session exists.  This guarantees the Supervisor inherits
+after the graphical session exists.  This guarantees the Supervisor inherits
 DISPLAY/XAUTHORITY/DBus/audio environment before a later "Hey Bemo" launches the
-full UI.
+full UI. Any desktop that follows XDG autostart runs it: Xfce, Cinnamon, MATE, GNOME,
+KDE Plasma (2026-12-22: it was Xfce only, so on Mint Cinnamon BMO never started).
 """
 from __future__ import annotations
 
@@ -81,12 +82,11 @@ class AutostartManager:
             "Type=Application\n"
             "Version=1.0\n"
             "Name=Bemo Standby Supervisor\n"
-            "Comment=Import the Xfce session environment and start Bemo standby\n"
+            "Comment=Import the desktop session environment and start Bemo standby\n"
             f"Exec=/bin/bash {self._desktop_quote(bridge)}\n"
             "Terminal=false\n"
             "StartupNotify=false\n"
             "X-GNOME-Autostart-enabled=true\n"
-            "OnlyShowIn=XFCE;\n"
             "NoDisplay=true\n"
         )
 
@@ -113,7 +113,7 @@ class AutostartManager:
         if not installed.get("ok"):
             return installed
         # v1.15 enabled the unit against default.target, which can start before
-        # Xfce has DISPLAY/audio session variables. Remove that old enablement;
+        # the desktop has DISPLAY/audio session variables. Remove that old enablement;
         # the XDG desktop entry is now the canonical graphical-session trigger.
         subprocess.run(
             ["systemctl", "--user", "disable", self.SERVICE_NAME],
@@ -132,7 +132,7 @@ class AutostartManager:
         return {
             "ok": True,
             "enabled": True,
-            "trigger": "xfce-xdg-autostart",
+            "trigger": "xdg-autostart",
             "desktop": str(self.desktop_path),
             "service_started_now": started,
             "start_error": start_error,
@@ -168,7 +168,7 @@ class AutostartManager:
         return {
             "ok": True,
             "enabled": self.desktop_path.exists(),
-            "trigger": "xfce-xdg-autostart" if self.desktop_path.exists() else "disabled",
+            "trigger": "xdg-autostart" if self.desktop_path.exists() else "disabled",
             "service_active": active.returncode == 0,
             "service_state": (active.stdout or active.stderr).strip(),
             "desktop": str(self.desktop_path),

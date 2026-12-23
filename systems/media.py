@@ -19,7 +19,10 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import os
 import re
+import shutil
+import socket
 import subprocess
 import time
 from urllib.parse import unquote
@@ -37,6 +40,26 @@ VIDEO_TYPES = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".wmv", ".mpg", 
 # Full player volume every time; the computer's volume sets how loud. Celluloid otherwise starts at the volume it
 # was closed at: 0 after a test, 25 % after a stop said while BMO had it turned down (live 2026-10-28).
 PLAYER = ["celluloid", "--mpv-fs=yes", "--mpv-alang=eng,en,english", "--mpv-sid=no", "--mpv-volume=100"]
+
+
+# Plain mpv (2026-12-23) where there's no Celluloid: Celluloid is mpv inside, so the options are the same, without
+# Celluloid's --mpv- in front. BMO steers it through mpv's own control socket (MpvPlayer).
+MPV = ["mpv", "--fs=yes", "--alang=eng,en,english", "--sid=no", "--volume=100", "--force-window=yes"]
+
+
+def player_installed(which=shutil.which) -> bool:
+    """BMO's movie player is on this PC: Mint has Celluloid, other Linux may not (2026-12-22, the other-Linux
+    audit); plain mpv does as well (2026-12-23)."""
+    return bool(which(PLAYER[0]) or which(MPV[0]))
+
+
+def make_player(watch_later: Path | None = None, socket_path: Path | None = None, which=shutil.which, env=None):
+    """BMO's movie player: Celluloid where it's installed (Mint has it, and nothing changes there), else plain mpv.
+    BEMO_MOVIE_PLAYER=mpv or celluloid picks one."""
+    wanted = str((os.environ if env is None else env).get("BEMO_MOVIE_PLAYER", "")).strip().lower()
+    if wanted != "mpv" and (wanted == "celluloid" or which(PLAYER[0]) or not which(MPV[0])):
+        return Player(watch_later=watch_later)
+    return MpvPlayer(watch_later=watch_later, socket_path=socket_path)
 _EPISODE = re.compile(r"\bS(\d{1,2})E(\d{1,3})(?:-?E(\d{1,3}))?\b", re.I)
 _NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
             "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
@@ -423,6 +446,132 @@ class Player:
         # Typed: gdbus takes a bare "-10000000" for an option and refuses the call, so going back never worked
         # (live 2026-10-28: "what did he say?").
         return self.control("Seek", f"int64 {int(seconds * 1_000_000)}")
+
+
+class MpvPlayer(Player):
+    """Plain mpv, steered through its JSON control socket (2026-12-23): for a PC without Celluloid, and the way
+    Windows Lite would steer it (there the socket is a named pipe, not built yet). Whatever answers on BMO's own
+    socket is the player he started, never a browser's video or another mpv."""
+
+    def __init__(self, run=subprocess.run, popen=subprocess.Popen, watch_later: Path | None = None,
+                 socket_path: Path | None = None, timeout: float = 1.0):
+        super().__init__(run, popen, watch_later)
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or str(Path.home() / ".cache")
+        self.socket_path = Path(socket_path or Path(runtime) / "bemo-mpv.sock")
+        self.timeout = timeout
+        self._request = 0
+
+    def _ask(self, *command):
+        """mpv's answer to one command; OSError when no mpv answers or it refuses the command."""
+        self._request += 1
+        wanted = self._request
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as link:
+            link.settimeout(self.timeout)
+            link.connect(str(self.socket_path))
+            link.sendall(json.dumps({"command": list(command), "request_id": wanted}).encode() + b"\n")
+            buffer = b""
+            while True:
+                chunk = link.recv(65536)
+                if not chunk:
+                    raise OSError("mpv closed its socket")
+                buffer += chunk
+                while b"\n" in buffer:  # its own events (pause, seek) come on the same socket
+                    line, buffer = buffer.split(b"\n", 1)
+                    try:
+                        reply = json.loads(line or b"{}")
+                    except ValueError:
+                        continue
+                    if reply.get("request_id") == wanted:
+                        if reply.get("error") != "success":
+                            raise OSError(f"mpv: {reply.get('error')}")
+                        return reply.get("data")
+
+    def _get(self, name: str):
+        try:
+            return self._ask("get_property", name)
+        except OSError:
+            return None
+
+    def _did(self, *command) -> bool:
+        try:
+            self._ask(*command)
+            return True
+        except OSError:
+            return False
+
+    def bus_name(self) -> str | None:
+        return "mpv" if self.running() else None
+
+    def running(self) -> bool:
+        return self._get("pid") is not None
+
+    def bmo_player_open(self) -> bool:
+        return self.running()
+
+    def play_files(self, paths: list[Path], from_start: bool = False) -> None:
+        if self.running():
+            self._did("quit")  # one player: the new movie takes its place, as Celluloid's does
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        self.socket_path.unlink(missing_ok=True)
+        command = [*MPV, f"--input-ipc-server={self.socket_path}"]
+        if self.watch_later:
+            self.watch_later.mkdir(parents=True, exist_ok=True)
+            command += ["--save-position-on-quit=yes", "--watch-later-options=start",
+                        f"--watch-later-directory={self.watch_later}"]
+            if from_start:
+                command.append("--resume-playback=no")
+            for path in paths:
+                keep_only_position(path, self.watch_later)
+        self._popen([*command, "--", *[str(p) for p in paths]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True)
+
+    def now_playing(self) -> tuple[Path, float, float | None] | None:
+        path = self._get("path")
+        if not path:
+            return None
+        path = Path(path)
+        if not path.is_absolute():
+            path = Path(self._get("working-directory") or "/") / path
+        position = self._get("time-pos")
+        length = self._get("duration")
+        return (path, max(0.0, float(position or 0.0)),
+                float(length) if length and float(length) > 0 else self._length(path))
+
+    def restart(self) -> bool:
+        return self._did("seek", 0, "absolute")
+
+    def control(self, method: str, *args: str) -> bool:
+        if method == "Seek":  # MPRIS's microseconds, as "int64 -10000000" (the number, not the 64 of int64)
+            found = re.findall(r"-?\d+", " ".join(args))
+            return bool(found) and self.seek(int(found[-1]) / 1_000_000)
+        steps = {"Play": ("set_property", "pause", False), "Pause": ("set_property", "pause", True),
+                 "PlayPause": ("cycle", "pause"), "Next": ("playlist-next",), "Previous": ("playlist-prev",),
+                 "Stop": ("quit",)}
+        return method in steps and self._did(*steps[method])
+
+    def quit(self) -> bool:
+        if not self.running():
+            return False
+        if self._did("quit"):
+            return True
+        return not self.running()  # it may close before it answers
+
+    def status(self) -> str | None:
+        if not self.running():
+            return None
+        if self._get("idle-active"):
+            return "Stopped"
+        return "Paused" if self._get("pause") else "Playing"
+
+    def volume(self) -> float | None:
+        level = self._get("volume")
+        return float(level) / 100 if level is not None else None  # MPRIS's scale: 1.0 is full
+
+    def set_volume(self, value: float) -> bool:
+        return self._did("set_property", "volume", round(max(0.0, min(1.5, value)) * 100, 1))
+
+    def seek(self, seconds: float) -> bool:
+        return self._did("seek", float(seconds), "relative")
 
 
 _THING = r"(?:movie|video|show|episode|film|player|media player|celluloid|playback|playing|tv|cartoon|thing)"

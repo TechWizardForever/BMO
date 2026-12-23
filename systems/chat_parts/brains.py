@@ -548,6 +548,9 @@ class BrainsPart:
             extra_no={"cancel switch", "deny switch", "stay here", "stay on main"},
         )
 
+    # Lite (2026-12-23): the other brains aren't there. Wording waiting for the owner's OK.
+    NO_BRAIN_IN_LITE = "That brain isn't in this BMO: he's the light one."
+
     def _switch_profile(self, profile_name, *, preload=None, pin=False, ask=True, plan_approved=False, quiet=False,
                         chosen=False, warm=True):
         """Switch models after user approval.
@@ -559,6 +562,8 @@ class BrainsPart:
         """
         if profile_name not in config.MODEL_PROFILES:
             return False, "I don't know that model profile."
+        if config.MODEL_PROFILES[profile_name].get("not_in_lite"):
+            return False, self.NO_BRAIN_IN_LITE  # Lite has one brain (2026-12-23)
         self._switches_started = getattr(self, "_switches_started", 0) + 1  # a reload after a refusal checks it
         if profile_name == self.active_profile_name:
             if pin:

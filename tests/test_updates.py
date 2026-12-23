@@ -454,6 +454,16 @@ class StuckUpdates(UpdateTests):
             self.assertEqual(db.execute("select value from kept").fetchall(), [("project row",)])
         self.assertEqual((backup / nested / "broken.sqlite3").read_bytes(), b"damaged sqlite file")
 
+    def test_backup_leaves_out_bmos_own_python(self):
+        # 2026-12-23: 164 MB of Python in each of the three backups an update keeps.
+        (self.data / "python" / "versions").mkdir(parents=True)
+        (self.data / "python" / "versions" / "python3.12").write_bytes(b"x" * 100)
+        (self.data / "memory").mkdir(parents=True, exist_ok=True)
+        (self.data / "memory" / "kept.txt").write_text("kept")
+        backup = self.updater().backup("b")
+        self.assertFalse((backup / "python").exists())
+        self.assertEqual((backup / "memory" / "kept.txt").read_text(), "kept")
+
     def test_a_failed_backup_leaves_nothing_and_changes_nothing(self):
         self.release("1.1.0")
         (self.data / "engine" / "saved-chats").mkdir(parents=True)

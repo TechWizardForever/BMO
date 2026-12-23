@@ -82,6 +82,29 @@ class BackupContentsTests(unittest.TestCase):
             self.assertTrue((saved / rel).is_file(), rel)
         self.assertTrue(FullBackupManager.verify_folder(result["folder"]).get("ok"))
 
+    def test_bmos_own_python_and_the_folders_of_its_move_stay_out(self):
+        # 2026-12-23: BMO's own Python (164 MB) went into every backup, and for a week the old .venv.system (4 GB).
+        base = Path(tempfile.mkdtemp())
+        data, app, usb = base / ".bemo", base / "app", base / "usb"
+        for rel in ("python/versions/cpython-3.12.16-linux-x86_64-gnu/bin/python3.12", "python/uv-0.13.13/uv",
+                    "memory/notes.txt"):
+            (data / rel).parent.mkdir(parents=True, exist_ok=True)
+            (data / rel).write_text("x")
+        for rel in (".venv/bin/python", ".venv.system/bin/python", ".venv.next/bin/python",
+                    ".venv.own-python/bin/python", "config.py"):
+            (app / rel).parent.mkdir(parents=True, exist_ok=True)
+            (app / rel).write_text("x")
+        usb.mkdir()
+        result = FullBackupManager(data_root=data, app_root=app, removable_provider=lambda: [usb]).create(
+            memory_store=FakeMemory(), create_zip=False)
+        self.assertTrue(result.get("ok"), result)
+        saved = Path(result["folder"])
+        self.assertFalse((saved / "data" / "python").exists())
+        self.assertTrue((saved / "data" / "memory" / "notes.txt").is_file())
+        for name in (".venv", ".venv.system", ".venv.next", ".venv.own-python"):
+            self.assertFalse((saved / "app" / name).exists(), name)
+        self.assertTrue((saved / "app" / "config.py").is_file())
+
     def test_in_workspace_reserved_names_are_preserved_and_verified(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

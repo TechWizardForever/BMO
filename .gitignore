@@ -1,5 +1,9 @@
 # Rebuildable runtime state; never commit
 .venv/
+# The move to BMO's own Python: the old folder (kept a week) and the ones it builds
+.venv.system/
+.venv.next/
+.venv.own-python/
 __pycache__/
 *.pyc
 *.pyo

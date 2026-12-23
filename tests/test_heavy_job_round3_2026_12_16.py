@@ -93,7 +93,7 @@ class TestRuns(unittest.TestCase):
             class T(unittest.TestCase):
                 def test_screen(self):
                     self.assertEqual(os.environ.get("QT_QPA_PLATFORM"), "offscreen")
-                    self.assertNotEqual(os.environ.get("DISPLAY"), {os.environ.get("DISPLAY")!r})
+                    self.assertNotEqual(os.environ.get("DISPLAY"), {os.environ.get('DISPLAY')!r})
             """)
         if not __import__("shutil").which("xvfb-run"):
             self.skipTest("no xvfb here")

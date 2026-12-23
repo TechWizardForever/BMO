@@ -770,6 +770,34 @@ class Chat(CadPart, SpeakingPart, MemoryPart, TimeWeatherPart, HearingPart, Medi
     _QUIET_PLEASE = re.compile(r"^(?:(?:please|ok|okay|hey|now)\s+)*(?:be quiet|shut up|hush|quiet|shh+|stop talking|"
                                r"zip it|that s enough talking|thats enough talking|no more talking)(?:\s+(?:please|now|bmo|bemo))*$")
 
+    # The Lite edition (roadmap #5, 2026-12-23): no project mode, so asking for it or for a project gets the owner's line
+    # (approved 2026-12-22) instead of the projects screen. Most project commands need an open project, so they never
+    # answer in Lite anyway.
+    NO_PROJECTS_IN_LITE = "Project mode isn't in this BMO: he's the light one."
+    _LITE_PROJECT_ASK = re.compile(
+        r"^(?:(?:please|can you|could you|would you|i want to|i d like to|let s|lets)\s+)*(?:"
+        r"(?:(?:open|show|start|enter|go to|go into|switch to|turn on|bring up)(?: me)?(?: the| my)? )?"
+        r"(?:project mode|project area|projects screen|workbench|work bench)"
+        r"|(?:create|new|make|start|open|load|close|unload|switch to|go to|show|list|import|rename|delete|remove)"
+        r"(?: \w+){0,3} projects?(?: (?:called|named|for|about|from) .{1,60})?"
+        r"|(?:move|save|put|turn|make) (?:this|the|our) (?:chat|conversation)(?: \w+){0,3} project(?: .{1,60})?"
+        r"|make this (?:a|into a) project(?: .{1,60})?"
+        r"|(?:what|which) (?:are|re) (?:my|the|our) projects|(?:list|name|tell me) (?:my|the|our) projects"
+        r"|(?:what|which) projects? (?:do (?:i|we|you) have|are there|is (?:open|active)|are we (?:in|on|using))"
+        r"|(?:what|which) (?:project|projects) (?:am i|are we) (?:in|on|working on))$")
+
+    # BMO Lite's screensaver (2026-12-23, the owner): off until switched on, and then only while his face fills a second
+    # monitor (systems/render.py). Wording waiting for the owner's OK.
+    SCREENSAVER_ON_IN_LITE = "Screensaver on. It comes on when my face fills a second monitor."
+    SCREENSAVER_OFF_IN_LITE = "Screensaver off."
+    _SAVER = r"(?:screen ?savers?|screen savio(?:u)?rs?|screen sabers?)"  # and Whisper's "screen savior", "screen saber"
+    _LITE_SCREENSAVER_SWITCH = re.compile(
+        r"^(?:(?:please|can you|could you|would you)\s+)*(?:"
+        rf"(?:turn|switch|put)\s+(?P<a>on|off)\s+(?:the\s+|your\s+|my\s+)?{_SAVER}"
+        rf"|(?:turn|switch|put)\s+(?:the\s+|your\s+|my\s+)?{_SAVER}\s+(?P<b>on|off)"
+        rf"|(?P<c>enable|disable|start using|stop using)\s+(?:the\s+|your\s+|my\s+)?{_SAVER}"
+        rf"|(?:the\s+|your\s+|my\s+)?{_SAVER}\s+(?P<d>on|off))$")
+
     _EMERGENCY_CALL = re.compile(r"^(?:(?:please|hey|quick|quickly|now)\s+)*(?:call|dial|phone|ring|get|text)\s+(?P<who>9\s?1\s?1|nine one one|"
                                  r"1\s?1\s?2|9\s?9\s?9|the police|the cops|an ambulance|the fire department|the fire brigade|"
                                  r"emergency services|an emergency|for help)\b.*$", re.I)
@@ -2140,6 +2168,11 @@ class Chat(CadPart, SpeakingPart, MemoryPart, TimeWeatherPart, HearingPart, Medi
         if self._handle_radio_command(command):
             return True
 
+        if config.LITE and self._LITE_PROJECT_ASK.match(normalized.strip(" .!?")):
+            return self._say_local(command, self.NO_PROJECTS_IN_LITE)
+        if config.LITE and self._handle_lite_screensaver(command, normalized):
+            return True
+
         # Files into the open project (2026-12-09): "bring in bracket.stl from downloads".
         if self._handle_bring_files(command):
             return True
@@ -2407,6 +2440,17 @@ class Chat(CadPart, SpeakingPart, MemoryPart, TimeWeatherPart, HearingPart, Medi
         self.speak(spoken)
         self._archive_local_exchange(command, spoken)
         return True
+
+    def _handle_lite_screensaver(self, command, normalized):
+        """"Turn on the screensaver" in BMO Lite: his own screensaver, which then comes on only while his face fills a
+        second monitor (the owner, 2026-12-23: a CRT beside someone's own screen)."""
+        found = self._LITE_SCREENSAVER_SWITCH.match(normalized.strip(" .!?"))
+        if not found:
+            return False
+        word = found.group("a") or found.group("b") or found.group("c") or found.group("d")
+        on = word in ("on", "enable", "start using")
+        self.interface_settings.set_second_screen_saver(on)
+        return self._say_local(command, self.SCREENSAVER_ON_IN_LITE if on else self.SCREENSAVER_OFF_IN_LITE)
 
     @staticmethod
     def _date_line(now=None):

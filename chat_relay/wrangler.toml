@@ -1,0 +1,16 @@
+# BMO's drawing chat relay on Cloudflare (roadmap #6). Free plan: SQLite-backed Durable Objects.
+name = "bmo-drawing-chat"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+[[durable_objects.bindings]]
+name = "KEYS"
+class_name = "Keys"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room", "Keys"]

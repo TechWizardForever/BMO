@@ -26,6 +26,7 @@ class InterfaceSettings:
         self._captions = self._saved_captions()
         self._project_brains = self._saved_project_brains()
         self._project_voice = self._saved_project_voice()
+        self._second_screen_saver = self._saved_flag("second_screen_saver")
         # Face mode is never allowed to be silent. Startup defaults are written
         # immediately so stale state from a previous session cannot be restored.
         if self._display_mode == "face":
@@ -50,6 +51,12 @@ class InterfaceSettings:
             saved = None
         return "manual" if saved == "manual" else "auto"
 
+    def _saved_flag(self, key: str) -> bool:
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8")).get(key) is True
+        except (OSError, ValueError, AttributeError):
+            return False
+
     def _saved_project_voice(self) -> bool:
         try:
             return json.loads(self.path.read_text(encoding="utf-8")).get("project_voice") is not False
@@ -67,6 +74,7 @@ class InterfaceSettings:
                 "captions": bool(self._captions),
                 "project_brains": self._project_brains,
                 "project_voice": bool(self._project_voice),
+                "second_screen_saver": bool(self._second_screen_saver),
                 "startup_policy": "face-tts-on",
             }
         temp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -122,6 +130,19 @@ class InterfaceSettings:
             self._project_voice = bool(on)
         self._save()
         return self.project_voice
+
+    @property
+    def second_screen_saver(self) -> bool:
+        """BMO Lite (2026-12-23, the owner): his screensaver, off until switched on, and then only while his face fills
+        a second monitor (a CRT beside someone's own screen). The full BMO's screensaver doesn't use it."""
+        with self._lock:
+            return bool(self._second_screen_saver)
+
+    def set_second_screen_saver(self, on: bool) -> bool:
+        with self._lock:
+            self._second_screen_saver = bool(on)
+        self._save()
+        return self.second_screen_saver
 
     def status(self) -> dict:
         with self._lock:

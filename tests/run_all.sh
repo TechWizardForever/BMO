@@ -6,7 +6,7 @@
 # The self-test and the soak run after them. (2026-12-22 on the 5700U: 5 min 40 s one at a time, 67 s 8 at a time.)
 set -uo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-PY="$ROOT/.venv/bin/python"
+PY="${BEMO_TEST_PYTHON:-$ROOT/.venv/bin/python}"  # another Python folder to test with (BMO's own Python, 2026-12-22)
 TMP_DATA="$(mktemp -d)"
 trap 'rm -rf "$TMP_DATA"' EXIT
 export BEMO_TEST_CODE_ROOT="$ROOT" BEMO_DATA_DIR="$TMP_DATA" PYTHONDONTWRITEBYTECODE=1

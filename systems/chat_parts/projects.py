@@ -198,6 +198,10 @@ class ProjectsPart:
 
     def _heavy_short_line(self, error):
         """Explain the RAM reading taken by the engine after unloading the previous brain."""
+        lite = re.search(r"Lite's brain needs ([\d.]+) GiB available before loading; ([\d.]+) GiB", str(error))
+        if lite:  # BMO Lite, short of the 8 GB free his one brain needs to load (2026-12-23)
+            return (f"Only {lite.group(2)} gigabytes of memory are free right now, and my brain needs "
+                    f"{float(lite.group(1)):g}. Close something big and try again.")
         match = re.search(r"Heavy Coding needs ([\d.]+) GiB available before loading; ([\d.]+) GiB", str(error))
         if not match:
             if "Heavy Coding needs " in str(error) and "reading is unavailable" in str(error):

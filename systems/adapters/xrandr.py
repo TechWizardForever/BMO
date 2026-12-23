@@ -136,7 +136,9 @@ class XrandrBackend:
         except Exception:
             noted("adapters.xrandr.connected_outputs")
             return []
-        return re.findall(r"^(\S+) connected", str(getattr(result, "stdout", "")), re.M)
+        # Not XWayland's stand-in screens: on a Wayland desktop xrandr sees only those and can't dim the real one.
+        return [name for name in re.findall(r"^(\S+) connected", str(getattr(result, "stdout", "")), re.M)
+                if not name.upper().startswith("XWAYLAND")]
 
     def set_brightness(self, output: str, level: float) -> bool:
         """Software dimming of one screen (xrandr --brightness; 1.0 is normal)."""

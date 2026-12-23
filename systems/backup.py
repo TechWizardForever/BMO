@@ -41,6 +41,7 @@ class FullBackupManager:
         "wine-screensavers",       # the screensavers' Windows layer: Wine makes it again on the first saver
         "cache",                   # shapes-menu pictures and the like, drawn again
         "source-upgrade-backups",  # copies of older BMO code kept by updates
+        "python",                  # BMO's own Python (164 MB): installer/own_python.sh gets it again (2026-12-23)
     }
 
     def _data_copy_ignore(self, directory: str, names: list[str]):
@@ -70,6 +71,8 @@ class FullBackupManager:
             if name in {
                 "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
                 ".git", ".venv", "venv", "env", "build", "dist",
+                # The move to BMO's own Python (2026-12-23): the old folder kept a week (4 GB here), the one being built
+                ".venv.system", ".venv.next", ".venv.own-python",
             }:
                 ignored.add(name)
             if name.endswith(".pyc") or name.endswith(".pyo"):

@@ -55,7 +55,7 @@ The moon, planets, space station passes, eclipses and meteor showers are worked 
 | anyio | 4.15.1 | MIT |
 | ast_serialize | 0.13.1 | MIT |
 | attrs | 26.1.0 | MIT |
-| av | 19.0.1 | BSD-3-Clause |
+| av | 19.0.2 | BSD-3-Clause |
 | beautifulsoup4 | 4.15.0 | MIT License |
 | black | 26.12.0 | MIT |
 | blinker | 1.9.0 | MIT License |

@@ -1,0 +1,12 @@
+{
+  "fps": 6.0,
+  "frames": [
+    "idle",
+    "blink",
+    "talk-1",
+    "talk-2",
+    "talk-3",
+    "sleep",
+    "wave"
+  ]
+}

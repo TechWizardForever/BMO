@@ -10,6 +10,8 @@ loguru>=0.7,<1
 psutil>=5.9,<8
 ollama>=0.6.3,<1
 SpeechRecognition[audio]>=3.10,<4
+# BMO's drawing chat (the owner's OK, 2026-12-23): it came with the coding extras only
+websockets==17.4
 PyAudio>=0.2.14,<1
 faster-whisper==1.2.1
 soundfile>=0.12,<1

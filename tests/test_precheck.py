@@ -43,13 +43,15 @@ class PrecheckTests(unittest.TestCase):
         self.assertIn("test override", pc.check_memory(meminfo(15.5), True).detail)
 
     def test_system(self):
-        self.assertEqual(pc.check_os(MINT, "x86_64", True, False).status, OK)
+        self.assertEqual(pc.check_os(MINT, "x86_64", True).status, OK)
         ubuntu = {"problems": ["expected Linux Mint 22.3, found Ubuntu 24.04"]}
-        self.assertEqual(pc.check_os(ubuntu, "x86_64", True, False).status, FAIL)
-        self.assertEqual(pc.check_os(ubuntu, "x86_64", True, True).status, NOTE)
-        self.assertEqual(pc.check_os(MINT, "aarch64", True, True).status, FAIL)  # no override for the processor
+        # Another apt-based Linux is a note (2026-12-22): it should work, nobody has tried it
+        self.assertEqual(pc.check_os(ubuntu, "x86_64", True).status, NOTE)
+        self.assertIn("isn't yet", pc.check_os(ubuntu, "x86_64", True).detail)
+        self.assertEqual(pc.check_os(ubuntu, "x86_64", False).status, FAIL)  # no apt, dnf or pacman: it can't install there
+        self.assertEqual(pc.check_os(MINT, "aarch64", True).status, FAIL)
         self.assertEqual(pc.check_python((3, 12, 3)).status, OK)
-        self.assertEqual(pc.check_python((3, 11, 9)).status, FAIL)
+        self.assertEqual(pc.check_python((3, 14, 3)).status, NOTE)  # Mint 27: BMO brings his own (2026-12-22)
 
     def test_disk_adds_up_when_everything_is_on_one_drive(self):
         with tempfile.TemporaryDirectory() as models, tempfile.TemporaryDirectory() as home:
@@ -97,11 +99,17 @@ class PrecheckTests(unittest.TestCase):
     def test_runs_with_the_system_python_alone(self):
         # Before the venv exists: no third-party imports anywhere in the pre-check's path.
         import ast
-        for name in ("installer/precheck.py", "mint_appliance.py", "model_installer.py"):
+        for name in ("installer/precheck.py", "mint_appliance.py", "model_installer.py", "systems/edition.py",
+                     "installer/system_packages.py"):
             tree = ast.parse((ROOT / name).read_text())
             tops = {(n.module or "").split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
             tops |= {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-            self.assertLessEqual(tops - {"", "__future__", "model_installer", "mint_appliance"},
+            # BMO's own systems/edition.py (Lite, 2026-12-23) is the one part of BMO it reads, and it's standard only
+            ours = {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module == "systems" for a in n.names}
+            self.assertLessEqual(ours, {"edition"}, name)
+            theirs = {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module == "installer" for a in n.names}
+            self.assertLessEqual(theirs, {"system_packages"}, name)  # the package names (Fedora and Arch, 2026-12-23)
+            self.assertLessEqual(tops - {"", "__future__", "model_installer", "mint_appliance", "systems", "installer"},
                                  set(sys.stdlib_module_names), name)
 
 

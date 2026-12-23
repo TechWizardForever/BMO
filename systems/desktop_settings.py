@@ -1,7 +1,7 @@
 """Readability settings by voice (settings plan S3): text size, pointer size, panel auto-hide.
 
 Deterministic, no model. Backends are picked from the running desktop:
-Xfce (xfconf-query) and GNOME-style desktops (gsettings); anything else says
+Xfce (xfconf-query), GNOME-style desktops, Cinnamon and MATE (gsettings); anything else says
 "not on this desktop". Every change is a preview the chat session keeps or
 reverts, and a small journal records the previous value first, so a crash
 mid-preview is undone at the next start.
@@ -84,6 +84,7 @@ class GnomeSettings:
     """gsettings org.gnome.desktop.interface (GNOME, Budgie, Unity...). No panel control."""
 
     name = "GNOME"
+    schema = "org.gnome.desktop.interface"
 
     def __init__(self, runner=subprocess.run):
         self._run = runner
@@ -91,12 +92,12 @@ class GnomeSettings:
     def supports(self, kind: str) -> bool:
         return kind in ("text", "pointer")
 
-    def _get(self, key):
-        code, out = _run(self._run, ["gsettings", "get", "org.gnome.desktop.interface", key])
+    def _get(self, key, schema=None):
+        code, out = _run(self._run, ["gsettings", "get", schema or self.schema, key])
         return out if code == 0 else None
 
-    def _set(self, key, value):
-        code, _ = _run(self._run, ["gsettings", "set", "org.gnome.desktop.interface", key, str(value)])
+    def _set(self, key, value, schema=None):
+        code, _ = _run(self._run, ["gsettings", "set", schema or self.schema, key, str(value)])
         if code != 0:
             raise RuntimeError(f"gsettings could not set {key}")
 
@@ -117,12 +118,56 @@ class GnomeSettings:
         self._set("cursor-size", int(pixels))
 
 
+class CinnamonSettings(GnomeSettings):
+    """Cinnamon has the same two keys in its own schema (Linux Mint Cinnamon, 2026-12-22: it had no text size)."""
+
+    name = "Cinnamon"
+    schema = "org.cinnamon.desktop.interface"
+
+
+class MateSettings(GnomeSettings):
+    """MATE: the text size is the font DPI (0 is MATE's own, 96), the pointer is the mouse's cursor size."""
+
+    name = "MATE"
+
+    def text_percent(self) -> int:
+        try:
+            dpi = float(self._get("dpi", "org.mate.font-rendering") or 0.0)
+        except ValueError:
+            dpi = 0.0
+        return 100 if dpi <= 0 else round(dpi / 96 * 100)
+
+    def set_text_percent(self, percent: int) -> None:
+        # 100: back to MATE's own setting, as a fresh install has it
+        self._set("dpi", "0.0" if int(percent) == 100 else f"{96 * int(percent) / 100:.1f}", "org.mate.font-rendering")
+
+    def pointer(self) -> int:
+        value = (self._get("cursor-size", "org.mate.peripherals-mouse") or "24").split()[-1]
+        return int(value) if value.isdigit() else 24
+
+    def set_pointer(self, pixels: int) -> None:
+        self._set("cursor-size", int(pixels), "org.mate.peripherals-mouse")
+
+
+def gsettings_desktop(desktop: str) -> str:
+    """Which gsettings backend a desktop's XDG_CURRENT_DESKTOP ("ubuntu:GNOME", "X-Cinnamon", "MATE") uses, or ""."""
+    desktop = str(desktop or "").lower()
+    if "cinnamon" in desktop:
+        return "cinnamon"
+    if "mate" in desktop.split(":"):
+        return "mate"
+    if any(d in desktop for d in ("gnome", "budgie", "unity", "pantheon")):
+        return "gnome"
+    return ""
+
+
 def host_desktop_settings(env=os.environ):
     desktop = str(env.get("XDG_CURRENT_DESKTOP") or "").lower()
     if "xfce" in desktop and shutil.which("xfconf-query"):
         return XfceSettings()
-    if any(d in desktop for d in ("gnome", "budgie", "unity", "pantheon")) and shutil.which("gsettings"):
-        return GnomeSettings()
+    kind = gsettings_desktop(desktop)
+    if kind and shutil.which("gsettings"):
+        return {"cinnamon": CinnamonSettings, "mate": MateSettings, "gnome": GnomeSettings}[kind]()
     return None
 
 

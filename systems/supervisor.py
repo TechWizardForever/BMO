@@ -12,6 +12,8 @@ import socket
 from pathlib import Path
 from typing import Any
 
+from systems.adapters import supervisor_link
+
 
 class SupervisorError(RuntimeError):
     pass
@@ -28,9 +30,8 @@ class SupervisorClient:
         reply = bytearray()
 
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                sock.settimeout(float(timeout if timeout is not None else self.timeout))
-                sock.connect(str(self.socket_path))
+            # A user-only Unix socket; the Windows way, a port of this PC and a token (systems/adapters/supervisor_link)
+            with supervisor_link.connect(self.socket_path, float(timeout if timeout is not None else self.timeout)) as sock:
                 sock.sendall(data)
                 while True:
                     chunk = sock.recv(65536)

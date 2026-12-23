@@ -12,8 +12,29 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 
 BEMO_LOGIN_USER="${BEMO_AUTOLOGIN_USER:-$(id -un)}"
+# The pre-check and the package names are Python: a Linux without python3 (a bare Arch, 2026-12-23) gets it first
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Installing python3, which BMO's installer runs on..."
+  if command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y python3
+  elif command -v dnf >/dev/null 2>&1; then sudo dnf install -y python3
+  elif command -v pacman >/dev/null 2>&1; then sudo pacman -Sy --needed --noconfirm python
+  fi
+fi
+# The Lite edition (2026-12-23, systems/edition.py): one small brain and no project mode, for a 16 GB PC.
+# ./install.sh --lite makes one and BMO stays Lite from then on; BEMO_EDITION=full ./install.sh makes him the full BMO.
+if [ "${1:-}" = "--lite" ]; then
+  shift
+  export BEMO_EDITION=lite
+fi
+if [ -z "${BEMO_EDITION:-}" ] && [ "$(cat "$BEMO_DATA_DIR/edition" 2>/dev/null)" = "lite" ]; then
+  export BEMO_EDITION=lite
+fi
+if [ "${BEMO_EDITION:-}" = "lite" ]; then
+  # Lite leaves out the Wine screensavers and automatic login (it's someone's own PC); it has the games
+  export BEMO_SKIP_WINE=1 BEMO_SKIP_LEGACY_SCREENSAVER_FETCH=1 BEMO_SKIP_AUTOLOGIN_SETUP=1
+fi
 # One screen of "this PC: OK / not OK, because ..." before anything is changed (installer plan I1).
-# ./install.sh --check runs only this. BEMO_ALLOW_UNSUPPORTED_OS=1 lets another apt-based Linux through.
+# ./install.sh --check runs only this. Another apt-based Linux gets a note, not a stop (2026-12-22).
 if [ "${1:-}" = "--check" ]; then
   exec python3 "$SCRIPT_DIR/installer/precheck.py"
 fi
@@ -23,6 +44,10 @@ if ! python3 "$SCRIPT_DIR/installer/precheck.py"; then
 fi
 INSTALL_LOG_DIR="$BEMO_DATA_DIR/install"
 mkdir -p "$INSTALL_LOG_DIR"
+case "${BEMO_EDITION:-}" in
+  lite) echo lite > "$BEMO_DATA_DIR/edition" ;;
+  full) rm -f "$BEMO_DATA_DIR/edition" ;;
+esac
 
 retry_cmd() {
   local attempts="$1"; shift
@@ -45,10 +70,22 @@ if command -v apt-get >/dev/null 2>&1; then
   # The list is shared with the disk image build (tools/image/in_chroot.sh).
   # shellcheck disable=SC2046
   sudo apt-get install -y $(grep -v '^#' "$SCRIPT_DIR/installer/apt-packages.txt")
+  # BMO's movie player (2026-12-22): Mint comes with it; Ubuntu, Debian and the rest don't
+  sudo apt-get install -y celluloid || echo "WARNING: Celluloid didn't install; BMO can't play movies without it." >&2
   # For coding jobs only (JavaScript, Go, Rust, Java): BMO runs without them, so a failure here is only reported.
-  # shellcheck disable=SC2046
-  sudo apt-get install -y $(grep -v '^#' "$SCRIPT_DIR/installer/apt-packages-coding.txt") || \
-    echo "WARNING: some coding languages didn't install; BMO works without them." >&2
+  # Each on its own when they don't all install together, and the plain rustc and cargo when there's no versioned
+  # Rust (2026-12-23: Debian has no rustc-1.97, and that one name left out every language).
+  CODING_PACKAGES="$(grep -v '^#' "$SCRIPT_DIR/installer/apt-packages-coding.txt")"
+  # shellcheck disable=SC2086
+  if ! sudo apt-get install -y $CODING_PACKAGES; then
+    CODING_LEFT=""
+    for pkg in $CODING_PACKAGES; do
+      sudo apt-get install -y "$pkg" && continue
+      case "$pkg" in rustc-*|cargo-*) sudo apt-get install -y "${pkg%%-*}" && continue ;; esac
+      CODING_LEFT="$CODING_LEFT $pkg"
+    done
+    [ -z "$CODING_LEFT" ] || echo "WARNING: some coding languages didn't install; BMO works without them." >&2
+  fi
 
   # xprintidle reports keyboard/mouse activity across the whole X11 desktop,
   # not just events delivered to Bemo's own pygame window.
@@ -80,9 +117,18 @@ if command -v apt-get >/dev/null 2>&1; then
   # Linux Mint 22.3 Xfce appliance mode: configure LightDM to log the Bemo
   # desktop account in automatically. Firmware/BIOS still runs before LightDM.
   if [ "${BEMO_SKIP_AUTOLOGIN_SETUP:-0}" != "1" ]; then
-    echo "Configuring LightDM automatic login for ${BEMO_LOGIN_USER}..."
-    sudo python3 mint_appliance.py configure-autologin --user "$BEMO_LOGIN_USER"
-    sudo systemctl enable lightdm.service >/dev/null 2>&1 || true
+    # LightDM (Mint), GDM (Ubuntu, Fedora) or SDDM (KDE), 2026-12-22; anything else: BMO starts after the password
+    if command -v lightdm >/dev/null 2>&1 || [ -x /usr/sbin/lightdm ] || command -v gdm3 >/dev/null 2>&1 || \
+       [ -x /usr/sbin/gdm3 ] || command -v gdm >/dev/null 2>&1 || command -v sddm >/dev/null 2>&1; then
+      echo "Setting up automatic login for ${BEMO_LOGIN_USER}..."
+      sudo python3 mint_appliance.py configure-autologin --user "$BEMO_LOGIN_USER"
+      if command -v lightdm >/dev/null 2>&1 || [ -x /usr/sbin/lightdm ]; then
+        sudo systemctl enable lightdm.service >/dev/null 2>&1 || true
+      fi
+    else
+      echo "NOTE: This PC's login screen isn't LightDM, GDM or SDDM, so automatic login wasn't set up."
+      echo "      BMO still starts when you log in. Turn on automatic login in the system settings to skip the password."
+    fi
   fi
 
   # The legacy Windows 95/98 .scr files are run through Wine. Most are 32-bit.
@@ -94,6 +140,53 @@ if command -v apt-get >/dev/null 2>&1; then
       sudo apt-get install -y wine || true
     fi
   fi
+fi
+
+# Fedora (dnf) and Arch (pacman), 2026-12-23: the same lists in their own names (installer/system_packages.py, every
+# name checked against Fedora 44's and Arch's package lists). Debian, Ubuntu and Mint go the apt way above, unchanged.
+PKG_MANAGER="$(python3 "$SCRIPT_DIR/installer/system_packages.py" manager)"
+if [ "$PKG_MANAGER" = "dnf" ] || [ "$PKG_MANAGER" = "pacman" ]; then
+  pkg_names() { python3 "$SCRIPT_DIR/installer/system_packages.py" names --manager "$PKG_MANAGER" "$@"; }
+  pkg_install() {
+    [ $# -gt 0 ] || return 0
+    if [ "$PKG_MANAGER" = "dnf" ]; then sudo dnf install -y "$@"; else sudo pacman -S --needed --noconfirm "$@"; fi
+  }
+  echo "Installing Linux/system dependencies ($PKG_MANAGER)..."
+  if [ "$PKG_MANAGER" = "pacman" ]; then sudo pacman -Sy --noconfirm; fi
+  # shellcheck disable=SC2046
+  pkg_install $(pkg_names "$SCRIPT_DIR/installer/apt-packages.txt")
+  # shellcheck disable=SC2046
+  pkg_install $(pkg_names celluloid) || echo "WARNING: Celluloid didn't install; BMO can't play movies without it." >&2
+  CODING_PACKAGES="$(pkg_names "$SCRIPT_DIR/installer/apt-packages-coding.txt")"
+  # shellcheck disable=SC2086
+  if ! pkg_install $CODING_PACKAGES; then
+    CODING_LEFT=""
+    for pkg in $CODING_PACKAGES; do pkg_install "$pkg" || CODING_LEFT="$CODING_LEFT $pkg"; done
+    [ -z "$CODING_LEFT" ] || echo "WARNING: some coding languages didn't install; BMO works without them." >&2
+  fi
+  # shellcheck disable=SC2046
+  pkg_install $(pkg_names xprintidle) || \
+    echo "WARNING: xprintidle unavailable; CRT saver will use Bemo-local idle fallback."
+  # shellcheck disable=SC2046
+  pkg_install $(pkg_names libfuse2) || true
+  if [ "${BEMO_SKIP_DOLPHIN_SETUP:-0}" != "1" ] && ! command -v dolphin-emu >/dev/null 2>&1; then
+    pkg_install dolphin-emu || echo "WARNING: Dolphin didn't install; games need it." >&2
+  fi
+  if [ "${BEMO_SKIP_AUTOLOGIN_SETUP:-0}" != "1" ]; then
+    if command -v lightdm >/dev/null 2>&1 || [ -x /usr/sbin/lightdm ] || command -v gdm >/dev/null 2>&1 || \
+       [ -x /usr/sbin/gdm ] || command -v sddm >/dev/null 2>&1; then
+      echo "Setting up automatic login for ${BEMO_LOGIN_USER}..."
+      sudo python3 mint_appliance.py configure-autologin --user "$BEMO_LOGIN_USER"
+    else
+      echo "NOTE: This PC's login screen isn't LightDM, GDM or SDDM, so automatic login wasn't set up."
+      echo "      BMO still starts when you log in. Turn on automatic login in the system settings to skip the password."
+    fi
+  fi
+  if [ "${BEMO_SKIP_WINE:-0}" != "1" ]; then
+    pkg_install wine || echo "WARNING: Wine didn't install; BMO's own screensavers run instead." >&2
+  fi
+elif [ -z "$PKG_MANAGER" ]; then
+  echo "WARNING: this Linux has no apt, dnf or pacman, so BMO's Linux packages weren't installed." >&2
 fi
 
 # Ollama at the version BMO is tested with, checked against its published SHA-256
@@ -125,7 +218,14 @@ fi
 
 # Python environment/package installs are restartable. pip/apt retain their own
 # package caches, so rerunning does not restart the whole install.
-python3 -m venv .venv
+# BMO's own Python 3.12 (2026-12-22), kept in his data folder: the system's Python and its upgrades can't break him
+# (Linux Mint 27 has only 3.14). A folder already on the system's Python moves over, checked before it's swapped in.
+if [ -e .venv/pyvenv.cfg ]; then
+  python3 -m systems.own_python migrate || echo "WARNING: BMO's folder stays on the system's Python for now." >&2
+else
+  OWN_PYTHON="$(bash "$SCRIPT_DIR/installer/own_python.sh" | tail -n 1)"
+  "$OWN_PYTHON" -m venv .venv
+fi
 . .venv/bin/activate
 # Exact versions, as tested (installer/requirements.lock, made by tools/make_lock.py). The list is
 # complete, so --no-deps: pip resolves nothing and cannot drift to newer releases.
@@ -197,7 +297,11 @@ fi
 # download (~98 GB total). The exact Q4_K_M GGUF pulls are restartable: rerunning
 # install.sh skips completed aliases and retries the interrupted model pull.
 if [ "${BEMO_SKIP_MODEL_DOWNLOADS:-0}" != "1" ]; then
-  echo "Installing Bemo's exact Ollama model roster (~98 GB total)..."
+  if [ "${BEMO_EDITION:-}" = "lite" ]; then
+    echo "Installing Bemo Lite's brain (~7.2 GB)..."
+  else
+    echo "Installing Bemo's exact Ollama model roster (~98 GB total)..."
+  fi
   python model_installer.py install
 fi
 
@@ -219,7 +323,7 @@ python self_test.py
 # XDG autostart first imports the live X11/audio session environment, then starts
 # the restartable systemd user service. Full Bemo still waits for the wake phrase.
 if [ "${BEMO_SKIP_AUTOSTART_ENABLE:-0}" != "1" ]; then
-  echo "Enabling Bemo standby Supervisor for Xfce desktop login..."
+  echo "Enabling Bemo standby Supervisor for desktop login..."
   python autostart_cli.py enable || \
     echo "WARNING: Could not enable the user-systemd Bemo service automatically." >&2
 fi

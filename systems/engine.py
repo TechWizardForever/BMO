@@ -460,7 +460,8 @@ class Engine:
                     else:
                         detail = "the RAM reading is unavailable"
                     self._reload_after_refusal(previous)
-                    raise EngineUnavailable(f"Heavy Coding needs {required:g} GiB available before loading; {detail}.")
+                    name = spec.get("label", "Heavy Coding")  # Lite's brain says its own name (2026-12-23)
+                    raise EngineUnavailable(f"{name} needs {required:g} GiB available before loading; {detail}.")
             try:
                 self.loaded = self._start(model, spec, want)
             except EngineError:
@@ -509,7 +510,7 @@ class Engine:
         command = [str(self.servers[spec.get("server", "ik")]), "--host", "127.0.0.1", "--port", str(port),
                    "-m", str(files["model"]), "-c", str(ctx), "-t", str(self.threads), *self.server_flags,
                    "--slot-save-path", str(self.saved_dir)]
-        if files["mmproj"] is not None:
+        if files["mmproj"] is not None and spec.get("pictures", True):  # Lite's brain leaves its own out (1 GB)
             command += ["--mmproj", str(files["mmproj"])]
         command += self._flags_this_pc_can_use(command[0], [str(flag) for flag in spec.get("flags", [])], files["model"])
         started = time.monotonic()

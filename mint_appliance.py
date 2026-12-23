@@ -207,6 +207,95 @@ def check_target(*, allow_unsupported: bool = False) -> dict:
     return result
 
 
+# GDM (Ubuntu, Fedora, Debian's GNOME) and SDDM (KDE) log in by themselves too (2026-12-22, the other-Linux audit:
+# only LightDM did, so Ubuntu and KDE PCs stopped at the password screen).
+GDM_CONFIGS = (Path("/etc/gdm3/custom.conf"), Path("/etc/gdm/custom.conf"))
+SDDM_DROPIN = Path("/etc/sddm.conf.d/bemo-autologin.conf")
+DISPLAY_MANAGER_LINK = Path("/etc/systemd/system/display-manager.service")
+
+
+def set_ini_keys(existing: str, section: str, values: dict) -> str:
+    """`values` set in [section] (the section added when it's missing); every other line kept as it was."""
+    lines, out, inside, found, written = str(existing or "").splitlines(), [], False, False, set()
+
+    def missing():  # before the blank lines that end the section
+        at = len(out)
+        while at > 0 and not out[at - 1].strip():
+            at -= 1
+        out[at:at] = [f"{key}={value}" for key, value in values.items() if key not in written]
+        written.update(values)
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if inside:
+                missing()
+            inside = stripped[1:-1].strip().lower() == section.lower()
+            found = found or inside
+            out.append(line)
+            continue
+        if inside and "=" in stripped and not stripped.startswith(("#", ";")):
+            key = stripped.split("=", 1)[0].strip()
+            if key in values:
+                if key not in written:
+                    out.append(f"{key}={values[key]}")
+                    written.add(key)
+                continue
+        out.append(line)
+    if inside:
+        missing()
+    if not found:
+        if out and out[-1].strip():
+            out.append("")
+        out.append(f"[{section}]")
+        missing()
+    return "\n".join(out).rstrip() + "\n"
+
+
+def login_screen(link: Path = DISPLAY_MANAGER_LINK, which=shutil.which) -> str:
+    """"lightdm", "gdm" or "sddm": the login screen this PC starts ("" when it's none of those)."""
+    try:
+        name = Path(os.path.realpath(link)).stem.lower() if link.exists() else ""
+    except OSError:
+        name = ""
+    for screen in ("lightdm", "gdm", "sddm"):
+        if name.startswith(screen):
+            return screen
+    if lightdm_available():
+        return "lightdm"
+    if which("gdm3") or which("gdm") or Path("/usr/sbin/gdm3").exists():
+        return "gdm"
+    return "sddm" if which("sddm") else ""
+
+
+def gdm_autologin_text(existing: str, username: str) -> str:
+    render_lightdm_autologin(username)  # the same strict check of the name
+    return set_ini_keys(existing, "daemon", {"AutomaticLoginEnable": "true", "AutomaticLogin": str(username).strip()})
+
+
+def sddm_autologin_text(username: str) -> str:
+    render_lightdm_autologin(username)
+    return ("# Written by BMO's installer (mint_appliance.py): log in by itself, to the last desktop used.\n"
+            f"[Autologin]\nUser={str(username).strip()}\nRelogin=false\n")
+
+
+def _configure_gdm(username: str, configs=GDM_CONFIGS) -> dict:
+    path = next((c for c in configs if c.parent.is_dir()), configs[0])
+    try:
+        existing = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        existing = ""
+    backup = path.with_name(path.name + ".pre-bemo")
+    if existing and not backup.exists():
+        _write_root_file(backup, existing, 0o644)
+    _write_root_file(path, gdm_autologin_text(existing, username), 0o644)
+    return {"ok": True, "user": username, "login_screen": "gdm", "path": str(path)}
+
+
+def _configure_sddm(username: str, dropin: Path = SDDM_DROPIN) -> dict:
+    _write_root_file(dropin, sddm_autologin_text(username), 0o644)
+    return {"ok": True, "user": username, "login_screen": "sddm", "path": str(dropin)}
+
+
 def _require_known_user(username: str) -> None:
     try:
         entry = pwd.getpwnam(username)
@@ -220,11 +309,16 @@ def configure_autologin(username: str) -> dict:
     if os.geteuid() != 0:
         raise SystemExit("ERROR: configure-autologin must be run with sudo/root (install.sh does this automatically)")
     _require_known_user(username)
+    screen = login_screen()
+    if screen == "gdm":
+        return _configure_gdm(username)
+    if screen == "sddm":
+        return _configure_sddm(username)
     if not lightdm_available():
-        raise SystemExit("ERROR: LightDM is not installed; use Linux Mint 22.3 Xfce")
+        raise SystemExit("ERROR: no LightDM, GDM or SDDM login screen here")
+    # Xfce when it's there (the appliance's own); on Mint Cinnamon or MATE, LightDM logs in to the user's own
+    # desktop, so no session is named (2026-12-22: it stopped the install there).
     session = detect_xfce_session()
-    if not session:
-        raise SystemExit("ERROR: Xfce X11 session is not installed")
     LIGHTDM_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     try:
         existing = LIGHTDM_BEMO_CONFIG.read_text(encoding="utf-8", errors="replace")

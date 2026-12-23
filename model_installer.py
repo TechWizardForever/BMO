@@ -20,6 +20,9 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Iterable
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from systems import edition as _edition  # noqa: E402
+
 DATA_DIR = Path(os.environ.get("BEMO_DATA_DIR", str(Path.home() / ".bemo"))).expanduser()
 STATE_DIR = DATA_DIR / "install"
 STATE_PATH = STATE_DIR / "model-roster.json"
@@ -33,7 +36,7 @@ class ModelSpec:
     approx_gb: float
 
 
-MODELS: tuple[ModelSpec, ...] = (
+FULL_MODELS: tuple[ModelSpec, ...] = (
     ModelSpec(
         "Main Brain",
         "qwen3:30b-a3b-instruct-2507-q4_K_M",
@@ -61,6 +64,13 @@ MODELS: tuple[ModelSpec, ...] = (
         2.5,
     ),
 )
+# The Lite edition's one brain (2026-12-23, systems/edition.py, config.LITE_MODEL): NVIDIA's Nemotron 3.5 Bolt E4B,
+# picked over Qwen3-4B side by side (~/BMO-dev-notes/lite-bench): on BMO's own instructions it kept his rules (12 of 12
+# answers, no emoji, nothing made up) and called his tools right 10 times in 10, where Qwen3-4B made up weather checks
+# and ran 75-172 words. From NVIDIA's own Hugging Face page through Ollama, which checks each part's SHA-256; 7.2 GB
+# with the picture reader that comes with it.
+LITE_MODELS = (ModelSpec("Lite Brain", "hf.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB:Q4_K_M", "nemotron-lite:4b", 7.2),)
+MODELS = LITE_MODELS if _edition.is_lite(DATA_DIR) else FULL_MODELS
 
 
 def _run(argv: list[str], *, capture: bool = False, check: bool = False) -> subprocess.CompletedProcess:

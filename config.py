@@ -51,6 +51,12 @@ apply_thread_environment(HARDWARE, _ENV_TORCH_THREADS)
 # to move the whole store to another disk.
 APP_ROOT = Path(__file__).resolve().parent
 DATA_ROOT = Path(os.environ.get("BEMO_DATA_DIR", str(Path.home() / ".bemo"))).expanduser()
+# The Lite edition (roadmap #5, 2026-12-23, systems/edition.py): one small brain and no project mode, for a 16 GB PC.
+# `install.sh --lite` makes it; everything below that differs in Lite says so.
+from systems import edition as _edition  # noqa: E402
+
+EDITION = _edition.edition(DATA_ROOT)
+LITE = EDITION == _edition.LITE
 # Which engine runs the brains (2026-12-10, the owner's call after ~/BMO-dev-notes/ENGINE_BENCHMARK_2026-12-10.md):
 # "ik" is ik_llama.cpp, run by BMO's own engine layer (systems/engine.py); "ollama" is Ollama, as before. ik needs the
 # engine built in ENGINE_ROOT; without it, BMO uses Ollama.
@@ -66,7 +72,7 @@ PERSONAL_NOTES_PATH = DATA_ROOT / "memory" / "notes.json"
 BMO_CREATOR = "Tech Wizard"  # who made him: every brain is told, and he says it himself when asked
 PROJECTS_ROOT = DATA_ROOT / "projects"
 TASKS_ROOT = DATA_ROOT / "tasks"
-APP_VERSION = "supervisor-v1.42.0-rings-and-faster-wake"
+APP_VERSION = "supervisor-v1.43.0-lite-and-other-linux"
 
 # Raw messages stay indefinitely on disk. New sessions start with an empty
 # live prompt. Historical summary and archive hits are retrieved on recall.
@@ -110,6 +116,8 @@ COMPACT_MUST_RETRY_SECONDS = 600.0
 # the brain that's loaded. COMPACT_SLOWDOWN_MAX is for Ollama's one limit (compact_token_limit).
 COMPACT_SLOWDOWN_MAX = 0.33
 COMPACT_TOKENS_BY_BRAIN = {"normal": 12000, "coding": 8500, "engineering": 9500, "emergency": 8500, "deep-vision": 11500}
+if LITE:  # Lite's one brain has 8,192 of room (LITE_CONTEXT): less a 1,024-token answer, with some to spare
+    COMPACT_TOKENS_BY_BRAIN["normal"] = 6000
 # A fresh project chat, measured with BMO's own prompts: his instructions and the brief (the face's is 503).
 COMPACT_FRESH_TOKENS = 695
 # On Ollama (BEMO_ENGINE=ollama), one limit from Main's curve there: seconds per token = a + b x tokens held.
@@ -371,7 +379,7 @@ TELEMETRY_LOG_ROOT = DATA_ROOT / "engineering" / "telemetry"
 # ES-DE is the fullscreen/controller library and standalone Dolphin is the only
 # emulator. Dolphin's dedicated user directory lives under Bemo's persistent
 # data root so controller mappings, memory cards and save states survive updates.
-ENABLE_GAME_SUBSYSTEM = True
+ENABLE_GAME_SUBSYSTEM = True  # Lite has the games too (the owner, 2026-12-23)
 GAME_ROOT = DATA_ROOT / "games"
 GAME_ROM_ROOT = GAME_ROOT / "roms"
 GAME_GAMECUBE_ROM_DIR = GAME_ROM_ROOT / "gamecube"
@@ -484,7 +492,7 @@ MEDIA_WATCH_LATER_DIR = DATA_ROOT / "watch-later"  # where the player saves its 
 LIBRARY_STILLS_DIR = DATA_ROOT / "library-stills"  # stills for the movie library (systems/library.py)
 # Vision fallback (milestone 4): MAI-UI-2B 8-bit in llama.cpp, started on first
 # use, stopped when idle, only with enough memory (approved plan).
-ENABLE_GUI_VISION = True
+ENABLE_GUI_VISION = not LITE  # no clicking by sight in Lite
 GUI_VISION_DIR = Path(os.environ.get("BEMO_GUI_VISION_DIR", str(DATA_ROOT / "models" / "gui")))
 GUI_VISION_MODEL = GUI_VISION_DIR / "mai-ui-2b-Q8_0.gguf"
 GUI_VISION_MMPROJ = GUI_VISION_DIR / "mmproj-mai-ui-2b-f16.gguf"
@@ -555,7 +563,7 @@ CRT_STATIC_REFRESH_FRAME_COUNT = 6
 # configured legacy screensaver pack into the folder below; user-added .scr files
 # and removable-drive savers are discovered too. If Wine or usable .scr files are
 # absent, the built-in pygame saver is used.
-ENABLE_WINDOWS_SCR_SCREENSAVERS = True
+ENABLE_WINDOWS_SCR_SCREENSAVERS = not LITE  # no Wine screensavers in Lite: BMO's own ones
 WINDOWS_SCREENSAVER_DIR = DATA_ROOT / "screensavers" / "windows"
 WINDOWS_SCREENSAVER_WINEPREFIX = DATA_ROOT / "wine-screensavers"
 WINDOWS_SCREENSAVER_WINE_BINARY = os.environ.get("BEMO_WINE_BINARY", "wine")
@@ -846,7 +854,7 @@ def _capability_facts() -> str:
     except Exception:
         return ""
     ok = {c.key for c in caps if c.ok}
-    can = ["chat", "project notes", "coding/engineering/vision specialists"]
+    can = ["chat"] if LITE else ["chat", "project notes", "coding/engineering/vision specialists"]
     if {"apps", "app_controls"} & ok:
         can.append("open and use apps")
     if "click_by_sight" in ok:
@@ -1259,6 +1267,48 @@ if ENGINE_READY:
     MODEL_PROFILES["coding"]["num_predict"] = MODEL_PROFILES["coding"]["reply_reserve"] = _room // 3
     COMPACT_TOKENS_BY_BRAIN["coding"] = _room // 4
 
+# The Lite edition's one brain (roadmap #5, 2026-12-23): NVIDIA's Nemotron 3.5 Bolt E4B (model_installer.LITE_MODELS)
+# answers as Main in 8,192 of room, thinking off, its picture reader left out. Side by side with Qwen3-4B
+# (~/BMO-dev-notes/lite-bench) on Main's own instructions it kept BMO's rules, 12 answers in 12, and used his tools right
+# 10 times in 10. Its instructions are Main's, approved by the owner, less what Lite hasn't got (other brains and
+# hand-offs to them), plus LITE_PLAY (it wouldn't sing, and kept offering the weather): with them 16 of 16 BMO requests
+# were clean. LITE_PLAY's wording waits for the owner's OK. The other brains aren't in Lite: switching to one says so.
+LITE_MODEL = os.environ.get("BEMO_LITE_MODEL", "nemotron-lite:4b")
+LITE_CONTEXT = 8192
+LITE_MIN_FREE_GIB = 8.0
+LITE_PLAY = ("You love games, songs and make-believe: when asked, sing a short made-up song or play along. "
+             "Only offer to do things when they fit what was asked. ")
+
+
+def _lite_prompt(main: str) -> str:
+    brain = _load_policy("main_brain.md")
+    lite_brain = brain.replace(
+        "Handle normal conversation, explanations, planning, simple reasoning, and routing. Route by the action "
+        "required, not just the topic, and hand specialist work off instead of imitating the specialist. ",
+        "Handle normal conversation, explanations, planning, and simple reasoning. ").replace(
+        "; do not route merely because a tool is needed.", ".")
+    return (main.replace(brain, lite_brain)
+                .replace(" Engineering, Coding, Vision, Emergency need Supervisor user approval.", "")
+                .replace("No stage acts or name fights.", LITE_PLAY + "No stage acts or name fights."))
+
+
+if LITE:
+    MODEL_PROFILES["normal"].update(
+        model=LITE_MODEL, benchmark_model="NVIDIA-Nemotron-3.5-Bolt-E4B", recommended_ram_gb=16, route_signals=False,
+        system_prompt=_lite_prompt(MODEL_PROFILES["normal"]["system_prompt"]), num_ctx=LITE_CONTEXT,
+        num_predict=ANSWER_RESERVE_TOKENS)
+    MODEL_PROFILES["normal"].pop("reply_reserve", None)
+    for _name, _profile in MODEL_PROFILES.items():
+        if _name != "normal":
+            _profile["not_in_lite"] = True
+    ENGINE_MODELS.clear()
+    # The owner (2026-12-23): the PC as a whole needs 16 GB (the pre-check), and 8 GB free when his brain loads is
+    # enough: Bolt takes about 6.3, the rest of BMO about 1.5. Less, and he says so (chat_parts/projects.py).
+    ENGINE_MODELS[LITE_MODEL] = {"ctx": LITE_CONTEXT, "pictures": False, "min_available_gib": LITE_MIN_FREE_GIB,
+                                 "label": "Lite's brain",
+                                 "request": {"chat_template_kwargs": {"enable_thinking": False}}}
+    OLLAMA_NUM_CTX = LITE_CONTEXT
+
 # Every brain keeps room in its context for its whole answer (2026-12-13, the owner's rule: an answer is never cut
 # off because the chat ran long). The tidy-up points are all below each room less its answer, so the chat still fits.
 for _profile in MODEL_PROFILES.values():
@@ -1297,6 +1347,9 @@ PIPER_CHUNK_MAX_WORDS = int(os.environ.get("BEMO_PIPER_MAX_WORDS", "14"))
 # cloning) was dropped on 2026-10-19 (installer decision C).
 # -----------------------------------------------------------------------------
 TTS_BACKEND = "piper"
+# A little feeling in the voice (2026-12-22, systems/voice_mood.py): "off" (as before), "pace" or "pitch"; off until
+# the owner has heard the samples in BMO-dev-notes/voice-samples.
+VOICE_MOOD = os.environ.get("BEMO_VOICE_MOOD", "off").strip().lower()
 # The voice's threads, which sleep between sentences (systems/piper_streaming.py); half the cores, at most 4.
 PIPER_THREADS = int(os.environ.get("BEMO_PIPER_THREADS", "0")) or max(1, min(4, HARDWARE.physical_cores // 2))
 PIPER_MODEL_PATH = Path(os.environ.get(

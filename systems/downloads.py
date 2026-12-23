@@ -30,7 +30,8 @@ SPOKEN_ROLES = {"qwen3-main:30b": "main brain", "qwen3-emergency:4b": "emergency
                 "internvl3.5-deep:30b": "deep vision brain", "qwen3-engineering:30b": "engineering brain",
                 "qwen3-coder:30b": "coding brain", "game-player": "game player",
                 "screensavers": "screensavers", "memo-hearing": "memo hearing", "vision-brain": "new vision brain",
-                "heavy-coding": "heavy coding brain", "engine": "brain engine"}
+                "heavy-coding": "heavy coding brain", "engine": "brain engine",
+                "nemotron-lite:4b": "main brain"}  # Lite's one brain is its Main (2026-12-23)
 
 # Extras fetched on the owner's PC right after the main brain, never shipped in the disk image (2026-10-24): the
 # game player (Dolphin, from Flathub, for this account only, so no password) and the Windows 95/98 screensaver pack
@@ -101,6 +102,18 @@ EXTRAS = {GAME_PLAYER: install_game_player, SCREENSAVERS: install_screensavers,
           ENGINE: lambda: _vision_upgrade().build_engine()}
 # An extra this PC can't use isn't listed or fetched at all.
 EXTRA_WANTED = {HEAVY_CODING: lambda: _vision_upgrade().heavy_coding_wanted()}
+
+
+def _not_lite() -> bool:
+    import config
+    return not config.LITE
+
+
+# Lite (2026-12-23) has no Wine screensavers, Vision brain or Heavy Coding: about 38 GB it never fetches. It has the
+# game player (the owner: "Lite mode needs the game emulator").
+for _alias in (SCREENSAVERS, VISION_BRAIN):
+    EXTRA_WANTED[_alias] = _not_lite
+EXTRA_WANTED[HEAVY_CODING] = lambda: _not_lite() and _vision_upgrade().heavy_coding_wanted()
 
 
 def wanted(alias: str) -> bool:

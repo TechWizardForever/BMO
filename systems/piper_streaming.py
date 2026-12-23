@@ -84,8 +84,16 @@ class PiperSpeechEngine:
         A shared lock protects the reused ONNX session against simultaneous
         spoken system cues and LLM turns; no model is reloaded per phrase.
         """
+        values, pitch = {}, 1.0
+        if config.VOICE_MOOD in ("pace", "pitch"):  # a little feeling in the voice, when it's switched on (2026-12-22)
+            from systems import voice_mood
+            values, pitch = voice_mood.settings(voice_mood.mood_of(text), config.VOICE_MOOD)
+        extra = {}
+        if values:
+            from piper import SynthesisConfig
+            extra["syn_config"] = SynthesisConfig(**values)
         with self._synthesis_lock:
-            for index, chunk in enumerate(self.voice.synthesize(str(text))):
+            for index, chunk in enumerate(self.voice.synthesize(str(text), **extra)):
                 if stop_requested is not None and stop_requested():
                     break
                 if int(chunk.sample_rate) != self.sample_rate:
@@ -94,6 +102,8 @@ class PiperSpeechEngine:
                 # lip-sync, bounded audio queue, and live PortAudio output.
                 pcm = np.frombuffer(chunk.audio_int16_bytes, dtype="<i2").astype(np.float32)
                 pcm /= 32768.0
+                if pitch != 1.0:
+                    pcm = voice_mood.repitch(pcm, pitch)
                 if pcm.size:
                     yield PCMChunk(
                         audio=pcm,

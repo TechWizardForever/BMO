@@ -10,6 +10,7 @@ import config
 from systems.chat import State
 from systems import runner_game as runner
 from systems import runner_world
+from systems.pet_link import Teller
 from systems.quiet_failures import noted
 
 
@@ -134,6 +135,7 @@ class FaceRenderer:
         self.RIGHT_EYE_CLOSED = self._BASE_RIGHT_EYE_CLOSED
         self.RIGHT_EYE_HALF_CLOSED = self._BASE_RIGHT_EYE_HALF_CLOSED
         self.current_mouth_frame = 1
+        self._pet_teller = Teller()  # the desktop pet's mouth follows this one
         self.MOUTH_POSE = (0, 0)
         self.LEFT_EYE_POSE = (0, 0)
         self.RIGHT_EYE_POSE = (0, 0)
@@ -537,6 +539,23 @@ class FaceRenderer:
             self._render_pixel_rain(dt, now)
         else:
             self._render_star_drift(dt, now)
+
+    def _saver_fits_here(self) -> bool:
+        """The full BMO: always. BMO Lite (2026-12-23, the owner): only when switched on, and only while his face fills
+        a monitor that isn't the main one (a CRT beside someone's own screen), never over their work."""
+        if not getattr(config, "LITE", False):
+            return True
+        settings = getattr(self._app.chat, "interface_settings", None)
+        if not getattr(settings, "second_screen_saver", False):
+            return False
+        try:
+            from pygame._sdl2.video import Window
+            window = Window.from_display_module()
+            index = window.display_index
+            return index != 0 and tuple(window.size) == tuple(pygame.display.get_desktop_sizes()[index])
+        except Exception:
+            noted("render.saver_fits_here")
+            return False
 
     def _render_idle_backend(self, dt, now):
         """Prefer user-supplied legacy Windows .scr files; fall back safely."""
@@ -1913,6 +1932,7 @@ class FaceRenderer:
             self._advance_mouth()
         else:
             self.current_mouth_frame = 1
+        self._pet_teller.tell(self.current_mouth_frame)  # the desktop pet's mouth (roadmap #5); writes only news
 
         self._app._screen.blit(
             self.MOUTH_FRAMES[self.current_mouth_frame],
@@ -2029,6 +2049,7 @@ class FaceRenderer:
             and not status.get("parts_menu")
             # Project mode stays up until it's closed, so the saver comes on over it (2026-12-09).
             and (not status.get("library") or status["library"].get("kind") == "projects")
+            and self._saver_fits_here()
         )
         if idle_due and self._saver_started is None:
             # Not over a movie or a game (2026-10-20; systems/saver_guard.py). Asked only before the

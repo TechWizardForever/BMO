@@ -346,6 +346,8 @@ class ScreenPart:
     def _open_project_list(self, command, to_delete=False):
         """'Hey BMO, show my projects' (2026-11-02): the projects screen, a sidebar with the open one's conversation
         beside it (2026-12-08)."""
+        if config.LITE:  # no project mode in Lite (2026-12-23)
+            return self._say_local(command, self.NO_PROJECTS_IN_LITE)
         items = self._show_projects()
         view = self.library_view
         slug = self.project_manager.active_slug

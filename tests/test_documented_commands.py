@@ -98,11 +98,19 @@ class DocumentedCommands(unittest.TestCase):
         self.assertGreater(len(wordings()), 600)
 
     def test_each_reaches_his_own_handling(self):
+        from unittest import mock
+        import config
         from loguru import logger
         logger.remove()
+        # Commands only BMO Lite has (2026-12-23) are tried as Lite
+        lite = {text.lower() for command in voice_commands.VOICE_COMMANDS if command.description.startswith("BMO Lite only")
+                for text in [re.sub(r"^(?:Hey Bemo|Bemo|BMO),?\s*", "", a.strip(), flags=re.I)
+                             for a in re.split(r"\s+/\s+|\|", command.syntax)] + re.findall(r"\"([^\"]{3,80})\"",
+                                                                                         command.description)}
         missed = []
         for state, text in wordings():
-            handler = handled_by(state, text)
+            with mock.patch.object(config, "LITE", text.lower() in lite):
+                handler = handled_by(state, text)
             if (handler == "BRAIN" or handler.startswith("CRASH")) and f"{state}|{text}" not in KNOWN:
                 missed.append(f"{state}|{text} -> {handler}")
         self.assertEqual(missed, [], "documented wordings that no longer reach BMO's own handling")

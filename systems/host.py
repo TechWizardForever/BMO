@@ -13,15 +13,20 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from systems.desktop_settings import gsettings_desktop
 from systems.quiet_failures import noted
 
-MIN_RAM_GIB = 27.5  # "28 GB" machines report ~28.2 GiB; BMO's models need it (a deliberate minimum)
+from systems import edition as _edition
+
+# "28 GB" machines report ~28.2 GiB; BMO's models need it (a deliberate minimum). Lite's one small brain needs 12.
+MIN_RAM_GIB = _edition.MIN_RAM_GIB[_edition.edition()]
+SAID_RAM_GB = _edition.SAID_RAM_GB[_edition.edition()]
 
 # Tool -> Debian/Ubuntu package that provides it (named in "install X" advice).
 PACKAGES = {
     "wmctrl": "wmctrl", "xdotool": "xdotool", "xrandr": "x11-xserver-utils", "pactl": "pulseaudio-utils",
     "xfconf-query": "xfconf", "gsettings": "libglib2.0-bin", "nmcli": "network-manager",
-    "xprintidle": "xprintidle", "gtk-launch": "libgtk-3-bin", "pkexec": "policykit-1", "ollama": "ollama",
+    "xprintidle": "xprintidle", "gtk-launch": "libgtk-3-bin", "pkexec": "pkexec", "ollama": "ollama",
     "pyatspi": "python3-pyatspi at-spi2-core", "systemctl": "systemd", "lightdm": "lightdm",
 }
 TOOLS = ("wmctrl", "xdotool", "xrandr", "pactl", "xfconf-query", "gsettings", "nmcli", "xprintidle",
@@ -142,7 +147,7 @@ def capabilities(host: Host, *, vision_files: bool | None = None) -> list[Capabi
 
     enough_ram = host.ram_gib >= MIN_RAM_GIB
     add("models", "run my brain models", enough_ram and host.has("ollama"),
-        (f"this computer has {host.ram_gib:.0f} GB of memory and I need 28" if not enough_ram
+        (f"this computer has {host.ram_gib:.0f} GB of memory and I need {SAID_RAM_GB}" if not enough_ram
          else _install(host, "ollama")))
     gui = host.x11 or host.wayland
     no_x11 = "it needs an X11 desktop session" + (" (this one runs Wayland)" if host.wayland else "")
@@ -164,7 +169,7 @@ def capabilities(host: Host, *, vision_files: bool | None = None) -> list[Capabi
     add("sound", "change the volume and sound output", host.has("pactl"), _install(host, "pactl"))
     desktop = host.desktop.lower()
     xfce = "xfce" in desktop and host.has("xfconf-query")
-    gnome = any(d in desktop for d in ("gnome", "budgie", "unity", "pantheon")) and host.has("gsettings")
+    gnome = bool(gsettings_desktop(desktop)) and host.has("gsettings")  # GNOME-style, Cinnamon, MATE
     add("readability", "change text and pointer size", xfce or gnome,
         f"I don't know how to change that on {host.desktop_name} yet",
         partial="" if xfce else "but not hide the panel")

@@ -147,7 +147,9 @@ _SENTENCE = re.compile(r"(?<=[.!?])\s+")
 # Only BMO's own timer command sets timers and reminders (2026-10-24); a brain saying so set nothing.
 _TIMER_CLAIM = re.compile(
     r"\b(?:timer (?:is |has been )?(?:set|started)|reminder (?:is |has been )?set|alarm (?:is |has been )?set|"
-    r"(?:i['’]?ll|i will) remind you|(?:i['’]?ve|i have) set (?:a|an|the|your) (?:\w+ )?(?:timer|reminder|alarm))\b",
+    r"(?:i['’]?ll|i will) remind you|(?:i['’]?ve|i have) set (?:a|an|the|your) (?:\w+ )?(?:timer|reminder|alarm)|"
+    # A promise is a claim too (Lite bench 2026-12-22: "I'll set a reminder for tomorrow morning at 7:00 AM")
+    r"(?:i['’]?ll|i will) (?:set|add|make|schedule) (?:a|an|the|your) (?:\w+ )?(?:timer|reminder|alarm))\b",
     re.IGNORECASE,
 )
 # Nor stops them (hunt 2026-12-16: "cancel the alarm" went to Main, and nothing caught "I've cancelled your alarm").
@@ -196,6 +198,13 @@ _SCREEN_CLAIM = re.compile(r"\b(?:screen|display|brightness|volume)\b[^.!?]{0,30
                            r"lowered|raised|is (?:now )?(?:dimmer|brighter|louder|quieter))\b|"
                            r"^(?:done[.!,]?\s*|okay[.!,]?\s*)?(?:i(?:'ve| have)? )?(?:just )?(?:dimmed|brightened) (?:the |your )?"
                            r"(?:screen|display)\b", re.IGNORECASE)
+# Lights and other home devices, which BMO can't reach at all (Lite bench 2026-12-22, a small brain with Main's
+# instructions: "Turning off the living room lights... Done. The lights are off now.").
+_DEVICE = r"(?:lights?|lamps?|fan|heater|thermostat|air conditioner|a/?c|tv|television|blinds|curtains|garage door|door)"
+_DEVICE_CLAIM = re.compile(rf"\b{_DEVICE}\b[^.!?]{{0,30}}\b(?:are|is) (?:now (?:off|on|locked|unlocked|open|closed)|"
+                           rf"(?:off|on|locked|unlocked|open|closed) now)\b|"
+                           rf"^\W*(?:turning|switching) (?:off|on) [^.!?]{{0,40}}\b{_DEVICE}\b[^.!?]{{0,20}}(?:\.\.\.|…)",
+                           re.IGNORECASE)
 _PLAY_CLAIM = re.compile(r"^(?i:(?:okay|ok|sure|done)[.!,]?\s*)?(?i:now\s+)?(?i:playing|launching|starting|opening|loading)\s+"
                          r"(?:[A-Z0-9]|(?i:(?:the|your|that|this)\s+)?(?i:movie|show|film|video|episode|game|song)\b)")
 
@@ -342,7 +351,7 @@ def fabricated_live_claim(text: str) -> str | None:
             return "untimed"
         if _TIMER_CHANGE_CLAIM.search(sentence):
             return "unchanged_timer"
-        if _EJECT_CLAIM.search(sentence) or _SCREEN_CLAIM.search(sentence):
+        if _EJECT_CLAIM.search(sentence) or _SCREEN_CLAIM.search(sentence) or _DEVICE_CLAIM.search(sentence.strip()):
             return "undone"
         if len(sentence.split()) <= 10 and (_ACTION_CLAIM.search(sentence.strip()) or _PLAY_CLAIM.search(sentence.strip())):
             return "undone"

@@ -404,7 +404,8 @@ class MediaPart:
         player = getattr(self, "_media_player", None)
         if player is None:
             from systems import media
-            player = self._media_player = media.Player(watch_later=getattr(config, "MEDIA_WATCH_LATER_DIR", None))
+            # Celluloid, or plain mpv where there's no Celluloid (2026-12-23)
+            player = self._media_player = media.make_player(watch_later=getattr(config, "MEDIA_WATCH_LATER_DIR", None))
         return player
 
     def _play_video(self, command, wanted=None, *, show=None, path=None, from_start=False):
@@ -429,6 +430,8 @@ class MediaPart:
             video = media.find(wanted, videos, memory.load(), resumable)
         if video is None:
             return False
+        if not media.player_installed():  # not "Playing" with nothing to play it (2026-12-22, other Linux)
+            return self._say_local(command, "I can't play movies here yet: the Celluloid video player isn't installed.")
         at = None if from_start else media.saved_position(video.path, folder)
         if from_start or (at is not None and media.near_end(at, memory.length(video.path))):
             media.forget_position(video.path, folder)  # into the credits last time: from the top

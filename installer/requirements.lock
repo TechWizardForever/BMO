@@ -5,7 +5,7 @@
 altgraph==0.17.5
 annotated-types==0.8.0
 anyio==4.15.1
-av==19.0.1
+av==19.0.2
 beautifulsoup4==4.15.0
 cadquery-ocp==7.7.2
 cadquery==2.4.0
@@ -85,3 +85,4 @@ typing-inspection==0.4.4
 typing_extensions==4.16.0
 typish==1.9.3
 urllib3==2.8.0
+websockets==17.4

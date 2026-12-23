@@ -291,5 +291,6 @@ These are the set phrases BMO always handles the same way. The movie, game and l
 | **enable BMO autostart / disable BMO autostart** | Whether BMO starts when you log in to the computer. |
 | **BMO autostart status** | Whether BMO starts when you log in. |
 | **screensaver status** | Which screensaver is on, or whether they're ready. |
+| **turn on the screensaver** | BMO Lite only: his screensaver, off until you say this, then it comes on only while his face fills a second monitor, like a CRT beside your own screen, never over your work. "Turn off the screensaver" stops it; "screensaver on" and "enable the screensaver" work too. |
 | **active task** | What BMO was in the middle of. |
 | **resume task** | Carries on with it. |

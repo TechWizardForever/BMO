@@ -430,6 +430,7 @@ VOICE_COMMANDS: tuple[VoiceCommand, ...] = (
     VoiceCommand("BMO himself", "Hey Bemo, enable Bemo autostart / disable Bemo autostart", "Whether BMO starts when you log in to the computer."),
     VoiceCommand("BMO himself", "Hey Bemo, Bemo autostart status", "Whether BMO starts when you log in."),
     VoiceCommand("BMO himself", "Hey Bemo, screensaver status", "Which screensaver is on, or whether they're ready."),
+    VoiceCommand("BMO himself", "Hey Bemo, turn on the screensaver", "BMO Lite only: his screensaver, off until you say this, then it comes on only while his face fills a second monitor, like a CRT beside your own screen, never over your work. \"Turn off the screensaver\" stops it; \"screensaver on\" and \"enable the screensaver\" work too."),
     VoiceCommand("BMO himself", "Hey Bemo, active task", "What BMO was in the middle of."),
     VoiceCommand("BMO himself", "Hey Bemo, resume task", "Carries on with it."),
 )
