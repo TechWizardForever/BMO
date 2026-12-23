@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from systems.quiet_failures import noted
 
 GB = 1e9
 HEADROOM_GB = 10
@@ -189,6 +190,7 @@ def installed(alias: str, client=None) -> bool:
         (client or _client()).show(alias)
         return True
     except Exception:
+        noted("downloads.installed")
         return False
 
 
@@ -448,6 +450,7 @@ def resume_if_unfinished(popen=subprocess.Popen) -> bool:
                 return False
             state.save()
     except Exception:
+        noted("downloads.resume_if_unfinished")
         pass  # a check that couldn't run is tried again at the next start
     return bool(state.data) and not state.finished() and start_in_background(popen)
 

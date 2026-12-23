@@ -29,6 +29,7 @@ from loguru import logger  # noqa: E402
 logger.remove()
 from systems import chat as chat_module  # noqa: E402
 from systems.chat import Chat  # noqa: E402
+from chat_source import chat_class  # noqa: E402
 
 
 class Stub:
@@ -138,7 +139,7 @@ def _defaults():
     """BMO's own starting values for his simple settings, read from Chat.__init__ (numbers, text, flags, lists)."""
     import ast
     source = open(os.path.join(ROOT, "systems", "chat.py")).read()
-    cls = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+    cls = chat_class(source)
     init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
     found = {}
     for node in ast.walk(init):

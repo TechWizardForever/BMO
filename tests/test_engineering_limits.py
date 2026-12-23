@@ -16,6 +16,7 @@ import config
 import supervisor
 from systems.chat import Chat, State
 from systems.render import FaceRenderer
+from chat_source import chat_source, method_source  # noqa: E402
 
 
 # On ik_llama.cpp Engineering holds the project chat up to the 33% point beside its thinking (2026-12-10).
@@ -95,9 +96,9 @@ class StillThinking(unittest.TestCase):
         self.assertEqual(chat.said, [])
 
     def test_only_before_the_answer_starts(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn("if thinking_piece and not content_parts:\n                    self._say_still_thinking(", src)
-        self.assertIn("self._thinking_notices_said = 0", src[src.index("def _run_model_agent"):])
+        self.assertIn("self._thinking_notices_said = 0", method_source('_run_model_agent', source=src))
 
 
 class TheMouth(unittest.TestCase):

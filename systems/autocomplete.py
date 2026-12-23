@@ -4,6 +4,7 @@ Shown grey after the cursor; Tab (or Right at the end) takes it."""
 from __future__ import annotations
 
 import re
+from systems.quiet_failures import noted
 
 MIN_TYPED = 3  # letters before anything is suggested
 
@@ -13,6 +14,7 @@ def command_phrases() -> list[str]:
     try:
         import voice_commands
     except Exception:
+        noted("autocomplete.command_phrases")
         return []
     out = []
     for command in getattr(voice_commands, "VOICE_COMMANDS", ()) or ():

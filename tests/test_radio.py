@@ -16,10 +16,10 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 import pygame
-import config
 from systems import music, radio, radio_screen
+from chat_source import chat_class, chat_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 
 
 def row(name, url, tags="jazz", country="US"):
@@ -161,7 +161,7 @@ class Player(unittest.TestCase):
 
 class Saying(unittest.TestCase):
     def chat(self, status=None, found=None):
-        cls = next(n for n in ast.parse(SOURCE).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        cls = chat_class(SOURCE)
         keep = [n for n in cls.body if (isinstance(n, ast.FunctionDef) and n.name in ("_handle_radio_command", "_radio_play"))
                 or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_MUSIC_DOWN")]
         cfg = types.SimpleNamespace(ENABLE_RADIO=True, RADIO_STATE_PATH=Path(tempfile.mkdtemp()) / "radio.json")

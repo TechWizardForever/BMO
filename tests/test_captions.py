@@ -20,12 +20,13 @@ import config
 import visual_smoke_test as smoke
 from systems.interface import InterfaceSettings
 from systems.render import FaceRenderer, OutlinedFont, ui_font
+from chat_source import chat_class, chat_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 
 
 def command_handler():
-    chat = next(n for n in ast.parse(SOURCE).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+    chat = chat_class(SOURCE)
     keep = [n for n in chat.body if (isinstance(n, ast.FunctionDef) and n.name == "_handle_captions_command")
             or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "").startswith("_CAPTION"))]
     ns = {"re": re}
@@ -78,7 +79,7 @@ class CaptionCommandTests(unittest.TestCase):
     def test_wired_into_speech(self):
         tts = SOURCE[SOURCE.index("    def _tts_worker(self):"):SOURCE.index("    def _audio_worker(self):")]
         self.assertLess(tts.index("self._put_audio(_Caption(str(item)))"), tts.index("self._put_audio(pcm_chunk)"))
-        audio = SOURCE[SOURCE.index("    def _audio_worker(self):"):SOURCE.index("class Chat:")]
+        audio = SOURCE[SOURCE.index("    def _audio_worker(self):"):SOURCE.index("\nclass Chat")]  # Chat(...) once it has parts
         self.assertIn("self.chat._set_caption(item.text)", audio)
         self.assertIn('self.chat._set_caption("")', audio[audio.index("finally:"):])  # cleared when he stops
         self.assertIn('status["caption"] = (getattr(self, "_caption_text", "") if self.interface_settings.captions else "")',

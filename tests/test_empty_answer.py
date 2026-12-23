@@ -5,14 +5,15 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from chat_source import chat_class, chat_source  # noqa: E402
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 
 
 def line_for(reason):
-    chat = next(n for n in ast.parse(SOURCE).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+    chat = chat_class(SOURCE)
     keep = [n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name == "_empty_answer_line"]
     ns = {"logger": type("L", (), {"warning": staticmethod(lambda *a, **k: None)})}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(

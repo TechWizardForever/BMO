@@ -23,6 +23,7 @@ import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from systems.quiet_failures import noted
 
 
 # OpenSCAD statements that read other files; everything else in the language only describes shapes.
@@ -46,6 +47,7 @@ def _jsonable(value: Any) -> Any:
         if isinstance(value, np.generic):
             return value.item()
     except Exception:
+        noted("engineering._jsonable")
         pass
     if isinstance(value, Path):
         return str(value)
@@ -1007,10 +1009,6 @@ class EngineeringToolkit:
         holes = int(sum(max(0, (2 - b.euler_number) // 2) for b in bodies)) if closed else None
         return len(bodies), closed, holes
 
-    @classmethod
-    def _through_holes(cls, path: Path) -> int | None:
-        return cls._solid_pieces(path)[2]
-
     @staticmethod
     def _load_native_mesh(path: Path):
         import trimesh
@@ -1045,6 +1043,7 @@ class EngineeringToolkit:
             try:
                 verts, tris = shape.tessellate(max(0.01, min(2.0, float(tolerance))))
             except Exception:
+                noted("engineering._load_mesh_any")
                 continue
             base = len(vertices)
             vertices.extend([[float(v.x), float(v.y), float(v.z)] for v in verts])
@@ -1056,6 +1055,7 @@ class EngineeringToolkit:
             mesh.merge_vertices()
             mesh.remove_unreferenced_vertices()
         except Exception:
+            noted("engineering._load_mesh_any")
             pass
         return mesh, "STEP-tessellation-native-units"
 
@@ -1086,6 +1086,7 @@ class EngineeringToolkit:
                 length = float(planar.length)
                 entities = len(planar.entities)
             except Exception:
+                noted("engineering._cad_advanced")
                 bounds = None; length = float(section.length); entities = len(section.entities)
             return {"path": str(path), "mode": mode, "intersects": True, "plane_origin": origin.tolist(), "plane_normal": normal.tolist(), "section_total_length_native_units": length, "section_2d_bounds_native_units": bounds, "section_entities": entities, "backend": backend, "note": "Section geometry is derived from tessellated geometry for STEP and is suitable for inspection, not metrology-grade manufacturing release."}
         if mode == "overhang":
@@ -1263,9 +1264,12 @@ class EngineeringToolkit:
                 volume = float(shape.Volume())
                 total_volume += volume
             except Exception:
+                noted("engineering._inspect_step")
                 volume = 0.0
             try: total_area += float(shape.Area())
-            except Exception: pass
+            except Exception:
+                noted("engineering._inspect_step")
+                pass
             try:
                 c = shape.Center(); center = [float(c.x), float(c.y), float(c.z)]
                 centers.append(center)
@@ -1273,7 +1277,9 @@ class EngineeringToolkit:
                     for i in range(3):
                         weighted_center[i] += center[i] * volume
                     weighted_volume += volume
-            except Exception: pass
+            except Exception:
+                noted("engineering._inspect_step")
+                pass
         ext = [maxs[i] - mins[i] for i in range(3)]
         center_of_volume = [v / weighted_volume for v in weighted_center] if weighted_volume > 0 else None
         return {"path": str(path), "backend": "cadquery/OCP", "shape_count": len(shapes), "bounds_native_units": [mins, maxs], "extents_native_units": ext, "surface_area_native_units_squared": total_area, "volume_native_units_cubed": total_volume, "center_of_volume_native_units": center_of_volume, "shape_centers_native_units": centers[:100], "note": "STEP files commonly use millimeters, but this tool reports the file/backend native units; verify document units before treating them as mm. Center of volume assumes uniform density."}
@@ -1325,6 +1331,7 @@ class EngineeringToolkit:
                             common_pair = xa.intersect(xb)
                             pair_vol = float(common_pair.Volume()) if common_pair else 0.0
                         except Exception:
+                            noted("engineering._cad_interference")
                             pair_vol = 0.0
                         if pair_vol > 1e-9:
                             pairs.append({

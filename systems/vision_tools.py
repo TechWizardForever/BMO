@@ -13,6 +13,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from systems.quiet_failures import noted
 
 
 class VisionToolError(ValueError):
@@ -162,6 +163,7 @@ class VisionToolkit:
                 try:
                     conf = float(data["conf"][i])
                 except Exception:
+                    noted("vision_tools.ocr")
                     conf = -1.0
                 if not token or conf < min_conf:
                     continue

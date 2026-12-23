@@ -26,10 +26,6 @@ class DesktopIdleMonitor:
         self._last_value = None
         self._warned = False
 
-    @property
-    def global_idle_available(self) -> bool:
-        return bool(self.binary)
-
     def query_idle_seconds(self):
         """Return global X11 idle seconds, or None when unavailable."""
         if not self.binary:

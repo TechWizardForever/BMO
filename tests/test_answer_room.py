@@ -16,6 +16,7 @@ os.chdir(ROOT)
 import config
 from systems.chat import Chat
 from test_compaction import chat
+from chat_source import chat_source  # noqa: E402
 
 
 class AnswerRoom(unittest.TestCase):
@@ -49,13 +50,13 @@ class AnswerRoom(unittest.TestCase):
         self.assertGreaterEqual(room, 3072 if config.ENGINE_READY else 1024)
 
     def test_a_specialists_chat_is_short_only_on_the_face_and_unasked(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         block = source[source.index("self._specialist_chat_turn = bool("):][:600]
         self.assertIn("and not self._project_mode()", block)
         self.assertIn('getattr(self, "_runtime_response_class", "") in ("brief", "default")', block)
 
     def test_only_an_answer_asked_brief_stops_early_on_ik(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         block = source[source.index("short_sentence_cap = ("):][:400]
         self.assertIn('response_class == "brief" or (response_class == "default" and not config.ENGINE_READY)', block)
 

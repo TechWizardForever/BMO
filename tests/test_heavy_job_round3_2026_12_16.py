@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import config
 from systems.chat import Chat
 from test_heavy_job_2026_12_15 import job_chat, play, project_manager
+from chat_source import chat_source  # noqa: E402
 
 
 def write(pm, relative, text):
@@ -135,7 +136,7 @@ class TheJob(unittest.TestCase):
         self.assertFalse(c._job_wants_tests(Chat.KEEP_GOING_MARK + "Keep going... run the checks"))
 
     def test_stopped_with_esc_then_keep_going(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         block = source[source.index('logger.warning("TURN ended without an answer: {}", reason)'):][:600]
         self.assertIn('reason == "cancelled" and self.active_profile.get("project_tools") and self._project_mode()', block)
         self.assertIn("self._job_waiting =", block)

@@ -35,6 +35,8 @@ import time
 from urllib.parse import urlparse
 
 import config
+from systems import safe_files
+from systems.quiet_failures import noted
 
 LOG = logging.getLogger("bemo-engine")
 _SAMPLING = ("temperature", "top_k", "top_p", "min_p", "repeat_penalty", "seed", "presence_penalty",
@@ -363,7 +365,7 @@ class Engine:
                 known[model] = {"files": froms, "defaults": parse_parameters(shown.get("parameters", ""))}
                 try:
                     memo.parent.mkdir(parents=True, exist_ok=True)
-                    memo.write_text(json.dumps(known, indent=1), encoding="utf-8")
+                    safe_files.write_text(memo, json.dumps(known, indent=1))
                 except OSError:
                     pass
         entry = known.get(model)
@@ -596,8 +598,8 @@ class Engine:
             if tokens < int(getattr(config, "ENGINE_SAVE_MIN_TOKENS", 256)):  # a few words: quicker to read again
                 self._remove_saved(self.saved_dir / name)
                 return
-            (self.saved_dir / (name + ".json")).write_text(json.dumps(
-                {"model": loaded.model, "chain": loaded.chain, "tokens": tokens, "saved_at": _now()}), encoding="utf-8")
+            safe_files.write_text(self.saved_dir / (name + ".json"), json.dumps(
+                {"model": loaded.model, "chain": loaded.chain, "tokens": tokens, "saved_at": _now()}))
             for part in self.saved_dir.glob(name + "*"):  # ik_llama.cpp adds .tokens.json and .checkpoints: the chat too
                 os.chmod(part, 0o600)
             LOG.info("ENGINE saved %s's read chat: %d tokens in %.2fs", loaded.model, tokens, time.monotonic() - started)
@@ -839,6 +841,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         try:
             models += self.engine._ollama_json("GET", "/api/ps").get("models", [])
         except Exception:
+            noted("engine._ps")
             pass
         self._send_json({"models": models})
 
@@ -846,6 +849,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         try:
             tags = self.engine._ollama_json("GET", "/api/tags")
         except Exception:
+            noted("engine._tags")
             tags = {"models": []}
         names = {m.get("name") for m in tags.get("models", [])}
         for name, spec in self.engine.models.items():

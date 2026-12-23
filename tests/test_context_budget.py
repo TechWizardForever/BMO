@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 import config
+from chat_source import chat_source  # noqa: E402
 
 
 def chat(history=()):
@@ -92,7 +93,7 @@ class ToolRoundTests(unittest.TestCase):
         self.assertEqual(messages[1]["content"], "small")
 
     def test_wired_in(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertLess(src.index("self._fit_tool_rounds(messages, tools)"),
                         src.index("assistant_message, content, tool_calls = self._stream_chat_round("))
 

@@ -1,5 +1,5 @@
 """A project file's history from BMO's snapshots (2026-12-12)."""
-from datetime import datetime, timedelta
+from datetime import datetime
 import os
 from pathlib import Path
 import shutil

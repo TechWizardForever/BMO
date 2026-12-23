@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 from systems import downloads as dl
 from systems import first_boot as fb
 from systems.first_boot import DONE, FAILED, PENDING, SKIPPED
+from chat_source import chat_source  # noqa: E402
 
 
 def audio(voice=0.0, noise=200.0, seconds=5.0, seed=1):
@@ -439,7 +440,7 @@ class ScreenTests(unittest.TestCase):
 
 class WiringTests(unittest.TestCase):
     def test_bmo_runs_the_phases_where_they_belong(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertLess(src.index('self._first_boot("before_listening")'),
                         src.index("if config.SUPERVISOR_PRELOAD_ACTIVE_MODEL_ON_START:"))
         self.assertLess(src.index("self._calibrate_microphone(source)\n"), src.index('self._first_boot("listening")'))

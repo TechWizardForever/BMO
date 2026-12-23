@@ -190,6 +190,11 @@ _WHOLE = tuple((re.compile(heard), meant) for heard, meant in (
     (r"where are my reminders", "what are my reminders"),
     (r"how much i am on the (\w+(?: \w+)?) timer", r"how much time on the \1 timer"),
     (r"its at a timer for (.+)", r"set a timer for \1"),
+    # Stopping them, as six voices and the owner's live check heard it (2026-12-22): "stuck", "cancelled the timer"
+    (r"stuck|stock", "stop"),
+    (r"(?:(?:k|kay|ok|okay) )?cancell?ed (the|my) (timer|alarm)", r"cancel \1 \2"),
+    (r"(?:ill|i ll|will) (cancel|stop|turn off) (the|my) (timer|alarm)", r"\1 \2 \3"),
+    (r"kissle my alarm|kids on my alarm", "cancel my alarm"),
     # An emergency: said plainly at once ("call 9, 111", "called an ambulance")
     (r"call 9(?: ?1){2,4}", "call 911"),
     (r"(?:called|call and|call then|call ben|colin) an? ?ambulance", "call an ambulance"),
@@ -213,6 +218,9 @@ _WHOLE = tuple((re.compile(heard), meant) for heard, meant in (
     (r"player random one", "play a random one"),
     (r"i dont want any of this", "I don't want any of these"),
     (r"unfinished", "I'm finished"),
+    # The screen (2026-12-22): Whisper's "Dimm", and six voices' "make this green dinner"
+    (r"dimm the screen", "dim the screen"),
+    (r"make this green dinner", "make the screen dimmer"),
     # The weather and the sky
     (r"is he going to be sunny", "is it going to be sunny"),
     (r"do i need some screen today", "do I need sunscreen today"),

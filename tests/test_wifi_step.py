@@ -10,7 +10,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 from systems import first_boot as fb
 from systems import wifi as wf
-from systems.first_boot import DONE, FAILED
+from systems.first_boot import DONE
 
 LIST = "HomeNet:82:WPA2\nCafe\\:Guest:40:\n:30:WPA2\nHomeNet:60:WPA2\nNeighbour 5G:55:WPA1 WPA2\n"
 

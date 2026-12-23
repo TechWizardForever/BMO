@@ -14,8 +14,9 @@ import pygame
 import config
 import visual_smoke_test as smoke
 from systems.render import FaceRenderer
+from chat_source import chat_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 
 
 class SleepAnimationTests(unittest.TestCase):

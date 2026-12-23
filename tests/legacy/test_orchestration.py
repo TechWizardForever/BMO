@@ -1,7 +1,6 @@
 """Dependency-free structural + behavioral tests against actual patched chat methods."""
 from pathlib import Path
 import ast
-import importlib
 import sys
 import os
 import types
@@ -29,9 +28,11 @@ class QuietLogger:
     def exception(self,*args,**kwargs): raise AssertionError('Unexpected exception')
 logger=QuietLogger()
 
-source=(BASE/'systems/chat.py').read_text()
+sys.path.insert(0, str(BASE / 'tests'))  # the helpers that read chat.py and its parts as one
+from chat_source import chat_class, chat_source as chat_text  # noqa: E402
+source = chat_text()
 tree=ast.parse(source)
-original_chat=next(c for c in tree.body if isinstance(c,ast.ClassDef) and c.name=='Chat')
+original_chat=chat_class(source)  # Chat with its parts
 # Extract the actual production functions to test without GPU/ALSA/Whisper.
 method_names={'_date_line','_project_context_wanted','_shared_tool_schemas','_tool_schemas_for_active_profile','_ollama_messages','_execute_shared_tool','_recent_routing_context','_ground_execution_response','_main_response_token_budget','respond','_turn_cancelled','_save_code_blocks'}
 method_names|={'_offer_just_accepted', 'history_char_budget', '_chat_room', '_strip_coding_self_recommendation'}
@@ -330,7 +331,7 @@ class HandoffRegressionTests(unittest.TestCase):
     def test_image_selection_permits_one_vision_route(self):
         self.c._selected_image_paths=['/tmp/actual_image.png']
         self.c._active_user_text='Analyze the attached picture'
-        out=self.c._execute_shared_tool('request_capability_handoff',{'capability':'GENERAL_IMAGE_READ','reason':'describe visual evidence'})
+        self.c._execute_shared_tool('request_capability_handoff',{'capability':'GENERAL_IMAGE_READ','reason':'describe visual evidence'})
         self.assertEqual(self.c._requested_route_label,'DEEP_TECHNICAL_VISION')  # one vision brain since 2026-10-24
     def test_image_explicit_but_not_selected_is_denied(self):
         self.assertFalse(authorize_route('Analyze a picture', 'FAST_VISION', images_selected=False)[0])

@@ -19,6 +19,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 from faster_whisper.vad import get_vad_model
 from systems.vad_capture import VoiceEndpointer
+from chat_source import chat_class, chat_source  # noqa: E402
 
 MIC_RATE = 44100
 CHUNK = 1024
@@ -160,8 +161,8 @@ class VoiceEndpointerTests(unittest.TestCase):
 class SpeakPausesMicTests(unittest.TestCase):
     def test_speak_pauses_an_open_microphone_first(self):
         import ast
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         methods = [n for n in chat.body if isinstance(n, ast.FunctionDef)
                    and n.name in {"speak", "_suspend_microphone_capture", "_microphone_stream", "_voice_on"}]
         order = []

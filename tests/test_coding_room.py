@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # noqa: E402
 from systems.chat import Chat  # noqa: E402
 from systems.projects import ProjectManager  # noqa: E402
+from chat_source import chat_source  # noqa: E402
 
 
 class CodingRoom(unittest.TestCase):
@@ -136,7 +137,7 @@ class CodingRoom(unittest.TestCase):
                                "project instead.")
         self.assertEqual((self.ws / "bmo_test_never_written.py").read_text(), "print('tasks')\n")
         self.assertFalse(away.exists())
-        both = (f"File: app.py\n```python\nprint('a')\n```\n\nFile: /etc/other.py\n```python\nprint('b')\n```\n")
+        both = ("File: app.py\n```python\nprint('a')\n```\n\nFile: /etc/other.py\n```python\nprint('b')\n```\n")
         self.assertEqual(c._save_code_blocks(ask, both), "I saved app.py and other.py in the project. other.py was "
                                                          "meant for outside the project, so I saved it in the project "
                                                          "instead.")
@@ -322,7 +323,7 @@ class NothingLostAtTheEdges(unittest.TestCase):
     def test_cut_off_inside_a_code_block_is_said(self):
         self.assertEqual(Chat.CODE_CUT_OFF,
                          "My answer hit its length limit, so the last file wasn't finished, and it isn't saved.")
-        source = (Path(__file__).resolve().parents[1] / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn('== "length"\n                                    and authored_response.count("```") % 2', source)
 
 

@@ -73,7 +73,7 @@ def main() -> None:
     assets.add_argument("query", nargs="?", default="")
     assets.add_argument("--kind", choices=("image", "cad", "document", "text", "file"))
 
-    facts = sub.add_parser("facts", help="Show authoritative current project facts")
+    sub.add_parser("facts", help="Show authoritative current project facts")
 
     fact = sub.add_parser("set-fact", help="Set/supersede one keyed project fact")
     fact.add_argument("key")

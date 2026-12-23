@@ -10,11 +10,11 @@ import unittest
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
-import config
 from systems.grounding import HONEST_REPLIES, live_data_topic
 from systems import radar
 from systems.sound_alikes import put_right
 from systems.weather import Place, WeatherError, WeatherService, WeatherSettings, geocode, without_when_words
+from chat_source import chat_class, chat_source  # noqa: E402
 
 GEO = {"results": [
     {"name": "Springfield", "admin1": "Oregon", "country": "United States", "country_code": "US",
@@ -99,8 +99,8 @@ class QuestionTests(unittest.TestCase):
 
 class VoiceTests(unittest.TestCase):
     def setUp(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         keep = {"_handle_weather_setup", "_weather_reply", "_weather_tools", "_serious_weather_alert", "_WEATHER_SET",
                 "_WEATHER_ASK_SAVED", "_WEATHER_FORGET", "_WEATHER_SETUPISH", "_weather_words",
                 "_normalize_command_text", "_say_local"}

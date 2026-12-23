@@ -12,6 +12,7 @@ from unittest import mock
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems.engineering import ENGINEERING_TOOL_NAMES, EngineeringToolError, EngineeringToolkit, engineering_tool_schemas
+from chat_source import chat_source  # noqa: E402
 
 FAKE_OPENSCAD = f"""#!{sys.executable}
 import sys
@@ -159,7 +160,7 @@ class WiringTests(unittest.TestCase):
         self.assertNotIn("make_cad_model", tool_names_for_request("make a 20mm cube", "normal"))
 
     def test_bmo_picks_the_folder_not_the_model(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertIn('if k != "_output_dir"}', chat)
         self.assertIn('self.project_manager.active_workspace / "models"', chat)
 
@@ -317,7 +318,7 @@ class ShapeTests(unittest.TestCase):
         bigger = kit.make_cad_part({"shape": "block", "name": "cube_hole",
                                     "settings": dict(kit.last_part["settings"], hole_diameter=10)})
         self.assertTrue(bigger["stl_path"].endswith("cube_hole-2.stl"))  # the first one is kept
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertIn('last_part = self._recent_3d_part() if hasattr(self, "_recent_3d_part") else None', chat)
         self.assertIn('allowed.update({"make_cad_part", "make_cad_model"})  # "make it taller" names no part', chat)
 
@@ -409,11 +410,11 @@ class QuickChangeTests(unittest.TestCase):
         self.assertEqual(saved["block"]["shape"], "block")
         self.assertEqual(saved["cup"]["source"], "$fn = 64; difference() { cylinder(h=50, d=60); "
                                                  "translate([0, 0, 2]) cylinder(h=50, d=56); }")
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertIn("3D parts already saved here, newest first.", chat)
 
     def test_no_second_brain_round_after_a_saved_part(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertIn("part_saved = self._part_saved_line(output_text) or part_saved", chat)
         self.assertIn("final_response = part_saved", chat)
         self.assertIn('hasattr(self, "engineering_toolkit") and self._quick_part_change(request)', chat)

@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 from systems import library as lib
 from systems import media as m
 from systems import media_phrases as mp
+from chat_source import chat_source  # noqa: E402
 
 MOVIES = ["Spirited.Away.2001.1080p.BDRip.x265.mkv", "Howl's.Moving.Castle.2004.1080p.BDRip.x265.mkv",
           "My.Neighbor.Totoro.1988.1080p.BDRip.x265.mkv", "Ponyo.2008.1080p.BDRip.x265.mkv"]
@@ -201,7 +202,7 @@ class ToolLogTests(unittest.TestCase):
         self.assertNotIn("SECRET-7f3a", summary)
         self.assertNotIn("/home/someone", summary)
         self.assertEqual(summary, "text: 29 characters, path: 23 characters, count=3, submit=True")
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertIn('logger.info("Bemo tool call: {}({})", name, self._tool_args_summary(arguments))', chat)
         self.assertNotIn('logger.info("Bemo tool call: {}({})", name, arguments)', chat)
 
@@ -217,7 +218,7 @@ class ClaimGuardTests(unittest.TestCase):
         self.assertEqual(unbacked_claim("I've opened Firefox for you.", {"read_project_file"}), "undone")
         self.assertIsNone(unbacked_claim("I've opened Firefox for you.", {"computer_control"}))
         self.assertIsNone(unbacked_claim("The answer is 42.", set()))
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertNotIn("guard_live_claims", chat)
         self.assertIn("return unbacked_claim(text, tools_used)", chat)
 
@@ -261,7 +262,7 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(self.played[-1], {"path": str(movie)})
 
     def test_wired_in(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertIn("media_phrases.continue_watching(command)", chat)
         self.assertIn("game = media_phrases.game_request(command)", chat)
         self.assertIn("if self._watching_command(request) and self._handle_local_command(request):", chat)

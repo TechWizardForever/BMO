@@ -14,11 +14,12 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 from systems import part_gallery
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+from chat_source import chat_class, chat_source  # noqa: E402
+SOURCE = chat_source()
 
 
 def chat_attr(name):
-    chat = next(n for n in ast.parse(SOURCE).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+    chat = chat_class(SOURCE)
     keep = [n for n in chat.body if (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in
                                      {"_PART_WORDS", "_3D_REQUEST", "_PARTS_MENU_QUESTION"})]
     ns = {"re": re}

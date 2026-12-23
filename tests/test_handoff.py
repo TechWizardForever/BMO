@@ -15,10 +15,10 @@ os.chdir(ROOT)
 
 import config
 from systems import compaction, handoff
-from systems.chat import Chat
 from test_compaction import chat
+from chat_source import chat_source, method_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 
 
 class Stored(unittest.TestCase):
@@ -186,7 +186,7 @@ class InAProject(unittest.TestCase):
             self.assertTrue(c._close_compaction_due())  # the project's chat is bigger than that
 
     def test_it_comes_before_the_switch(self):
-        block = SOURCE[SOURCE.index("    def _switch_profile("):]
+        block = method_source('_switch_profile', source=SOURCE)
         self.assertLess(block.index("handing_off = not chosen and self._handoff_due(profile_name)"), block.index("old_model = self.active_model"))
         self.assertLess(block.index("self._tidy_for_switch(profile_name)"), block.index("old_model = self.active_model"))
         self.assertLess(block.index("old_model = self.active_model"), block.index("self._supervisor_switch_model("))

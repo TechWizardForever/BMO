@@ -9,10 +9,10 @@ from unittest import mock
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
-import config
 from systems import usb_eject
 from systems.chat import Chat
 from systems.grounding import unbacked_claim
+from chat_source import chat_source  # noqa: E402
 
 
 def done(code=0, out="", err=""):
@@ -97,7 +97,7 @@ class HandlerTests(unittest.TestCase):
     def test_it_comes_before_the_brain(self):
         c = Chat.__new__(Chat)
         self.assertFalse(c._handle_eject_usb("play a movie"))
-        self.assertIn("if self._handle_eject_usb(command):", (ROOT / "systems" / "chat.py").read_text())
+        self.assertIn("if self._handle_eject_usb(command):", chat_source())
 
 
 class BackToFaceTests(unittest.TestCase):
@@ -129,7 +129,7 @@ class BackToFaceTests(unittest.TestCase):
             Chat.__new__(Chat)._back_to_face(closing=["/media/me/x"])
 
     def test_the_eject_and_the_sort_use_it(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn("self._back_to_face(closing=", src)
         start = src.index("def _handle_sort_usb")
         self.assertIn("self._back_to_face()", src[start:start + 500])
@@ -158,7 +158,7 @@ class NoPopupTests(unittest.TestCase):
         self.assertFalse(no_usb_popup(run=lambda *a, **k: done(1), which=lambda name: "/x"))
 
     def test_bmo_does_it_at_start(self):
-        self.assertIn("no_usb_popup()", (ROOT / "systems" / "chat.py").read_text())
+        self.assertIn("no_usb_popup()", chat_source())
 
 
 class ShowFaceTests(unittest.TestCase):
@@ -198,7 +198,7 @@ class ShowFaceTests(unittest.TestCase):
         self.assertEqual(c.modes, ["face"])
 
     def test_the_library_still_hears_it_first(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertLess(src.index("if self._handle_library_command(command):"), src.index("if self._handle_show_face(command):"))
         self.assertIn("show your face", (ROOT / "VOICE_COMMANDS.md").read_text())
 

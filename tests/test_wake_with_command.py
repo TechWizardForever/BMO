@@ -8,6 +8,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 import config
 from voice_commands import VoiceSessionGate
+from chat_source import chat_source, methods_text  # noqa: E402
 
 
 class WakeWithCommandTests(unittest.TestCase):
@@ -27,12 +28,12 @@ class WakeWithCommandTests(unittest.TestCase):
             self.assertFalse(self.gate.parse(said)[0], said)
 
     def test_short_commands_get_the_head_rescue(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        body = src[src.index("    def _recover_dropped_wake"):src.index("    def _save_rejected_stt_audio")]
+        src = chat_source()
+        body = methods_text('_recover_dropped_wake', '_wakeword_rescue', source=src)
         self.assertIn("seconds = min(1.6, duration - 0.4)", body)
 
     def test_the_quick_scan_offer_takes_a_plain_answer(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         offer = src[src.index('offer = "If you want a closer look, say detailed scan."'):][:600]
         self.assertIn("self.voice_gate.followup_armed_until = time.monotonic() + 20.0", offer)
 

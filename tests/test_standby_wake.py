@@ -59,6 +59,26 @@ class StandbyWakeTests(unittest.TestCase):
 
 
 
+class RunawayLimit(unittest.TestCase):
+    """2026-12-22: standby's Whisper had no limit, and its runaway repeats were 87% of all it wrote; now it has the
+    one his own listening has, worked out from the clip's length."""
+
+    def test_the_limit_follows_the_clip(self):
+        import numpy as np
+        import speech_recognition as sr
+        from types import SimpleNamespace
+        sent = []
+
+        def transcribe(samples, **kwargs):
+            sent.append(kwargs)
+            return [SimpleNamespace(text=" Hey Bemo")], None
+        listener = StandbyWakeListener(should_listen=lambda: False, on_wake=lambda: None)
+        for seconds, limit in ((3.5, 74), (1.0, 44), (30.0, 300)):
+            audio = sr.AudioData(np.zeros(int(16000 * seconds), dtype="<i2").tobytes(), 16000, 2)
+            self.assertEqual(listener._transcribe(SimpleNamespace(transcribe=transcribe), audio), "Hey Bemo")
+            self.assertEqual(sent[-1]["max_new_tokens"], limit, seconds)
+
+
 class OwnerRecordingTests(unittest.TestCase):
     """Transcripts (text only) of the owner's 10 recorded "Hey BMO"s, 2026-10-19, per model."""
 

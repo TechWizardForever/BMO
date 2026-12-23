@@ -9,8 +9,8 @@ import unittest
 os.environ.setdefault("BEMO_DATA_DIR", tempfile.mkdtemp(prefix="bemo-test-"))
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
-from systems import media
 from systems.media import Video, count_question
+from chat_source import chat_source  # noqa: E402
 
 
 def library():
@@ -47,13 +47,13 @@ class Counts(unittest.TestCase):
             self.assertIsNone(count_question(said, v), said)
 
     def test_wired_in(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn("counted = media.count_question(command, media.library(config.MEDIA_DIRS))", src)
 
 
 class TrailingListCommand(unittest.TestCase):
     def test_the_last_sentence_works_the_list(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn('last = re.split(r"(?<=[.!?])\\s+", str(command).strip())[-1]', src)
         from systems import library as lib
         self.assertEqual(lib.command("Scroll down."), ("down", 0))

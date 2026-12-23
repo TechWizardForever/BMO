@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-import time
 import types
 import unittest
 from unittest import mock
@@ -21,6 +20,7 @@ from systems import compaction
 from systems.chat import Chat
 from systems.projects import ProjectManager
 from systems.typing_box import TypingBox
+from chat_source import chat_source  # noqa: E402
 
 CODE = "x = 1\n" * 12
 
@@ -95,12 +95,12 @@ class HeavyCoding(unittest.TestCase):
         self.assertEqual(line, "Heavy Coding needs about 22.5 gigabytes free to load, and 18.0 were available "
                                "after unloading the previous brain. That's about 4.5 gigabytes short.")
         self.assertEqual(c._heavy_short_line(RuntimeError("connection refused")), "")
-        self.assertIn("announce = (self._heavy_short_line(exc)", (ROOT / "systems" / "chat.py").read_text())
+        self.assertIn("announce = (self._heavy_short_line(exc)", chat_source())
 
     def test_13_a_reload_never_undoes_a_newer_switch(self):
         c = Chat.__new__(Chat)
         c.supervisor = object()
-        loads, gate = [], __import__("threading").Event()
+        loads = []
 
         def switch(model, **kwargs):
             loads.append(model)
@@ -121,7 +121,6 @@ class HeavyCoding(unittest.TestCase):
 class TheUpdate(unittest.TestCase):
     def test_4_the_new_download_is_named(self):
         from systems import downloads, updates
-        updater = updates.Updater.__new__(updates.Updater) if hasattr(updates, "Updater") else None
         source = (ROOT / "systems" / "updates.py").read_text()
         self.assertIn('f" My new {what} needs about', source)
         self.assertIn('f" I\'m also downloading my new {what} in the background.', source)

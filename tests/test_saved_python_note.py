@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-import types
 import unittest
 
 DATA = tempfile.mkdtemp(prefix="bemo-test-")
@@ -14,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 import config
 from systems.chat import Chat
 from systems.projects import ProjectManager
+from chat_source import chat_source  # noqa: E402
 
 
 class SavedPythonNote(unittest.TestCase):
@@ -48,7 +48,7 @@ class SavedPythonNote(unittest.TestCase):
         self.assertEqual(self.note("app.py", "x = 1\n"), "")
 
     def test_wired_in(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn("output_text += self._saved_python_note(name, arguments, output_text)", src)
 
 

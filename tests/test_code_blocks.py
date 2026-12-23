@@ -12,6 +12,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 import config
 from systems.code_blocks import alternative_name, extract_files, name_from_request, safe_relative, wants_files
+from chat_source import chat_class, chat_source, method_source, methods_text  # noqa: E402
 
 F = "`" * 3
 SNAKE = f"Here's the game.\n\nFile: snake.py\n{F}python\nimport pygame\nprint('snake')\n{F}\nRun it with python snake.py."
@@ -68,8 +69,8 @@ class ExtractTests(unittest.TestCase):
 
 class SaveTests(unittest.TestCase):
     def setUp(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         body = [n for n in chat.body if isinstance(n, ast.FunctionDef)
                 and n.name in ("_save_code_blocks", "_remember_saved_code", "_offer_just_accepted")
                 or isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("_AGREEMENT", "_OFFER_TO_WRITE")]
@@ -162,8 +163,8 @@ class SaveTests(unittest.TestCase):
 
 class WriteDestinationTests(unittest.TestCase):
     def test_temporary_writes_go_to_the_code_folder(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         body = [n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name == "_code_file_destination"]
         ns = {"config": types.SimpleNamespace(CODE_SAVE_BLOCKS=True, CODE_OUTPUT_DIR="/home/u/BMO-code"),
               "Path": Path, "logger": types.SimpleNamespace(info=lambda *a, **k: None)}
@@ -179,8 +180,8 @@ class WriteDestinationTests(unittest.TestCase):
             self.assertEqual(dest({"path": kept})["path"], kept)
 
     def test_later_actions_follow_the_redirect_and_open_needs_asking(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         keep = [n for n in chat.body if isinstance(n, ast.FunctionDef)
                 and n.name in ("_code_file_destination", "_follow_code_redirects")
                 or isinstance(n, ast.Assign) and n.targets[0].id == "_OPEN_ASKED"]
@@ -202,8 +203,8 @@ class WriteDestinationTests(unittest.TestCase):
         self.assertIn('if action in {"open", "launch"} and not self._OPEN_ASKED.search(', src)
 
     def test_tool_writes_keep_earlier_programs(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         keep = [n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name == "_keep_earlier_program"]
         ns = {"Path": Path, "logger": types.SimpleNamespace(info=lambda *a, **k: None)}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(
@@ -219,8 +220,8 @@ class WriteDestinationTests(unittest.TestCase):
                          str(folder / "snake_game.py"))  # the Supervisor then asks before replacing
 
     def test_a_correction_in_the_same_turn_updates_the_same_new_file(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         keep = [n for n in chat.body if isinstance(n, ast.FunctionDef)
                 and n.name in ("_keep_earlier_program", "_code_file_destination")]
         code_dir = Path(tempfile.mkdtemp())
@@ -242,8 +243,8 @@ class WriteDestinationTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in code_dir.iterdir()), ["snake_game.py", "snake_game_2.py"])
 
     def test_a_write_finished_after_the_owners_ok_is_remembered_and_said(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         body = [n for n in chat.body if isinstance(n, ast.FunctionDef)
                 and n.name in ("_note_written_file", "_remember_saved_code")]
         code_dir = Path.home() / "BMO-code"
@@ -260,7 +261,7 @@ class WriteDestinationTests(unittest.TestCase):
         self.assertEqual(c._note_written_file({"ok": False, "error": "x"}), "")
 
     def test_tool_saves_are_said_first(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         # Live 2026-10-19: a computer-action save went unsaid; the note now leads the spoken summary.
         self.assertIn('self._turn_written_note = f"I saved {written.name} {folder}."', src)
         self.assertIn("if not saved_note and getattr(self, \"_turn_written_note\", \"\"):", src)
@@ -268,19 +269,19 @@ class WriteDestinationTests(unittest.TestCase):
 
     def test_an_answer_with_no_code_is_read_out_from_its_start(self):
         # Voice test 2026-12-13: "what did we just make?" was read from part way through, its lists skipped.
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn('summary = (answer_text if "```" not in answer_text\n'
                       '                                       else self._coding_spoken_text(answer_text))', src)
 
     def test_both_confirm_handlers_use_it(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertEqual(src.count("(self._note_written_file(result) or \"Confirmed."), 2)
 
 
 class ApprovalWordingTests(unittest.TestCase):
     def test_long_commands_are_said_by_program_name(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         fn = next(n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name == "_speakable_action_summary")
         fn.decorator_list = []
         ns = {"re": re, "Path": Path}
@@ -296,8 +297,8 @@ class ApprovalWordingTests(unittest.TestCase):
 
 class SwitchWordingTests(unittest.TestCase):
     def test_switched_to_coding_is_a_switch(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         keep = [n for n in chat.body if isinstance(n, ast.FunctionDef)
                 and n.name in ("_extract_switch_target", "_match_profile_name", "_normalize_command_text")]
         ns = {"config": config, "re": re, "logger": types.SimpleNamespace(info=lambda *a, **k: None)}
@@ -319,14 +320,14 @@ class SwitchWordingTests(unittest.TestCase):
             self.assertIsNone(c._extract_switch_target(chat_line), chat_line)
 
     def test_naming_the_asked_brain_answers_the_switch_question(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        body = src[src.index("    def _confirm_by_voice"):src.index("    def _switch_profile")]
+        src = chat_source()
+        body = methods_text('_confirm_by_voice', source=src)
         self.assertIn('if tag == "MODEL_APPROVAL" and answer not in affirmative:', body)
         self.assertIn("if named == target:", body)
 
     def test_plain_yes_only_for_brain_switches(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        body = src[src.index("    def _confirm_by_voice"):src.index("    def _switch_profile")]
+        src = chat_source()
+        body = methods_text('_confirm_by_voice', source=src)
         self.assertIn('if not woke and tag != "MODEL_APPROVAL":', body)
         self.assertIn('"Would you like me to switch to {label}? Say yes or no."', src)
         # Replacing a file still needs the wake prefix.
@@ -346,16 +347,16 @@ class SwitchWordingTests(unittest.TestCase):
             self.assertIsNone(direct_specialist_route(chat_line, "normal"), chat_line)
 
     def test_spoken_switch_to_main_needs_no_yes_but_specialists_and_offers_do(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         # Only the spoken switch command passes ask=False, and only for Main.
         self.assertEqual(src.count("ask=profile_name != config.MAIN_MODEL_PROFILE"), 1)
         self.assertIn("if ask or profile_name != config.MAIN_MODEL_PROFILE:", src)
         # The offer after delegated specialist work still asks.
-        offer = src[src.index("    def _return_to_main_after_specialist"):]
+        offer = method_source('_return_to_main_after_specialist', source=src)
         self.assertIn("self._switch_profile(main, preload=True)", offer[:2500])
 
     def test_no_screen_claims_in_face_mode(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertNotIn('"All done. The details are on my screen."', src)
         self.assertNotIn("it's on my screen.", src)
 
@@ -364,8 +365,8 @@ class ReviewFixTests(unittest.TestCase):
     """Code review of v1.28.46-57 (2026-10-19)."""
 
     def mini(self, names, extra=None):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         keep = [n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name in names
                 or isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in names]
         ns = {"re": re, "Path": Path, "logger": types.SimpleNamespace(warning=lambda *a, **k: None), **(extra or {})}
@@ -409,8 +410,8 @@ class ReviewFixTests(unittest.TestCase):
 
 class SavedFileQuestionTests(unittest.TestCase):
     def test_where_is_the_file_is_answered_locally(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         node = next(n for n in chat.body if isinstance(n, ast.Assign) and n.targets[0].id == "_SAVED_FILE_QUESTION")
         q = eval(compile(ast.Expression(node.value), "q", "eval"), {"re": re})
 
@@ -428,8 +429,8 @@ class SavedFileQuestionTests(unittest.TestCase):
             self.assertFalse(q.search(norm(other)), other)
 
     def test_coding_does_not_say_work_it_already_did(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         node = next(n for n in chat.body if isinstance(n, ast.Assign) and n.targets[0].id == "_UNSPOKEN_SENTENCE")
         q = eval(compile(ast.Expression(node.value), "q", "eval"), {"re": re})
         for said in ("Let me create the Snake game implementation directly.", "I'll write a complete Python program.",
@@ -438,8 +439,8 @@ class SavedFileQuestionTests(unittest.TestCase):
         self.assertFalse(q.search("Here's a Python snake game using pygame."))
 
     def test_spoken_summary_of_a_saved_program(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         keep = [n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name == "_coding_spoken_text"
                 or isinstance(n, ast.Assign) and n.targets[0].id == "_UNSPOKEN_SENTENCE"]
         from systems.turn_speech import complete_sentences

@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 import config
 from systems.chat import Chat
 from systems.projects import ProjectManager
+from chat_source import chat_source, method_source  # noqa: E402
 
 NOTES = """Parts List and Sizes
 
@@ -150,14 +151,14 @@ class ClosedProjectTests(unittest.TestCase):
         self.assertEqual(found, {"the zebra cup is green", "my zebra coat is warm"})
 
     def test_bmo_asks_for_it(self):
-        self.assertIn("closed_projects_hidden=True", (ROOT / "systems" / "chat.py").read_text())
+        self.assertIn("closed_projects_hidden=True", chat_source())
 
     def test_closing_clears_the_conversation_he_reads(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         start = src.index("project_before = self.project_manager.active_slug")
         self.assertIn("self._follow_project()", src[start:start + 400])
         # With no project open, nothing comes back: the talk is empty (tests/test_project_page.py tries it for real).
-        changed = src[src.index("    def _project_changed(self):"):src.index("    def _follow_project(self):")]
+        changed = method_source('_project_changed', source=src)
         self.assertIn("history, ids = [], []", changed)
         self.assertIn("if slug and store is not None:", changed)
 
@@ -169,7 +170,7 @@ class ClosedProjectTests(unittest.TestCase):
         self.assertIsNone(c._project_for_message("assistant", "Leonardo."))
 
     def test_starting_up_closes_the_project(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         start = src.index("# Sleeping or restarting closes the project")
         self.assertIn("self.project_manager.close_project()", src[start:start + 500])
         self.assertLess(start, src.index("self._warm_runtime_prompt()\n            except Exception:"))

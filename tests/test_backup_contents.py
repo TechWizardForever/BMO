@@ -10,6 +10,7 @@ from unittest import mock
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems.backup import FullBackupManager
+from chat_source import chat_source  # noqa: E402
 
 
 class FakeMemory:
@@ -182,7 +183,7 @@ class ImportNamesTests(unittest.TestCase):
         self.assertEqual(Chat._describe_files(["a.jpg", "b.jpg", "c.pdf", "d.stl"]), "2 pictures, a PDF and a 3D model")
         self.assertEqual(Chat._describe_files(["x.stl", "y.stl", "z.stl", "w.txt", "q.zzz"]),
                          "3 3D models, a text file and another file")
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn('listed = (f"{response} The files: {\', \'.join(names[:40])}"', source)
 
 

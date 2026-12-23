@@ -251,10 +251,6 @@ class MemoryStore:
                 self._fts_enabled = False
             self._conn.commit()
 
-    @property
-    def fts_enabled(self) -> bool:
-        return self._fts_enabled
-
     def start_session(self, *, cpu_name: str = "", app_version: str = "") -> str:
         session_id = uuid.uuid4().hex
         with self._lock, self._conn:

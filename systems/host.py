@@ -13,6 +13,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from systems.quiet_failures import noted
 
 MIN_RAM_GIB = 27.5  # "28 GB" machines report ~28.2 GiB; BMO's models need it (a deliberate minimum)
 
@@ -105,6 +106,7 @@ def detect_host(env=None, os_release_text=None, which=shutil.which, pyatspi=None
             ram_gib = profile.ram_gb if ram_gib is None else ram_gib
             cpu = profile.cpu_name if cpu is None else cpu
         except Exception:
+            noted("host.detect_host")
             ram_gib, cpu = ram_gib or 0.0, cpu or ""
     return Host(
         os_name="Linux", distro=release.get("PRETTY_NAME", ""),

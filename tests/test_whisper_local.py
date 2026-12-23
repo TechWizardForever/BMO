@@ -9,6 +9,7 @@ from unittest import mock
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems.whisper_local import load_whisper
+from chat_source import chat_source  # noqa: E402
 
 
 class LoadTests(unittest.TestCase):
@@ -32,7 +33,7 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(calls, [True])
 
     def test_bmo_and_standby_use_it(self):
-        self.assertIn("self.stt = load_whisper(", (ROOT / "systems" / "chat.py").read_text())
+        self.assertIn("self.stt = load_whisper(", chat_source())
         self.assertIn("model = load_whisper(", (ROOT / "standby_wake.py").read_text())
 
 

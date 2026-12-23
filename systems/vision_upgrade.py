@@ -22,6 +22,7 @@ import subprocess
 import time
 import urllib.request
 from pathlib import Path
+from systems.quiet_failures import noted
 
 ENGINE, VISION, MEMO = "engine", "vision-brain", "memo-hearing"
 IK_REPO = "https://github.com/ikawrakow/ik_llama.cpp"
@@ -87,6 +88,7 @@ def memo_hearing_installed() -> bool:
         download_model(name, local_files_only=True)
         return True
     except Exception:
+        noted("vision_upgrade.memo_hearing_installed")
         return False
 
 
@@ -172,6 +174,7 @@ def heavy_coding_wanted(total_gib=None) -> bool:
             import psutil
             total_gib = psutil.virtual_memory().total / (1024 ** 3)
         except Exception:
+            noted("vision_upgrade.heavy_coding_wanted")
             return False
     return float(total_gib) >= HEAVY_MIN_RAM_GIB
 
@@ -272,6 +275,7 @@ def engine_answering(host: str | None = None) -> bool:
         with urllib.request.urlopen(f"http://{host or _config().ENGINE_HOST}/api/version", timeout=3):
             return True
     except Exception:
+        noted("vision_upgrade.engine_answering")
         return False
 
 
@@ -363,6 +367,7 @@ def old_vision_names(client) -> list[str] | None:
     try:
         listed = client.list()
     except Exception:
+        noted("vision_upgrade.old_vision_names")
         return None
     models = listed.get("models", []) if isinstance(listed, dict) else getattr(listed, "models", None) or []
     names = {str((m.get("model") or m.get("name")) if isinstance(m, dict) else getattr(m, "model", "")) for m in models}

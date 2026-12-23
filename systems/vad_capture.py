@@ -16,6 +16,7 @@ from collections import deque
 
 import numpy as np
 import speech_recognition as sr
+from systems.quiet_failures import noted
 
 _VAD_RATE = 16000
 _VAD_WINDOW = 512  # Silero processes 32 ms windows at 16 kHz
@@ -112,6 +113,7 @@ class VoiceEndpointer:
                 try:
                     self.on_audio(b"".join(step), rate, width)
                 except Exception:
+                    noted("vad_capture.capture")
                     self.on_audio = None
             elapsed += len(step) * chunk_seconds
             if started_at is None and len(recent) * chunk_seconds < self.min_context_seconds:
@@ -129,6 +131,7 @@ class VoiceEndpointer:
                         try:
                             self.on_speech_start()
                         except Exception:
+                            noted("vad_capture.capture")
                             self.on_speech_start = None
                 elif voiced_run == 0.0 and (elapsed >= self.start_timeout_seconds
                                             or (self.stop_waiting is not None and self.stop_waiting())):

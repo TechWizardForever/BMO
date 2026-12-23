@@ -11,6 +11,7 @@ from unittest import mock
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems import library as lib
+from chat_source import chat_source  # noqa: E402
 
 
 def touch(path, data=b"x"):
@@ -351,7 +352,7 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(self.said[-1], "Project mode. Click a project, or say open and its number.")
 
     def test_wired_in(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertLess(chat.index("if self._handle_library_command(command):"),
                         chat.index("if self._handle_media_command(command):"))
         self.assertIn("if gated_prompt is None and self._bare_library_command(prompt):", chat)

@@ -3,7 +3,6 @@ import ast
 import json
 import os
 from pathlib import Path
-import re
 import sys
 import tempfile
 import types
@@ -15,6 +14,7 @@ import config
 from systems import calibration
 from systems.calibration import next_mode, nudge, parse_calibration, pick_rate
 from systems.display import DisplayManager, DisplayState, IDENTITY_TRANSFORM, fit_transform
+from chat_source import chat_class, chat_source  # noqa: E402
 
 # The test PC's monitor as xrandr lists it (EDID left out), plus CRT-converter style modes.
 XRANDR = """Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 16384 x 16384
@@ -249,8 +249,8 @@ class DesktopFitTests(unittest.TestCase):
 class SessionTests(unittest.TestCase):
     def setUp(self):
         from voice_commands import VoiceSessionGate
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         body = [n for n in chat.body if isinstance(n, ast.FunctionDef)
                 and n.name in {"_calibration_session", "_calibration_text", "_say_local"}]
         from systems.spoken_match import closest

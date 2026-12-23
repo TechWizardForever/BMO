@@ -12,9 +12,10 @@ sys.path.insert(0, str(ROOT))
 import config
 from voice_commands import VoiceSessionGate
 from systems.grounding import HONEST_REPLIES, fabricated_live_claim
+from chat_source import chat_class, chat_source  # noqa: E402
 
-SRC = (ROOT / "systems" / "chat.py").read_text()
-CHAT = next(n for n in ast.parse(SRC).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+SRC = chat_source()
+CHAT = chat_class(SRC)
 
 
 def mini(names, **extra):

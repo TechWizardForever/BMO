@@ -9,6 +9,7 @@ from unittest import mock
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems import personal_memory as pm
+from chat_source import chat_source, method_source  # noqa: E402
 
 
 class ParseTests(unittest.TestCase):
@@ -50,9 +51,9 @@ class NotesTests(unittest.TestCase):
         self.assertEqual(self.notes.context(), "")
         self.notes.add("my sister's birthday is May 3rd")
         self.assertIn("- my sister's birthday is May 3rd", self.notes.context())
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn("owner_notes = self._personal_notes().context()", source)
-        build = source[source.index("    def _ollama_messages("):]
+        build = method_source('_ollama_messages', source=source)
         # Right after the brain's instructions, before the chat: they seldom change, so they stay read (2026-12-09).
         self.assertLess(build.index("owner_notes = self._personal_notes().context()"),
                         build.index("prior_history = list(self.chat_history)"))
@@ -82,7 +83,7 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(pm.PersonalNotes(self.path).notes(), [])
 
     def test_weather_forgetting_comes_first(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertLess(source.index("if self._handle_weather_memory(command):"),
                         source.index("if self._handle_personal_memory(command):"))
 

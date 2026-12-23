@@ -18,6 +18,7 @@ import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from systems.quiet_failures import noted
 
 try:
     import psutil
@@ -36,16 +37,8 @@ _UNITTEST_WITH_DUMP = ("import faulthandler, sys; faulthandler.dump_traceback_la
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     """Written whole or not at all, like _atomic_write_text: a picture put back from a project's history."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".bemo-write-{uuid.uuid4().hex}.tmp")
-    try:
-        with tmp.open("xb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    from systems import safe_files
+    safe_files.write_bytes(path, data)
 
 
 _LIST_SKIP_DIRS = {"__pycache__", "dist", "build", ".pytest_cache", ".mypy_cache"}
@@ -85,29 +78,8 @@ os._exit(1 if failed else 0)
 
 
 def _atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".bemo-write-{uuid.uuid4().hex}.tmp")
-    handle = tmp.open("x", encoding="utf-8", newline="\n")
-    try:
-        with handle:
-            handle.write(text)
-            handle.flush()
-            if mode is not None:
-                os.fchmod(handle.fileno(), mode)
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
-    # On POSIX, fsync the directory entry too so a sudden power loss is less
-    # likely to lose the rename after the file contents themselves were synced.
-    try:
-        directory_fd = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    except (AttributeError, OSError):
-        pass
+    from systems import safe_files
+    safe_files.write_text(path, text, mode=mode)
 
 
 def _atomic_write_json(path: Path, value: dict) -> None:
@@ -872,16 +844,6 @@ class ProjectManager:
             root_path = Path(root)
             for filename in files:
                 yield root_path / filename
-
-    def _iter_project_files(self, slug: str):
-        workspace = self._workspace(slug)
-        for root, dirs, files in os.walk(workspace):
-            dirs[:] = [d for d in dirs if d not in self.exclude_dirs]
-            root_path = Path(root)
-            for filename in files:
-                path = root_path / filename
-                if self._is_indexable(path):
-                    yield path
 
     @staticmethod
     def _chunk_text(text: str, lines_per_chunk: int = CHUNK_LINES, overlap: int = CHUNK_OVERLAP):
@@ -1928,7 +1890,6 @@ class ProjectManager:
         """Publish the compiled executable only after PyInstaller succeeds."""
         from importlib.util import find_spec
         from tempfile import TemporaryDirectory
-        from systems.code_blocks import alternative_name
 
         source = self._safe_workspace_path(path, must_exist=True, writing=True)
         if not source.is_file() or source.suffix.lower() != ".py":
@@ -2118,9 +2079,9 @@ class ProjectManager:
     def _group_members(pgid: int) -> int:
         """How many processes are still in a process group (Linux /proc)."""
         count = 0
-        for stat in Path("/proc").glob("[0-9]*/stat"):
+        for entry in Path("/proc").glob("[0-9]*/stat"):
             try:
-                fields = stat.read_text().rsplit(")", 1)[1].split()
+                fields = entry.read_text().rsplit(")", 1)[1].split()
             except (OSError, IndexError):
                 continue
             if len(fields) > 2 and fields[2] == str(pgid) and fields[0] != "Z":
@@ -2489,6 +2450,7 @@ class ProjectManager:
             try:
                 excerpt = info.reference_content(self, record)
             except Exception:
+                noted("projects._pin_links_for_export")
                 continue  # already gone here: nothing to keep
             if excerpt:
                 record.update(excerpt=excerpt, revision=hashlib.sha256(excerpt.encode()).hexdigest(),
@@ -2728,6 +2690,7 @@ class ProjectManager:
                 except OSError:
                     pass
             except Exception:
+                noted("projects.copy_file")
                 errors += 1
 
         def copy_tree(source_dir: Path, dest_dir: Path) -> None:
@@ -3076,6 +3039,7 @@ class ProjectManager:
                     if ctypes.windll.kernel32.GetDriveTypeW(root) == DRIVE_REMOVABLE:
                         found.append(Path(root))
                 except Exception:
+                    noted("projects.removable_drives")
                     continue
         elif sys.platform == "darwin":
             volumes = Path("/Volumes")
@@ -3091,6 +3055,7 @@ class ProjectManager:
                     if text.startswith("/media/") or text.startswith("/run/media/"):
                         found.append(mount)
             except Exception:
+                noted("projects.removable_drives")
                 pass
 
         # Preserve order while removing aliases/duplicates.

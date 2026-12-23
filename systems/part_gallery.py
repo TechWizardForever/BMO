@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from systems.quiet_failures import noted
 
 LOG = logging.getLogger("bemo-part-gallery")
 FRAMES = 24
@@ -105,6 +106,7 @@ def _center(stl: Path):
         lo, hi = trimesh.load(stl, force="mesh").bounds
         return [(a + b) / 2 for a, b in zip(lo, hi)]
     except Exception:
+        noted("part_gallery._center")
         return [0.0, 0.0, 0.0]
 
 

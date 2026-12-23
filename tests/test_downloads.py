@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 import model_installer
 from systems import downloads as dl
 from systems import first_boot as fb
+from chat_source import chat_source  # noqa: E402
 
 
 class FakeOllama:
@@ -78,7 +79,7 @@ class OrderAndDownloadTests(Temp):
 
     def test_the_game_player_and_screensavers_come_right_after_main(self):
         # 2026-10-24: the emulator must install, and no games, videos or Microsoft files ship in the image.
-        fake, done = FakeOllama(), []
+        fake = FakeOllama()
         order = []
         fake.pull = (lambda pull: lambda source, stream=True: (order.append(source), (yield from pull(source))))(
             fake.pull)
@@ -355,7 +356,7 @@ class DownloadsStepTests(Temp):
 
 class WiringTests(unittest.TestCase):
     def test_bmo_and_the_supervisor_use_it(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertIn("if self._handle_downloads_question(command):", chat)
         self.assertLess(chat.index('self._first_boot("listening")'), chat.index("self._announce_downloads_finished()"))
         self.assertIn("resume_if_unfinished()", (ROOT / "supervisor.py").read_text())

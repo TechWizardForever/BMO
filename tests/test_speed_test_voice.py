@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import sys
 import threading
-import types
 import unittest
 from unittest import mock
 
@@ -13,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 import config
 import hardware_autotune
 from systems.chat import Chat, State
+from chat_source import chat_source  # noqa: E402
 
 
 class PhraseTests(unittest.TestCase):
@@ -106,7 +106,7 @@ class HandlerTests(unittest.TestCase):
 
     def test_it_holds_the_turn(self):
         # Local commands run inside the turn: while this one runs, the loop isn't listening.
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn("if self._handle_speed_test(command):", src)
         start = src.index("def _handle_speed_test")
         body = src[start:src.index("\n    def ", start + 10)]

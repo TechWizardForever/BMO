@@ -3,7 +3,6 @@ import os
 from pathlib import Path
 import re
 import sys
-import types
 import unittest
 
 BASE = Path(os.environ.get('BEMO_TEST_CODE_ROOT','/mnt/data/bemo-v1285-build/testroot'))
@@ -18,13 +17,15 @@ from systems.context_policy import (
     requires_verified_computer_action,
 )
 
-CHAT = (BASE/'systems/chat.py').read_text()
+sys.path.insert(0, str(BASE / 'tests'))  # the helpers that read chat.py and its parts as one
+from chat_source import chat_class, chat_source as chat_text  # noqa: E402
+CHAT = chat_text()
 STANDBY = (BASE/'standby_wake.py').read_text()
 VOICE = (BASE/'systems/voice.py').read_text()
 
 # Pull the production grounding helper into a tiny dependency-free harness.
 tree = ast.parse(CHAT)
-chat_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Chat')
+chat_cls = chat_class(CHAT)
 method = next(n for n in chat_cls.body if isinstance(n, ast.FunctionDef) and n.name == '_ground_execution_response')
 mini = ast.ClassDef(name='GroundMini', bases=[], keywords=[], body=[method], decorator_list=[])
 ns = {'requires_verified_computer_action': requires_verified_computer_action}
@@ -37,7 +38,8 @@ class GroundHarness(GroundMini):
 
 class V1285Tests(unittest.TestCase):
     def test_version_and_existing_crt_settings_preserved(self):
-        self.assertRegex(config.APP_VERSION, r'v1\.(?:41\.\d+|40\.\d+|39\.\d+|38\.\d+|37\.\d+|36\.\d+|35\.\d+|34\.\d+|33\.\d+|32\.\d+|31\.\d+|30\.\d+|29\.\d+|28\.(?:5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|30|31|32|33|34|35|36|37|38|39|40|41|42|43|44|45|46|47|48|49|50|51|52|53|54|55|56|57|58|59|60|61|62|63|64|65|66|67|68|69|70|71|72|73|74|75|76|77|78|79|80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|96|97|98|99|100|101|102|103|104|105|106|107|108|109|110|111|112|113|114|115|116|117|118|119|120|121|122|123|124))')
+        version = tuple(int(n) for n in re.search(r"v(\d+)\.(\d+)\.(\d+)", config.APP_VERSION).groups())
+        self.assertGreaterEqual(version, (1, 28, 5))  # this version or later (a "v1." pattern fails at 2.0)
         self.assertEqual(config.FACE_BACKGROUND_COLOR_HEX.lower(), '#a3e6ca')
         self.assertEqual(float(config.CRT_SCREENSAVER_IDLE_SECONDS), 240.0)
         self.assertEqual(float(config.CRT_STATIC_REFRESH_INTERVAL_SECONDS), 90.0)

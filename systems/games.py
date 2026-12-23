@@ -19,10 +19,13 @@ import subprocess
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
+from systems import safe_files
+from systems.quiet_failures import noted
 
 try:
     import psutil
 except Exception:
+    noted("games.<module>")
     psutil = None
 
 
@@ -78,6 +81,7 @@ def discover_removable_drives() -> list[Path]:
                 if text.startswith("/media/") or text.startswith("/run/media/"):
                     candidates.append(mount)
         except Exception:
+            noted("games.discover_removable_drives")
             pass
 
     # Desktop mounts can occasionally be absent from psutil's filtered list, so
@@ -209,11 +213,11 @@ class GameLibrary:
         )
         path = self.esde_settings_dir / "es_settings.xml"
         if not path.exists():
-            path.write_text(settings, encoding="utf-8")
+            safe_files.write_text(path, settings)
         else:
             text = path.read_text(encoding="utf-8", errors="replace")
             if "ROMDirectory" not in text:
-                path.write_text(settings, encoding="utf-8")
+                safe_files.write_text(path, settings)
 
     def _write_esde_systems(self) -> None:
         launcher = xml_escape(str(self.launcher))
@@ -232,7 +236,7 @@ class GameLibrary:
   </system>
 </systemList>
 '''
-        (self.esde_custom_systems / "es_systems.xml").write_text(xml, encoding="utf-8")
+        safe_files.write_text(self.esde_custom_systems / "es_systems.xml", xml)
 
     # ------------------------------------------------------------------
     # Discovery
@@ -311,6 +315,7 @@ class GameLibrary:
             rows = data.get("sha256", {}) if isinstance(data, dict) else {}
             return rows if isinstance(rows, dict) else {}
         except Exception:
+            noted("games._load_import_index")
             return {}
 
     def _save_import_index(self, rows: dict[str, dict]) -> None:
@@ -364,6 +369,7 @@ class GameLibrary:
                 ):
                     import_index.pop(sha, None)
             except Exception:
+                noted("games.import_from_roots")
                 import_index.pop(sha, None)
 
         candidates: list[tuple[Path, Path]] = []

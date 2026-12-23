@@ -17,8 +17,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import config
 from systems.chat import Chat
-from systems.projects import ProjectManager
 from test_heavy_job_2026_12_15 import job_chat, play, project_manager
+from chat_source import chat_source  # noqa: E402
 
 
 class BmosNotesAreNeverContent(unittest.TestCase):
@@ -104,7 +104,7 @@ class SavesAndFiles(unittest.TestCase):
         self.assertIn("Now:\n1: a = 1\n2: b = 20\n3: b2 = 21\n4: c = 3", said)
 
     def test_the_saved_file_note_doesnt_send_him_back(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn('return f"\\n[{relative}: {lines} lines; compiles.]"', source)
         self.assertNotIn("don't rewrite the whole file.]", source)
 
@@ -141,7 +141,7 @@ class Checks(unittest.TestCase):
 
     def test_tests_get_five_minutes(self):
         self.assertEqual(config.PROJECT_TEST_TIMEOUT_SECONDS, 300)
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn('in {"python-unittest", "pytest"}:\n                    timeout = int(getattr(config, '
                       '"PROJECT_TEST_TIMEOUT_SECONDS"', source)
 
@@ -211,7 +211,7 @@ class TheJobsGaps(unittest.TestCase):
         self.assertEqual(c._job_gaps("Write main.py. No README needed.", "Done.", ""), "")
 
     def test_the_app_check_comes_before_done(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         block = source[source.index("answer_text = full_response"):]
         self.assertLess(block.index("_try_new_app"), block.index("gaps = getattr(self, \"_job_gaps\""))
         self.assertLess(block.index("gaps = getattr(self, \"_job_gaps\""), block.index("self.speak("))
@@ -261,7 +261,7 @@ class TheJobCarriesOn(unittest.TestCase):
         c.respond.assert_not_called()
 
     def test_old_job_records_arent_kept_in_the_chat(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn('recorded_input = str(user_input).split("\\n\\n" + self._STANDING, 1)[0]', source)
 
     def test_the_task_records_request_is_short_on_a_carried_on_turn(self):
@@ -285,7 +285,7 @@ class Reminders(unittest.TestCase):
         self.assertEqual(len(asked), 2)  # once for each new state of the code
 
     def test_no_invitation_to_stop_mid_job(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn('nudge = "The previous response was empty. Take the next step of the job now with the tools."', source)
         self.assertNotIn("If it can't be fixed here, say exactly why.", source)
         self.assertGreaterEqual(source.count('logger.info("JOB nudge:'), 5)
@@ -354,12 +354,12 @@ class TheAuditAfterThem(unittest.TestCase):
                          "Not run: unittest discovery found no tests.")
 
     def test_no_emoji_where_the_stream_isnt(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn('extra = strip_emoji(str(self._response_content(response) or "")).strip()', source)
         self.assertIn('steps = plan.parse_draft(strip_emoji(str(self._response_content(response) or "")))', source)
 
     def test_bmos_log_line_claims_no_count_it_never_gets(self):
-        self.assertNotIn("cached_tokens", (ROOT / "systems" / "chat.py").read_text())
+        self.assertNotIn("cached_tokens", chat_source())
 
     def test_only_the_calls_his_thinking_ends_with(self):
         from systems.tool_text import trailing_calls, recover_tool_calls
@@ -535,7 +535,7 @@ class TheDesktopDetour(unittest.TestCase):
                          Chat.OWNER_GAP)
         self.assertEqual(c._job_gaps("write the client", "Now I'll write the client module.", ""),
                          "The last answer said there was more to do.")
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn("            self._owner_steps_asked = False\n", source)  # a new request asks again
 
     def test_a_job_runs_no_programs_and_says_so_plainly(self):
@@ -565,7 +565,7 @@ class TheDesktopDetour(unittest.TestCase):
         inbox.extend([Typed("turn it into a desktop app"), Typed(Chat.KEEP_GOING_MARK + "Keep going on the job...")])
         c._drop_queued_keep_going()
         self.assertEqual(list(inbox), ["turn it into a desktop app"])
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn('getattr(self, "_drop_queued_keep_going", lambda: None)()', source)  # respond's reset, new request
 
     def test_a_save_outside_the_project_says_where_it_went(self):
@@ -609,7 +609,7 @@ class TheDesktopDetour(unittest.TestCase):
         self.assertEqual(c._turn_owner_walls, 1)
 
     def test_the_nudges_give_a_way_out(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertEqual(source.count('then carry on step by step. " + self.OWNER_STEP)'), 1)  # the thinking loop's
         self.assertEqual(source.count('or run run_project_check. "\n' + " " * 37 + "+ self.OWNER_STEP)"), 1)  # repeats
 
@@ -717,7 +717,7 @@ class TheClosingTestsStops(unittest.TestCase):
         again = ledger.begin_task(Chat.KEEP_GOING_MARK + "Keep going...", project_slug="uc", current_role="heavy",
                                   resume_task_id=task["id"])
         self.assertEqual((again["id"], again["original_request"]), (task["id"], "Build a PySide6 unit converter..."))
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn('getattr(self.task_ledger, "interrupt", self.task_ledger.cancel)(f"Turn stopped: {reason}")', source)
 
 
@@ -727,7 +727,7 @@ class TheVoiceTest(unittest.TestCase):
             self.assertTrue(Chat._is_good_night(said), said)
         for said in ("good night everyone", "goodnight moon", "have a good night"):
             self.assertFalse(Chat._is_good_night(said), said)
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn('if getattr(self, "_current_turn_explicit_wake", False) and self._is_good_night(normalized):\n'
                       "            normalized = config.CANONICAL_SLEEP_PHRASE", source)  # only after an explicit Hey BMO
 
@@ -789,7 +789,7 @@ class TheSecondVoiceTest(unittest.TestCase):
         self.assertFalse(c._handle_reminder_command("to stretch"))
 
     def test_the_radio_says_what_it_played(self):
-        self.assertIn('logger.info("RADIO play {} ({} stations): {}"', (ROOT / "systems" / "chat.py").read_text())
+        self.assertIn('logger.info("RADIO play {} ({} stations): {}"', chat_source())
 
 if __name__ == "__main__":
     unittest.main()

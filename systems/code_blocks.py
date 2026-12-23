@@ -106,7 +106,7 @@ _FIRST_LINE = re.compile(rf"^\s*(?:#|//|<!--|--|/\*)\s*(?:file(?:name)?\s*:\s*)?
 # made-up name, and the program stopped at its first line).
 # Only "File:" and "Filename:" (2026-12-13: a config block starting "path: data.csv" was saved as data.csv without that
 # line).
-_LABEL_LINE = re.compile(rf"^\s*file(?:name)?\s*:\s*[*_`\"']*(?P<name>[\w.\-/~]+\.[A-Za-z0-9]{{1,8}})[*_`\"']*\s*$", re.I)
+_LABEL_LINE = re.compile(r"^\s*file(?:name)?\s*:\s*[*_`\"']*(?P<name>[\w.\-/~]+\.[A-Za-z0-9]{1,8})[*_`\"']*\s*$", re.I)
 # "File: my game.py" before a block: the whole name, spaces and all (2026-12-13: it was saved as game.py).
 _FILE_LINE = re.compile(r"^[ \t]*[*_#>\-\s]*file(?:name)?\s*[:=]\s*[*_`\"']*(?P<name>[^\n*`\"']*?[^\s*`\"'/]\.[A-Za-z0-9]{1,8})"
                         r"[*_`\"']*\s*:?[ \t]*$", re.I)

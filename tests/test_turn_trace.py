@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems.turn_trace import NoTrace, TurnTrace
+from chat_source import chat_source  # noqa: E402
 
 
 class Clock:
@@ -98,7 +99,7 @@ class TurnTraceTests(unittest.TestCase):
         self.assertIsNone(NoTrace().finish())
 
     def test_wired_in(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         for hook in ('self._tracer().heard("speech_end")', 'self._tracer().heard("stt_done")',
                      'self._tracer().begin(kind="local"', 'self._tracer().mark("ollama_sent")',
                      'self._tracer().mark("ollama_first_event")', 'self._tracer().mark("first_sentence")',

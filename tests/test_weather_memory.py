@@ -12,14 +12,15 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems.persistence import MemoryStore
+from chat_source import chat_class, chat_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 REPORT = ("Right now in Salem it's 63 degrees and overcast, wind 6 miles per hour. Today: drizzle, high 65, low 48, "
           "21 percent chance of rain. That's from Open-Meteo, updated at 12:45 PM.")
 
 
 def mini(store):
-    chat = next(n for n in ast.parse(SOURCE).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+    chat = chat_class(SOURCE)
     keep = [n for n in chat.body if (isinstance(n, ast.FunctionDef) and n.name in ("_handle_weather_memory", "_spoken_when"))
             or (isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "_WEATHER_MEMORY" for t in n.targets))]
     ns = {"re": re, "logger": type("L", (), {"exception": staticmethod(lambda *a, **k: None)})}

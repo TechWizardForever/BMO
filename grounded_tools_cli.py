@@ -8,7 +8,6 @@ import tempfile
 import time
 from pathlib import Path
 
-import config
 from systems.diagnostics import HardwareDiagnostics
 from systems.instruments import InstrumentManager
 from systems.reference_library import TechnicalReferenceLibrary

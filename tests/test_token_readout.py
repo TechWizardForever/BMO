@@ -13,6 +13,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 import config
 from systems.chat import Chat
+from chat_source import chat_source  # noqa: E402
 
 
 class Readout(unittest.TestCase):
@@ -43,7 +44,7 @@ class Readout(unittest.TestCase):
         self.assertGreater(shown["reply"], 1300)
 
     def test_counted_as_it_streams_then_exact(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn("self._live_reply += 1", src)
         self.assertIn("self._live_reply, self._live_last_reply = eg or self._live_reply, eg", src)
         self.assertIn('"tokens": self._live_tokens(busy),', src)

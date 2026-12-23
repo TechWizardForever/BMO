@@ -5,7 +5,6 @@ the brain's stay the brain's, sound-alikes or not. Some are what BMO's voice doe
 voice will have its own: add what the logs show."""
 import contextlib
 import io
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -14,7 +13,6 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import command_router as router  # noqa: E402
-import config  # noqa: E402
 from systems import fact_query, file_history, library, reminders  # noqa: E402
 from systems.chat import Chat  # noqa: E402
 from systems.projects import ProjectManager  # noqa: E402

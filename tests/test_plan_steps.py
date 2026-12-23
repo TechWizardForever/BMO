@@ -16,8 +16,9 @@ import config
 from systems import plan, worklog
 from systems.chat import Chat
 from systems.projects import ProjectManager
+from chat_source import chat_source, method_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 STEPS = [("Measure the wall space", "Main"), ("Design the bracket", "Engineering"), ("Write the cut list script", "Coding"),
          ("Write the tests", "Coding")]
 
@@ -316,18 +317,18 @@ class TheStepsTurn(unittest.TestCase):
         self.assertEqual(c._last_work_outcome, "done")
 
     def test_the_brain_gets_the_step_after_the_history(self):
-        messages = SOURCE[SOURCE.index("    def _ollama_messages("):]
+        messages = method_source('_ollama_messages', source=SOURCE)
         self.assertIn('f"You\'re doing step {step[\'number\']} of this project\'s plan: {step[\'text\']}. Do this step only. "',
                       messages)
         self.assertLess(messages.index('step = getattr(self, "_plan_step", None)'),
                         messages.index('"content": "TURN-SPECIFIC CONTEXT (not policy):'))
 
     def test_the_plan_chose_the_brain(self):
-        respond = SOURCE[SOURCE.index("    def respond(self, user_input"):]
+        respond = method_source('respond', source=SOURCE)
         self.assertIn('if route_hops == 0 and not getattr(self, "_plan_step", None) and not keep_going_turn else None', respond)
-        back = SOURCE[SOURCE.index("    def _return_to_main_after_specialist"):]
+        back = method_source('_return_to_main_after_specialist', source=SOURCE)
         self.assertLess(back.index('if getattr(self, "_plan_step", None):'), back.index("self._switch_profile(main"))
-        switch = SOURCE[SOURCE.index("    def _switch_profile("):]
+        switch = method_source('_switch_profile', source=SOURCE)
         self.assertLess(switch.index("if plan_approved:"), switch.index("elif ask or profile_name != config.MAIN_MODEL_PROFILE:"))
         c = Chat.__new__(Chat)
         c.active_profile_name = config.MAIN_MODEL_PROFILE

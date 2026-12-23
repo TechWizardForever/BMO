@@ -5,11 +5,12 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from chat_source import chat_source, method_source  # noqa: E402
 
 os.environ.setdefault("BEMO_DATA_DIR", tempfile.mkdtemp(prefix="bemo-test-"))
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 
 
 class CutOffSave(unittest.TestCase):
@@ -27,7 +28,7 @@ class CutOffSave(unittest.TestCase):
         block = self.block()
         self.assertIn('self.active_profile.get("project_tools")', block)
         self.assertIn("cut_saves < 2", block)
-        self.assertIn("self._cut_off_saves = 0", SOURCE[SOURCE.index("def _run_model_agent"):][:400])
+        self.assertIn("self._cut_off_saves = 0", method_source('_run_model_agent', source=SOURCE)[:400])
 
     def test_append_text_is_offered(self):
         self.assertIn("append_text {path,content} (adds to the end: big files in parts)", SOURCE)

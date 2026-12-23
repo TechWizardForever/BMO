@@ -10,6 +10,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 from systems.part_requests import asks_to_make, read, unread_words
+from chat_source import chat_source  # noqa: E402
 
 
 class ReadTests(unittest.TestCase):
@@ -142,7 +143,7 @@ class OfferTests(unittest.TestCase):
         self.assertEqual(chat.answered, [])
 
     def test_the_reader_runs_before_the_offer(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertLess(source.index("simple = part_requests.read(request)"),
                         source.index("self._part_needs_engineering(request)"))
 

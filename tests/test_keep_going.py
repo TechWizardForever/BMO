@@ -12,6 +12,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 import config
 from systems.chat import Chat
+from chat_source import chat_source  # noqa: E402
 
 
 def chat(profile="heavy-coding", project=True):
@@ -67,7 +68,7 @@ class KeepGoing(unittest.TestCase):
         return list(c._typed_inbox())
 
     def test_wired_in(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn("self._queue_job_continuation(unfinished_work)", src)
         self.assertIn("if mark and str(request).startswith(mark):", src)  # never a local command
         self.assertIn('self._keep_going = {"count": 0, "progress": None}  # the owner asked something', src)
@@ -75,7 +76,7 @@ class KeepGoing(unittest.TestCase):
 
 class TheBuildWaits(unittest.TestCase):
     def test_not_on_a_half_done_job(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn("if package_requested and not unfinished_work:", src)
 
     def test_the_app_is_picked_without_asking(self):

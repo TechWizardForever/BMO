@@ -25,6 +25,8 @@ import time
 from urllib.parse import unquote
 from dataclasses import dataclass, field
 from pathlib import Path
+from systems import safe_files
+from systems.quiet_failures import noted
 
 try:
     import numpy as np
@@ -776,7 +778,7 @@ def keep_only_position(path: Path, folder: Path | None) -> None:
         return
     kept = [line for line in lines if line.startswith("start=")]
     if kept != lines:
-        entry.write_text("".join(line + "\n" for line in kept))
+        safe_files.write_text(entry, "".join(line + "\n" for line in kept))
 
 
 def forget_position(path: Path, folder: Path | None) -> None:
@@ -807,6 +809,7 @@ def watch(player: "Player", memory: "LastPlayed", *, every: float = 5.0, sleep=t
         try:
             now = player.now_playing()
         except Exception:
+            noted("media.watch")
             now = None
         if now is None:
             if seen and not player.running():

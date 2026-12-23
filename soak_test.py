@@ -60,7 +60,7 @@ def run_cycle(root: Path, usb: Path, cycle: int) -> None:
     assert any(f["value"] == str(cycle) for f in pm.project_facts() if f["key"] == key)
 
     task_ledger = TaskLedger(root / "tasks")
-    task = task_ledger.begin_task(
+    task_ledger.begin_task(
         f"Soak task {cycle}", project_slug=pm.active_slug, current_role="ENGINEERING"
     )
     task_ledger.checkpoint(

@@ -11,6 +11,7 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 import config
+from chat_source import chat_source, methods_text  # noqa: E402
 
 
 class DeepVisionToolsTests(unittest.TestCase):
@@ -20,8 +21,8 @@ class DeepVisionToolsTests(unittest.TestCase):
         self.assertEqual(others, ["deep-vision"])
 
     def test_tool_selection_honours_it(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        body = src[src.index("    def _tool_schemas_for_active_profile"):src.index("    def _execute_tool(")]
+        src = chat_source()
+        body = methods_text('_tool_schemas_for_active_profile', '_project_write_path', '_write_into_project', '_already_saved', '_write_project_draft', '_project_file_action', '_shorten_written', '_count_save', '_keeps_saved_text', '_removed_note', '_save_target', '_writes_whole_files', '_outside_import_note', '_computer_control_description', '_whole_file_tool', '_note_failed_edit', source=src)
         guard = body.index('if not self.active_profile.get("tools_supported", True):')
         self.assertLess(guard, body.rindex("return selected"))
         self.assertIn("selected = []", body[guard:guard + 200])

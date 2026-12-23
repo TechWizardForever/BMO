@@ -2,7 +2,6 @@
 import ast
 import os
 from pathlib import Path
-import re
 import socket
 import sys
 import threading
@@ -16,10 +15,11 @@ import config
 import ollama
 from voice_commands import VoiceSessionGate
 from systems.turn_speech import speakable_units
+from chat_source import chat_class, chat_source, methods_text  # noqa: E402
 
-SRC = (ROOT / "systems" / "chat.py").read_text()
+SRC = chat_source()
 TREE = ast.parse(SRC)
-CHAT = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+CHAT = chat_class(SRC)
 
 
 def _stream(text):
@@ -88,14 +88,14 @@ class CancelTests(unittest.TestCase):
         server.close()
 
     def test_cancel_flag_is_cleared_after_every_turn_and_before_listening(self):
-        respond = SRC[SRC.index("    def respond("):SRC.index("    def _pop_speech_chunks")]
+        respond = methods_text('respond', source=SRC)
         finally_block = respond[respond.rindex("        finally:"):]
         self.assertIn("self.cancel_turn_event.clear()", finally_block)
-        listen = SRC[SRC.index("    def listen("):SRC.index("    def _recover_dropped_wake")]
+        listen = methods_text('listen', '_stt_hotwords', '_transcribe_local', '_hint_echo', source=SRC)
         self.assertIn("self.cancel_turn_event.clear()", listen)
 
     def test_failures_and_cancels_are_spoken(self):
-        respond = SRC[SRC.index("    def respond("):SRC.index("    def _pop_speech_chunks")]
+        respond = methods_text('respond', source=SRC)
         self.assertIn("Okay, I stopped.", respond)
         self.assertIn("something went wrong on my end", respond)
 
@@ -134,7 +134,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(len(words), len(set(words)))
 
     def test_chat_instruction_rides_on_the_question(self):
-        agent = SRC[SRC.index("    def _run_model_agent"):SRC.index("    def _run_project_agent")]
+        agent = methods_text('_run_model_agent', source=SRC)
         self.assertIn('messages[-1]["content"] = f"{messages[-1][\'content\']}', agent)
         self.assertLessEqual(config.SPECIALIST_CHAT_MAX_WORDS, 40)
 

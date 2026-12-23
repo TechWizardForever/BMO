@@ -9,6 +9,7 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 import config
+from chat_source import chat_source  # noqa: E402
 
 
 class LoadSettingTests(unittest.TestCase):
@@ -16,7 +17,7 @@ class LoadSettingTests(unittest.TestCase):
         self.assertTrue(config.OLLAMA_USE_MMAP)
 
     def test_bmo_sends_it(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn('"use_mmap": bool(config.OLLAMA_USE_MMAP)', src)
         self.assertNotIn("min(self._effective_context(), 4096)", src)  # the classifier uses the brain's own
 

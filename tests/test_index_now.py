@@ -9,6 +9,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 import config
 from systems.projects import ProjectManager
+from chat_source import chat_source  # noqa: E402
 
 
 class IndexNowTests(unittest.TestCase):
@@ -36,7 +37,7 @@ class IndexNowTests(unittest.TestCase):
         self.assertIn("zebra quokka", str(self.pm.context_for_query("zebra quokka bracket")))
 
     def test_bmo_uses_it_after_his_own_writes(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertEqual(chat.count("index_project(now=True)"), 3)
         self.assertEqual(chat.count("index_project(force=True)"), 1)  # the "reindex project" command
 

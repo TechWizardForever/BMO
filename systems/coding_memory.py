@@ -10,6 +10,7 @@ import time
 from hardware import available_ram_gb
 from systems.adapters import desktop
 from systems.apps import process_ancestors, wait_for_windows_gone
+from systems.quiet_failures import noted
 
 GIB = 1024 ** 3
 # Never offered, by a word of the window's class ("xfce4-terminal.Xfce4-terminal" -> xfce4, terminal): the owner's
@@ -153,7 +154,7 @@ def close_app(app, adapter=None, *, sleep=time.sleep, clock=time.monotonic):
         adapter.close(window_id)
     if wait_for_windows_gone(adapter, windows, timeout=GENTLE_SECONDS, sleep=sleep, clock=clock):
         return False  # still open: perhaps a question about saving, the owner's to answer
-    psutil = _psutil()
+    _psutil()
     deadline = clock() + EXIT_SECONDS
     while True:
         family = _alive(family)
@@ -207,6 +208,7 @@ def make_room(required_gib, confirm, *, sleep=time.sleep, clock=time.monotonic):
     try:
         chosen = pick(closable_apps(adapter), short)
     except Exception:
+        noted("coding_memory.make_room")
         chosen = []
     if not chosen:
         return False, "", []
@@ -221,6 +223,7 @@ def make_room(required_gib, confirm, *, sleep=time.sleep, clock=time.monotonic):
             if not close_app(app, adapter):
                 break  # The app may be waiting for an answer to a save prompt.
         except Exception:  # the desktop stopped answering
+            noted("coding_memory.make_room")
             break
         closed.append(app[0])
         # Let the OS reclaim the app's memory before closing another.

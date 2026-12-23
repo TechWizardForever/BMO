@@ -9,6 +9,7 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems import media as m
+from chat_source import chat_source  # noqa: E402
 
 MOVIES = ["Spirited.Away.2001.1080p.BDRip.Dual.Audio.AAC5.1.10bits.x265-Rapta.mkv",
           "Howl's.Moving.Castle.2004.1080p.BDRip.Dual.Audio.AAC5.1.10bits.x265-Rapta.mkv",
@@ -114,7 +115,7 @@ class BareCommandTests(unittest.TestCase):
     def test_movie_commands_always_need_hey_bmo(self):
         # 2026-10-31: a movie's or game's own sound talks too, so nothing for them works without "Hey BMO"
         # (plain "pause" / "play" did from 2026-10-20). Only the library's scroll / pick / close do (nothing plays then).
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertNotIn("_bare_player_command", chat)
         self.assertFalse(hasattr(m, "bare_command"))
         self.assertIn("if gated_prompt is None and self._bare_library_command(prompt):", chat)
@@ -124,7 +125,7 @@ class BareCommandTests(unittest.TestCase):
         self.assertEqual(m.control_command("He be my pause."), ("Pause", 0.0))
 
     def test_checked_before_speech_without_hey_bmo_is_ignored(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertLess(chat.index("if gated_prompt is None and self._bare_library_command(prompt):"),
                         chat.index('logger.trace("Ignored speech without Hey Bemo prefix'))
 
@@ -188,7 +189,7 @@ class DuckerTests(unittest.TestCase):
                                          "hold_off": lambda s, seconds: calls.append(("hold", seconds))})()
             chat._movie_false_alarm()
             self.assertEqual(calls, [("hold", 120)] if held else ["restore"])
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertIn('"custom_verifier_models": {Path(config.WAKEWORD_MODEL_PATH).stem: str(verifier)}', chat)
         self.assertLess(chat.index("self._movie_false_alarm()"), chat.index('logger.trace("Ignored speech without'))
 
@@ -207,12 +208,12 @@ class DuckerTests(unittest.TestCase):
         self.assertEqual(frames, [1280] * 12)
 
     def test_after_a_bare_hey_bmo_the_movie_stays_down_for_the_command(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertIn("self._keep_movie_ducked = True", chat)
         self.assertIn("if ducker and keep and ducker.ducked:", chat)
 
     def test_wired_into_listening(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertIn("ducker.feed if ducker is not None else None", chat)
         self.assertIn("endpointer.on_audio = (lambda raw, rate, width: [feed(raw, rate, width) for feed in feeds]", chat)
         self.assertIn("self.on_audio(b\"\".join(step), rate, width)", (ROOT / "systems" / "vad_capture.py").read_text())
@@ -244,7 +245,7 @@ class PlayerTests(unittest.TestCase):
         self.assertFalse(nothing.control("Pause"))
 
     def test_wired_before_the_games(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertLess(chat.index("if self._handle_media_command(command):"),
                         chat.index("if self._handle_supervisor_command(command):"))
 

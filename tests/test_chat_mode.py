@@ -17,6 +17,7 @@ import config
 from systems import compaction
 from systems.chat import Chat
 from test_compaction import chat
+from chat_source import chat_source  # noqa: E402
 
 
 class ChatMode(unittest.TestCase):
@@ -161,7 +162,7 @@ class ChatMode(unittest.TestCase):
             self.assertEqual(Chat._project_name_from(answer), name, answer)
 
     def test_the_listening_loop_asks_before_listening(self):
-        loop = (ROOT / "systems" / "chat.py").read_text()
+        loop = chat_source()
         loop = loop[loop.index("self._tracer().finish()  # the last turn is over"):]
         self.assertLess(loop.index("if self._chat_mode_full() and self._idle_for_tidy_up():"), loop.index("prompt = self.listen(source"))
 

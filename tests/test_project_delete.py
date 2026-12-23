@@ -18,6 +18,7 @@ from systems import library as lib, projects as projects_module
 from systems.chat import Chat
 from systems.projects import ProjectManager
 from systems.render import FaceRenderer
+from chat_source import chat_source  # noqa: E402
 
 
 def make_manager(root):
@@ -295,7 +296,7 @@ class TheConfirmation(unittest.TestCase):
             return False, text
         gate.clipped_wake = clipped_wake
         chat.voice_gate = gate
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         no = source[source.index('extra_no={"keep it", "keep"'):]
         no = eval(no[len("extra_no="):no.index("})") + 1])  # the same words the real command passes
         approved = chat._confirm_by_voice("Delete the project Garden?", tag="PROJECT_DELETE", target="garden", extra_yes={"delete it", "yes delete it"}, extra_no=no)

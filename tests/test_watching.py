@@ -13,8 +13,9 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 import config
+from chat_source import chat_class, chat_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 METHODS = {"_handle_one_request", "_game_or_video_open", "_game_running", "_EMERGENCY_CALL", "_command_pieces", "_LEADING_NOISE", "_open_answer_followup", "managed_display_active", "_player", "_watching_command",
            "_music", "_music_playing",
            "_plain_words", "_WATCHING_COMMAND", "_is_good_night", "_REMINDER_LIKE", "_is_sleep_command", "_normalize_command_text",
@@ -27,7 +28,7 @@ class Log:
 
 
 def mini():
-    chat = next(n for n in ast.parse(SOURCE).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+    chat = chat_class(SOURCE)
     keep = [n for n in chat.body if (isinstance(n, ast.FunctionDef) and n.name in METHODS)
             or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in METHODS)]
     ns = {"config": config, "re": re, "time": time, "logger": Log(), "SupervisorError": RuntimeError}

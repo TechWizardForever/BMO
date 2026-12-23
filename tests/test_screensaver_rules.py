@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT))
 import config
 from systems import saver_guard as sg
 from systems.standby_saver import StandbySaver
+from chat_source import chat_source  # noqa: E402
 
 
 class FakeDesktop:
@@ -205,7 +206,7 @@ class ScreenModeTests(unittest.TestCase):
 
     def test_awake_and_standby_both_give_the_savers_the_screen(self):
         self.assertIn("display=XrandrBackend()", (ROOT / "systems" / "standby_saver.py").read_text())
-        self.assertIn("display=XrandrBackend(),", (ROOT / "systems" / "chat.py").read_text())
+        self.assertIn("display=XrandrBackend(),", chat_source())
 
 
 class AwakeIdleTests(unittest.TestCase):

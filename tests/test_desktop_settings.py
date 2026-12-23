@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 import config
 from systems import desktop_settings
 from systems.desktop_settings import GnomeSettings, RevertJournal, XfceSettings, parse_setting, step
+from chat_source import chat_class, chat_source  # noqa: E402
 
 
 class FakeXfconf:
@@ -100,8 +101,8 @@ class BackendTests(unittest.TestCase):
 class SessionTests(unittest.TestCase):
     def setUp(self):
         from voice_commands import VoiceSessionGate
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         keep = {"_handle_desktop_setting", "_desktop_settings", "_describe_setting", "_setting_target", "_say_local",
                 "_normalize_command_text", "_recover_desktop_setting", "_SETTING_KEEP", "_SETTING_CANCEL"}
         body = [n for n in chat.body if (isinstance(n, ast.FunctionDef) and n.name in keep)

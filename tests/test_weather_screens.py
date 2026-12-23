@@ -14,12 +14,12 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 import pygame
-import config
 import visual_smoke_test as smoke
 from systems import library as lib, radar, weather as wx, weather_screen
 from systems.chat import Chat
 from systems.grounding import live_data_topic
 from systems.render import FaceRenderer
+from chat_source import chat_source  # noqa: E402
 
 MONDAY = "2026-11-02"
 DATES = [f"2026-11-{day:02d}" for day in range(2, 18)]  # 16 days, starting on a Monday
@@ -467,7 +467,7 @@ class ChatTests(unittest.TestCase):
         self.assertFalse(self.chat.library_view.active)
 
     def test_wired_in(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn('self._show_weather(command)', src)
         render = (ROOT / "systems" / "render.py").read_text()
         self.assertIn("weather_screen.render(self, status[\"library\"], now)", render)
@@ -496,7 +496,7 @@ class FailedRequestTests(unittest.TestCase):
         chat._say_local.assert_not_called()
 
     def test_the_voice_loop_uses_it(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn("self._handle_request_safely(request)", source)
         self.assertEqual(source.count("self._handle_one_request(request)"), 1)  # only inside the guard
 

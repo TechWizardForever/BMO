@@ -10,6 +10,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 import config
 from systems.projects import ProjectManager
+from chat_source import chat_source  # noqa: E402
 
 
 def branch(chat, start_marker):
@@ -17,7 +18,7 @@ def branch(chat, start_marker):
     import ast
     import re
     import textwrap
-    source = (ROOT / "systems" / "chat.py").read_text()
+    source = chat_source()
     start = source.index(start_marker)
     end = source.index("            return True", start) + len("            return True")
     body = textwrap.dedent(source[start:end])

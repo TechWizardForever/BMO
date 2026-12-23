@@ -29,10 +29,12 @@ from systems.computer import ComputerController
 from systems.games import GameError, GameLibrary, discover_removable_drives
 from systems.projects import ProjectManager
 from voice_commands import COMMAND_CATALOG_VERSION, VOICE_COMMANDS
+from systems.quiet_failures import noted
 
 try:
     import ollama
 except Exception:  # lets the non-model parts/self-test run without Ollama
+    noted("supervisor.<module>")
     ollama = None
 
 
@@ -40,14 +42,8 @@ LOG = logging.getLogger("bemo-supervisor")
 
 
 def _atomic_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, path)
+    from systems import safe_files
+    safe_files.write_text(path, json.dumps(data, indent=2, sort_keys=True), mode=0o600)  # only the owner reads it
 
 
 def _normalize_name(text: str) -> str:
@@ -385,6 +381,7 @@ class SupervisorService:
                     try:
                         handle.close()
                     except Exception:
+                        noted("supervisor._cleanup_dead_apps")
                         pass
 
     def _state(self) -> dict:
@@ -716,6 +713,7 @@ class SupervisorService:
                 try:
                     handle.close()
                 except Exception:
+                    noted("supervisor._close_managed_process")
                     pass
         self.last_error = ""
         self._save_state()
@@ -1105,6 +1103,7 @@ def _available_gb() -> float:
         import psutil
         return psutil.virtual_memory().available / 1024 ** 3
     except Exception:
+        noted("supervisor._available_gb")
         return 99.0
 
 
@@ -1175,6 +1174,7 @@ def _hand_over_to_running_supervisor(*, standby: bool, socket_path=None, wait=ti
         if not client.available():
             return False
     except Exception:
+        noted("supervisor._hand_over_to_running_supervisor")
         return False
     if standby:
         # Waiting, not exiting: systemd restarts an exited service every 3 s, forever (review
@@ -1187,6 +1187,7 @@ def _hand_over_to_running_supervisor(*, standby: bool, socket_path=None, wait=ti
                 if not client.available():
                     break
             except Exception:
+                noted("supervisor._hand_over_to_running_supervisor")
                 break
         LOG.info("The other Supervisor stopped; starting standby.")
         return False
@@ -1315,6 +1316,8 @@ def run_supervised(command: list[str], *, standby: bool = False) -> int:
         # Timers and reminders go off awake or asleep (2026-10-24).
         from systems.reminders import ReminderKeeper
         service.reminders = ReminderKeeper(config.REMINDERS_PATH)
+        from systems.timer_chime import Chime
+        service.reminders.chime = Chime(Path(config.REMINDERS_PATH).parent)  # a done timer's or an alarm's ring, its sound kept beside
         service.reminders.start()
     except Exception:
         LOG.exception("Could not start timers and reminders")

@@ -54,5 +54,58 @@ class VoiceThreadTests(unittest.TestCase):
         self.assertIn("quiet_session(self.voice, path, config.PIPER_THREADS)", src)
 
 
+class VoiceBuiltOnce(unittest.TestCase):
+    """2026-12-22: the model was loaded twice at every wake, once by PiperVoice.load and again for the quiet threads
+    (1.8 s each); now only the quiet session is built, and the library's own load is the fallback."""
+
+    def engine(self, *, without_session=None, quiet=None):
+        import tempfile
+        from systems import piper_streaming
+        folder = Path(tempfile.mkdtemp())
+        model = folder / "voice.onnx"
+        model.write_bytes(b"")
+        (folder / "voice.onnx.json").write_text("{}")
+        loads = []
+
+        def library_load(path, use_cuda=False):
+            loads.append(path)
+            return types.SimpleNamespace(session="default", config=types.SimpleNamespace(sample_rate=22050))
+        bare = types.SimpleNamespace(session=None, config=types.SimpleNamespace(sample_rate=22050))
+        with mock.patch("piper.PiperVoice.load", side_effect=library_load), \
+                mock.patch.object(piper_streaming, "voice_without_session", without_session or (lambda p, c: bare)), \
+                mock.patch.object(piper_streaming, "quiet_session",
+                                  quiet or (lambda voice, path, threads: setattr(voice, "session", "quiet"))):
+            made = piper_streaming.PiperSpeechEngine(model)
+        return made, loads
+
+    def test_only_the_quiet_session_is_built(self):
+        made, loads = self.engine()
+        self.assertEqual((made.voice.session, loads), ("quiet", []))
+
+    def test_the_library_load_when_the_quiet_threads_fail(self):
+        made, loads = self.engine(quiet=lambda voice, path, threads: None)
+        self.assertEqual((made.voice.session, len(loads)), ("default", 1))
+
+    def test_the_library_load_when_the_voice_cannot_be_made_without_it(self):
+        def broken(path, config_path):
+            raise RuntimeError("a newer piper")
+        made, loads = self.engine(without_session=broken)
+        self.assertEqual((made.voice.session, len(loads)), ("quiet", 1))
+
+    def test_the_voice_sounds_the_same(self):
+        model = Path.home() / ".bemo" / "voice" / "piper" / "en_US-bemo-best-v3.onnx"
+        if not model.is_file():
+            raise unittest.SkipTest("BMO's voice isn't on this computer")
+        from piper import PiperVoice, SynthesisConfig
+        from systems.piper_streaming import PiperSpeechEngine, quiet_session
+        steady = SynthesisConfig(noise_scale=0.0, noise_w_scale=0.0)  # no randomness, so the same model sounds the same
+        old = PiperVoice.load(str(model), use_cuda=False)
+        quiet_session(old, model, config.PIPER_THREADS)
+        new = PiperSpeechEngine(model).voice
+        for line in ("Hello! I'm BMO, and I'm loaded and ready.", "There's no movie or show on."):
+            self.assertEqual(b"".join(c.audio_int16_bytes for c in new.synthesize(line, syn_config=steady)),
+                             b"".join(c.audio_int16_bytes for c in old.synthesize(line, syn_config=steady)), line)
+
+
 if __name__ == "__main__":
     unittest.main()

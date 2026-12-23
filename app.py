@@ -1,5 +1,6 @@
 import os
 import time
+from systems.quiet_failures import noted
 
 # SDL keeps the PC "awake" by resetting X's idle timer when the window opens and every 30 s after, so with
 # BMO awake the 4-minute screensaver could never start (seen on the CRT, 2026-10-22). BMO runs his own saver.
@@ -143,6 +144,7 @@ class App:
             from systems.brightness import Brightness
             Brightness(config.SCREEN_BRIGHTNESS_PATH).restore()  # a dimmed screen stays dimmed (2026-12-22)
         except Exception:
+            noted("app.on_init")
             pass
         pygame.init()
         self._apply_display_state(force=True)

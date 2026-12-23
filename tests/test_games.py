@@ -1,7 +1,6 @@
 """GameCube games by voice (2026-10-20: five No-Intro .rvz games), with an empty fake library folder."""
 import os
 from pathlib import Path
-import re
 import shutil
 import sys
 import tempfile
@@ -11,6 +10,7 @@ from unittest import mock
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems import games as g
+from chat_source import chat_source  # noqa: E402
 
 FILES = ["Legend of Zelda, The - Collector's Edition (USA).rvz",
          "Legend of Zelda, The - Ocarina of Time & Master Quest (USA).rvz",
@@ -67,7 +67,7 @@ class WiringTests(unittest.TestCase):
                      "post the game", "clothes the game", "closed the game"):  # misheard over Melee
             self.assertTrue(close_game(said), said)
         self.assertFalse(close_game("close the movie"))
-        self.assertIn("media_phrases.close_game(command)", (ROOT / "systems" / "chat.py").read_text())
+        self.assertIn("media_phrases.close_game(command)", chat_source())
 
     def test_flatpak_dolphin_may_write_its_save_folder(self):
         # The Flatpak sees home read-only, so saves in ~/.bemo/games/dolphin-user were lost without this.

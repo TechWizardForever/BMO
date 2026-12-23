@@ -190,6 +190,12 @@ _ACTION_CLAIM = re.compile(
 # Live 2026-11-01: "USB ejected." with nothing behind it. Eject is BMO's own command, which speaks for itself.
 _EJECT_CLAIM = re.compile(r"\b(?:usb|stick|thumb ?drive|flash ?drive|drive)\b[^.!?]{0,30}\b(?:ejected|unmounted|safe to (?:remove|"
                           r"unplug|pull))\b|\b(?:ejected|unmounted)\b[^.!?]{0,20}\b(?:usb|stick|drive)\b", re.I)
+# The screen or the sound changed, said by a brain, which can't change either (live check 2026-12-22: "Dimm the screen."
+# went to Main, which said "Screen dimmed." and nothing changed).
+_SCREEN_CLAIM = re.compile(r"\b(?:screen|display|brightness|volume)\b[^.!?]{0,30}\b(?:dimmed|brightened|turned (?:up|down)|"
+                           r"lowered|raised|is (?:now )?(?:dimmer|brighter|louder|quieter))\b|"
+                           r"^(?:done[.!,]?\s*|okay[.!,]?\s*)?(?:i(?:'ve| have)? )?(?:just )?(?:dimmed|brightened) (?:the |your )?"
+                           r"(?:screen|display)\b", re.IGNORECASE)
 _PLAY_CLAIM = re.compile(r"^(?i:(?:okay|ok|sure|done)[.!,]?\s*)?(?i:now\s+)?(?i:playing|launching|starting|opening|loading)\s+"
                          r"(?:[A-Z0-9]|(?i:(?:the|your|that|this)\s+)?(?i:movie|show|film|video|episode|game|song)\b)")
 
@@ -336,7 +342,7 @@ def fabricated_live_claim(text: str) -> str | None:
             return "untimed"
         if _TIMER_CHANGE_CLAIM.search(sentence):
             return "unchanged_timer"
-        if _EJECT_CLAIM.search(sentence):
+        if _EJECT_CLAIM.search(sentence) or _SCREEN_CLAIM.search(sentence):
             return "undone"
         if len(sentence.split()) <= 10 and (_ACTION_CLAIM.search(sentence.strip()) or _PLAY_CLAIM.search(sentence.strip())):
             return "undone"

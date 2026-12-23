@@ -13,13 +13,14 @@ sys.path.insert(0, str(ROOT))
 import config
 from systems.voice_intents import canonical, looks_like_switch, split_requests
 from voice_commands import VoiceSessionGate
+from chat_source import chat_class, chat_source, methods_text  # noqa: E402
 
 FIXTURES = ROOT / "tests" / "fixtures" / "voice"
 
 
 def chat_parts():
-    src = (ROOT / "systems" / "chat.py").read_text()
-    chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+    src = chat_source()
+    chat = chat_class(src)
     keep = [n for n in chat.body if isinstance(n, ast.FunctionDef)
             and n.name in ("_extract_switch_target", "_match_profile_name", "_normalize_command_text")
             or isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_SAVED_FILE_QUESTION"]
@@ -73,7 +74,7 @@ class RealSentenceTests(unittest.TestCase):
 
 class AlreadyThereTests(unittest.TestCase):
     def test_asking_for_the_current_brain_gets_an_answer(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         body = src[src.index("        target_phrase = self._extract_switch_target(command)"):][:1500]
         self.assertIn("if profile_name == self.active_profile_name:", body)
         self.assertIn('response = f"I\'m already using {self._profile_spoken_name(profile_name)}."', body)
@@ -84,8 +85,8 @@ class SecondTryTests(unittest.TestCase):
     """V3: BMO's own commands get a second try with the cleaned wording, only if the first failed."""
 
     def handler(self, accepts):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         keep = [n for n in chat.body if isinstance(n, ast.FunctionDef)
                 and n.name in ("_handle_local_command", "_is_sleep_command", "_normalize_command_text")]
         ns = {"re": re, "logger": types.SimpleNamespace(info=lambda *a, **k: None)}
@@ -139,8 +140,8 @@ class SecondTryTests(unittest.TestCase):
 
 class AnswerTests(unittest.TestCase):
     def test_answers_are_tidied_and_switches_take_everyday_yeses(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        body = src[src.index("    def _confirm_by_voice"):src.index("    def _switch_profile")]
+        src = chat_source()
+        body = methods_text('_confirm_by_voice', source=src)
         self.assertIn("tidy = re.sub(r\"^(?:(?:oh|ah|um|uh|well|okay|ok)\\s+)+\", \"\", answer)", body)
         self.assertIn('if tag == "MODEL_APPROVAL" and answer in {"yeah", "yep", "yup", "sure", "okay", "ok", "go ahead",',
                       body)
@@ -178,7 +179,7 @@ class SplitTests(unittest.TestCase):
                                  "What's the weather like in Springfeld, Oregon?"])
 
     def test_the_main_loop_handles_each_part(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn("requests = split_requests(gated_prompt)", src)
         self.assertIn("self._handle_one_request(request)", src)
 
@@ -199,7 +200,7 @@ class AnswerFollowupTests(unittest.TestCase):
         self.assertEqual(gate.apply("Hey BMO, where am I?", now=121.0), "where am I?")
 
     def test_the_main_loop_opens_it_after_answering_and_limits_words(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         loop = src[src.index("requests = split_requests(gated_prompt)"):][:1100]  # the music hold sits in it too (2026-11-15)
         self.assertIn("self._open_answer_followup()", loop)
         self.assertIn("len(gated_prompt.split()) > int(config.VOICE_FOLLOWUP_MAX_WORDS)", src)

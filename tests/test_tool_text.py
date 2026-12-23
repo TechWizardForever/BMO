@@ -8,6 +8,7 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems.tool_text import recover_tool_calls
+from chat_source import chat_class, chat_source  # noqa: E402
 
 # What Coding actually answered on 2026-10-19 (content shortened).
 LIVE = ("I'll create a complete Snake game in Python using Pygame. Let me implement this step by step.\n\n"
@@ -37,8 +38,8 @@ class RecoverTests(unittest.TestCase):
         self.assertEqual(calls[0]["function"]["arguments"], {"query": "snake"})
 
     def test_the_agent_loop_uses_it(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         loop = next(n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name == "_run_model_agent")
         self.assertIn("recover_tool_calls", ast.get_source_segment(src, loop))
 

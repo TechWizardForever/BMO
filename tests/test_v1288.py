@@ -22,10 +22,11 @@ from systems.grounding import fabricated_live_claim, live_data_topic
 from systems.context_policy import coding_work_request, tool_names_for_request
 from systems.turn_speech import speakable_units
 from systems.computer import ComputerController
+from chat_source import chat_class, chat_source, methods_text  # noqa: E402
 
 # Excerpts of the v1.28.7 terminal log (2026-10-18); the full log isn't published.
 LOG = (ROOT / "tests" / "fixtures" / "v1287_log_excerpts.txt").read_text()
-_SRC = (ROOT / "systems" / "chat.py").read_text()
+_SRC = chat_source()
 # The exact 1.95 s capture Whisper turned into 140 words (10:20:30).
 GARBAGE = re.search(r"stt=1\.77s total=3\.72s candidate='([^']*)'", LOG).group(1)
 GARBAGE_SECONDS = 1.95
@@ -142,7 +143,7 @@ class OutputAndGroundingTests(unittest.TestCase):
 
     def test_pending_action_is_announced_by_bemo_not_the_model(self):
         # Live test: Coding read "Do not claim the action happened yet" aloud.
-        body = _SRC[_SRC.index("    def _run_model_agent"):_SRC.index("    def _run_project_agent")]
+        body = methods_text('_run_model_agent', source=_SRC)
         self.assertIn("I need your OK first", body)
 
     def test_prompts_know_the_real_home_folder(self):
@@ -214,7 +215,7 @@ class AutotuneTests(unittest.TestCase):
 
 
 # --- Approval and pinning, using the real Chat methods ----------------------
-_CHAT = next(n for n in ast.parse(_SRC).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+_CHAT = chat_class(_SRC)
 _NAMES = {"_profile_spoken_name", "_confirm_specialist_switch", "_confirm_by_voice", "_switch_profile",
           "_return_to_main_after_specialist", "_normalize_command_text", "_stop_background_warmup"}
 _MINI = ast.ClassDef(name="ChatMini", bases=[], keywords=[], decorator_list=[],

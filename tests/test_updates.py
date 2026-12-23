@@ -3,7 +3,6 @@
 Real git and real SSH signing keys in a temporary folder: a 'public' repository, an installed copy, and
 tags signed with the release key, another key, or none. Nothing leaves the folder; pip is never run.
 """
-import json
 import os
 from pathlib import Path
 import shutil
@@ -17,6 +16,7 @@ import unittest.mock
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems import updates as up
+from chat_source import chat_source, method_source  # noqa: E402
 
 GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@x", GIT_COMMITTER_NAME="t",
                GIT_COMMITTER_EMAIL="t@x", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
@@ -375,11 +375,11 @@ class WordsTests(unittest.TestCase):
             self.assertFalse(up.is_update_request(text), text)
 
     def test_wiring(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertIn("if self._handle_update_command(command):", chat)
         self.assertIn('tag="UPDATE"', chat)  # installing needs "Hey BMO, yes"
         self.assertIn("self._announce_update_result()", chat)
-        run = chat[chat.index("    def run(self):"):]
+        run = method_source('run', source=chat)
         self.assertLess(run.index("self._update_started()"), run.index("self._first_boot()"))
         sup = (ROOT / "supervisor.py").read_text()
         self.assertIn("if _update_rolled_back():", sup)  # after a crash

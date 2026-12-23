@@ -12,6 +12,7 @@ os.environ.setdefault("BEMO_DATA_DIR", tempfile.mkdtemp(prefix="bemo-test-"))
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems.turn_speech import ends_in_sentence
+from chat_source import chat_source, method_source  # noqa: E402
 
 
 class EmojiEndings(unittest.TestCase):
@@ -36,7 +37,7 @@ class NoEmoji(unittest.TestCase):
         self.assertEqual(strip_emoji("It is 72 °F © 2026 → ok"), "It is 72 °F © 2026 → ok")  # signs stay
 
     def test_every_brain_and_not_code(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn('if piece and "".join(content_parts).count("```") % 2 == 0:\n                    piece = strip_emoji(piece)',
                       src)
 
@@ -77,8 +78,8 @@ class ToolsStayOffered(unittest.TestCase):
     and went between turns; the tools a brain has had stay offered in chat mode too (2026-12-15)."""
 
     def test_in_every_mode(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        block = src[src.index("def _tool_schemas_for_active_profile"):][:9000]
+        src = chat_source()
+        block = method_source('_tool_schemas_for_active_profile', source=src)[:9000]
         self.assertIn('where = self.project_manager.active_slug if self._project_mode() else "chat mode"', block)
         self.assertIn("allowed = allowed | offered", block)
         self.assertNotIn("        if self._project_mode():\n            # In a project the tools", block)
@@ -104,7 +105,7 @@ class GoingToSleep(unittest.TestCase):
             self.assertFalse(self.asleep(said), said)
 
     def test_wired_in(self):
-        self.assertIn("if self._is_sleep_command(normalized):", (ROOT / "systems" / "chat.py").read_text())
+        self.assertIn("if self._is_sleep_command(normalized):", chat_source())
 
 
 if __name__ == "__main__":

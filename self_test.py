@@ -195,7 +195,8 @@ def main():
     assert config.VOICE_STARTUP_READY_ANNOUNCEMENT == "Hi friend I am all ready to talk to! All done loading"
     assert config.TTS_PCM_QUEUE_CHUNKS >= 2
     assert config.TTS_PCM_FRAMES_PER_BUFFER >= 256
-    chat_source = Path("systems/chat.py").read_text(encoding="utf-8")
+    # chat.py and the parts its Chat is made of (2026-12-22), as one text
+    chat_source = "\n".join(p.read_text(encoding="utf-8") for p in [Path("systems/chat.py"), *sorted(Path("systems/chat_parts").glob("*.py"))])
     assert '"stream": True' in chat_source
     assert "class _StreamingSpeechPipeline" in chat_source
     assert "bemo-stream-tts" in chat_source and "bemo-stream-audio" in chat_source
@@ -876,7 +877,7 @@ def main():
         assert "5/8 in" not in pm.current_facts_text()
 
         task_ledger = TaskLedger(root / "tasks")
-        task = task_ledger.begin_task(
+        task_ledger.begin_task(
             "Analyze the mechanism then update code.",
             project_slug=pm.active_slug,
             current_role="ENGINEERING",
@@ -1160,7 +1161,8 @@ def main():
         assert 1 <= int(config.MODEL_SWITCH_RETRO_PROGRESS_LIT_BLOCKS) < int(config.MODEL_SWITCH_RETRO_PROGRESS_BLOCKS)
         assert float(config.MODEL_SWITCH_RETRO_PROGRESS_STEP_SECONDS) > 0
         renderer_source = (Path(__file__).resolve().parent / "systems" / "render.py").read_text(encoding="utf-8")
-        chat_source = (Path(__file__).resolve().parent / "systems" / "chat.py").read_text(encoding="utf-8")
+        here = Path(__file__).resolve().parent / "systems"
+        chat_source = "\n".join(p.read_text(encoding="utf-8") for p in [here / "chat.py", *sorted((here / "chat_parts").glob("*.py"))])
         assert "_render_screensaver" in renderer_source
         assert "_render_idle_backend" in renderer_source
         assert "windows_screensaver" in chat_source

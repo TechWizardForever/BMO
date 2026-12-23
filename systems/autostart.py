@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from systems import safe_files
 
 
 class AutostartManager:
@@ -94,8 +95,8 @@ class AutostartManager:
             return {"ok": False, "reason": "systemd-user-unavailable"}
         self.user_unit_dir.mkdir(parents=True, exist_ok=True)
         self.xdg_autostart_dir.mkdir(parents=True, exist_ok=True)
-        self.unit_path.write_text(self.render_unit(), encoding="utf-8")
-        self.desktop_path.write_text(self.render_desktop_entry(), encoding="utf-8")
+        safe_files.write_text(self.unit_path, self.render_unit())  # a cut-off unit could stop BMO starting at boot
+        safe_files.write_text(self.desktop_path, self.render_desktop_entry())
         result = subprocess.run(
             ["systemctl", "--user", "daemon-reload"],
             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,

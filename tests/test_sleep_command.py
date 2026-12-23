@@ -9,12 +9,13 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 import config
+from chat_source import chat_class, chat_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 
 
 def mini(names):
-    chat = next(n for n in ast.parse(SOURCE).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+    chat = chat_class(SOURCE)
     keep = [n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name in names]
     ns = {"config": config, "re": re, "logger": type("L", (), {"info": staticmethod(lambda *a, **k: None)})}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(

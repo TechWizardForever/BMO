@@ -9,6 +9,7 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems.host import capabilities, detect_host, printed_report, spoken_report
+from chat_source import chat_class, chat_source  # noqa: E402
 
 MINT = 'NAME="Linux Mint"\nPRETTY_NAME="Linux Mint 22.3"\nID=linuxmint\nID_LIKE="ubuntu debian"\n'
 UBUNTU = 'PRETTY_NAME="Ubuntu 24.04.1 LTS"\nID=ubuntu\nID_LIKE=debian\n'
@@ -96,8 +97,8 @@ class CapabilityTests(unittest.TestCase):
 
 class QuestionTests(unittest.TestCase):
     def test_which_questions_get_the_report(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         node = next(n for n in chat.body if isinstance(n, ast.Assign) and n.targets[0].id == "_CAPABILITY_QUESTION")
         ns = {"re": re}
         exec(compile(ast.fix_missing_locations(ast.Module(

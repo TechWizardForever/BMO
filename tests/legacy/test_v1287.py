@@ -8,7 +8,7 @@ import threading
 import time
 import types
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 ROOT = Path(os.environ.get('BEMO_TEST_CODE_ROOT', Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT))
@@ -18,9 +18,11 @@ from systems.turn_speech import complete_sentences, ends_in_sentence, completed_
 from systems.grounding import HONEST_REPLIES, fabricated_live_claim, unbacked_claim
 from systems.stt_guard import output_is_looping, ThinkingWatch
 
-SRC = (ROOT/'systems/chat.py').read_text()
+sys.path.insert(0, str(ROOT / 'tests'))  # the helpers that read chat.py and its parts as one
+from chat_source import chat_class, chat_source as chat_text  # noqa: E402
+SRC = chat_text()
 tree = ast.parse(SRC)
-chat = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Chat')
+chat = chat_class(SRC)
 NAMES = {
     '_main_response_token_budget', '_microphone_stream',
     '_suspend_microphone_capture', '_resume_microphone_capture', 'listen',
@@ -127,7 +129,8 @@ class TestTurns(unittest.TestCase):
         return obj
 
     def test_version_and_main_prompt(self):
-        self.assertRegex(config.APP_VERSION, r'v1\.(?:28|29|30|31|32|33|34|35|36|37|38|39|40|41)\.\d')
+        version = tuple(int(n) for n in re.search(r"v(\d+)\.(\d+)\.(\d+)", config.APP_VERSION).groups())
+        self.assertGreaterEqual(version, (1, 28, 7))  # this version or later (a "v1." pattern fails at 2.0)
         prompt=config.MODEL_PROFILES['normal']['system_prompt']
         # v1.28.8 adds the shared grounding rule (no camera/GPS/weather/sensors).
         self.assertLess(len(prompt),2400)  # 2026-12-14: + speakers; v1.28.42: + detected capability line (~200 chars)

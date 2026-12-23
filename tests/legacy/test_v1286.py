@@ -1,6 +1,7 @@
 import ast
 import os
 from pathlib import Path
+import re
 import sys
 import unittest
 
@@ -11,11 +12,13 @@ import config
 from voice_commands import VoiceSessionGate
 from systems.stt_guard import is_runaway_repetition
 
-CHAT_TEXT = (BASE/'systems/chat.py').read_text(encoding='utf-8')
+sys.path.insert(0, str(BASE / 'tests'))  # the helpers that read chat.py and its parts as one
+from chat_source import chat_class, chat_source as chat_text  # noqa: E402
+CHAT_TEXT = chat_text()
 
 # Extract two production helpers into a tiny harness without constructing Chat.
 tree = ast.parse(CHAT_TEXT)
-chat_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Chat')
+chat_cls = chat_class(CHAT_TEXT)
 method_names = {'_main_response_token_budget', '_pop_speech_chunks'}
 methods = [n for n in chat_cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in method_names]
 mini = ast.ClassDef(name='MiniChat', bases=[], keywords=[], body=methods, decorator_list=[])
@@ -26,7 +29,8 @@ MiniChat = ns['MiniChat']
 
 class V1286Tests(unittest.TestCase):
     def test_version(self):
-        self.assertRegex(config.APP_VERSION, r'v1\.(?:28|29|30|31|32|33|34|35|36|37|38|39|40|41)\.\d')
+        version = tuple(int(n) for n in re.search(r"v(\d+)\.(\d+)\.(\d+)", config.APP_VERSION).groups())
+        self.assertGreaterEqual(version, (1, 28, 6))  # this version or later (a "v1." pattern fails at 2.0)
 
     def test_main_identity_and_model_awareness_are_compact(self):
         prompt = config.MODEL_PROFILES['normal']['system_prompt']

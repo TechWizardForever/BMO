@@ -29,6 +29,7 @@ import urllib.request
 from zoneinfo import ZoneInfo
 
 from systems.sound_alikes import put_right
+from systems.quiet_failures import noted
 
 ALERTS_URL = "https://api.weather.gov/alerts/active"
 USER_AGENT = "BMO-voice-assistant (github.com/TechWizardForever/BMO)"  # they ask every program to name itself
@@ -143,6 +144,7 @@ def _zone(place):
     try:
         return ZoneInfo(place.timezone)
     except Exception:
+        noted("weather_alerts._zone")
         return None  # "auto": this computer's own
 
 

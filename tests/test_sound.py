@@ -3,7 +3,6 @@ import ast
 import json
 import os
 from pathlib import Path
-import re
 import sys
 import types
 import unittest
@@ -11,8 +10,8 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 import config
-from systems import sound
 from systems.sound import PactlSound, needs_ok, parse_sound_command, plan_change
+from chat_source import chat_class, chat_source  # noqa: E402
 
 HDMI = "alsa_output.pci-0000_05_00.1.hdmi-stereo"
 SCARLETT = "alsa_output.usb-Focusrite_Scarlett_Solo_USB_Y73XNDD1CDBC29-00.analog-stereo"
@@ -113,8 +112,8 @@ class BackendTests(unittest.TestCase):
 
 class HandlerTests(unittest.TestCase):
     def setUp(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         body = [n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name in {"_handle_sound_command", "_say_local"}]
         ns = {"config": config, "logger": types.SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
               "State": types.SimpleNamespace(RESPONDING="r"), "host_sound": lambda: None,

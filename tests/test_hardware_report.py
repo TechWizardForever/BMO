@@ -14,6 +14,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 import config
 from systems import hardware_report as hr
+from chat_source import chat_class, chat_source  # noqa: E402
 
 GIB = 1024 ** 3
 
@@ -102,8 +103,8 @@ class PromptTests(unittest.TestCase):
             self.assertIn("weather", config.CAPABILITY_FACTS)
 
     def test_hardware_questions(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         node = next(n for n in chat.body if isinstance(n, ast.Assign) and n.targets[0].id == "_HARDWARE_QUESTION")
         ns = {"re": re}
         exec(compile(ast.fix_missing_locations(ast.Module(

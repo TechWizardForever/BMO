@@ -19,13 +19,8 @@ def _sha256(path: Path) -> str:
 
 
 def _atomic_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    from systems import safe_files
+    safe_files.write_text(path, text, errors="surrogateescape")
 
 
 class FullBackupManager:

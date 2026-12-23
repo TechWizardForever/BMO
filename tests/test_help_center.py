@@ -13,10 +13,10 @@ os.chdir(ROOT)
 import pygame
 import visual_smoke_test as smoke
 import voice_commands
-from systems import help_center as hc, help_screen, library, reminders, sky, weather_alerts, weather_screen
+from systems import help_center as hc, help_screen, library, weather_screen
 from systems.chat import Chat
-from systems.grounding import live_data_topic
 from systems.render import FaceRenderer
+from chat_source import chat_source, method_source  # noqa: E402
 
 HOME_PHRASES = ("help", "Help.", "Hey BMO, help", "help me", "i need help", "help center", "help centre", "the help menu", "show help",
                 "open the help center", "show me the commands", "list commands", "list voice commands", "voice commands", "Voice comments.",
@@ -119,8 +119,8 @@ class NoOtherCommandClaimsThem(unittest.TestCase):
 
     def test_help_comes_first_where_it_has_to(self):
         """A phrase another command also claims needs the help center checked before that command."""
-        source = (ROOT / "systems" / "chat.py").read_text()
-        body = source[source.index("def _handle_local_command_once"):]
+        source = chat_source()
+        body = method_source('_handle_local_command_once', source=source)
         self.assertLess(body.index("self._handle_help(command)"), body.index("self._handle_reminder_command(command)"))
         self.assertLess(body.index("self._handle_help(command)"), body.index("self._handle_sky_command(command)"))
         self.assertLess(body.index("self._handle_help(command)"), body.index("live_data_topic(command)"))
@@ -303,7 +303,7 @@ class UsingIt(unittest.TestCase):
         chat.managed_display_active.return_value = True
         self.assertFalse(chat._handle_help("help"))
         self.assertFalse(chat.library_view.active)
-        self.assertIn('"what commands do you know", "what can i say", "help"', (ROOT / "systems" / "chat.py").read_text())
+        self.assertIn('"what commands do you know", "what can i say", "help"', chat_source())
 
     def test_other_sentences_pass_through(self):
         chat = self.chat()

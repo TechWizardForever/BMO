@@ -10,8 +10,9 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 from systems import media
 from systems.chat import Chat
+from chat_source import chat_source, method_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 
 
 class MisheardDuringAMovie(unittest.TestCase):
@@ -27,7 +28,7 @@ class MisheardDuringAMovie(unittest.TestCase):
             self.assertIsNone(media.sounds_like_control(said), said)
 
     def test_tried_before_the_refusal_and_only_with_a_video_on(self):
-        branch = SOURCE[SOURCE.index("    def _handle_one_request(self, request):"):]
+        branch = method_source('_handle_one_request', source=SOURCE)
         branch = branch[:branch.index("        if self._handle_local_command(request):\n            return")]
         self.assertLess(branch.index("for piece in reversed(self._command_pieces(request)):"),
                         branch.index("meant = media.sounds_like_control(piece)"))

@@ -14,6 +14,7 @@ import time
 import unicodedata
 
 import pygame
+from systems.quiet_failures import noted
 
 
 class Typed(str):
@@ -174,6 +175,7 @@ class TypingBox:
             try:
                 whole = str(self.suggester(self.text, list(self._history)) or "")
             except Exception:
+                noted("typing_box.suggestion")
                 whole = ""
             self._suggested = (key, whole[len(self.text):] if whole.lower().startswith(self.text.lower()) else "")
         return self._suggested[1]
@@ -209,6 +211,7 @@ class TypingBox:
         try:
             return self._paste() if self._paste is not None else ""
         except Exception:
+            noted("typing_box._clipboard")
             return ""
 
     def _send_text(self):

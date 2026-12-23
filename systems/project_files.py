@@ -20,6 +20,7 @@ import threading
 import uuid
 
 from systems.sort_downloads import PARTIAL_TYPES
+from systems.quiet_failures import noted
 
 FOLDERS = {"downloads": "Downloads", "download": "Downloads", "download folder": "Downloads",
            "downloads folder": "Downloads", "desktop": "Desktop", "documents": "Documents", "document": "Documents",
@@ -277,6 +278,7 @@ def _attached_words(path: Path, limit: int, cache_root: Path | None = None) -> s
                 return read[:limit]
             return "\n".join(text for text in texts if text)[:limit]
         except Exception:  # pypdf missing, or a broken or locked PDF: told it isn't text
+            noted("project_files._attached_words")
             return ""
     try:
         with path.open(encoding="utf-8") as handle:
@@ -294,6 +296,7 @@ def _has_pictures(page) -> bool:
     try:
         return bool(page.images)
     except Exception:
+        noted("project_files._has_pictures")
         return False
 
 
@@ -313,11 +316,10 @@ def _pages_read(pages, texts: list[str], scanned: list[int]) -> str:
 def _scanned_words(pages) -> str:
     """A scanned PDF's words, read off its page pictures by Tesseract (part of BMO's install), each turned the right
     way up first. Live 2026-12-12: a shipping label PDF was only a picture, upside down."""
-    import re
     import shutil
     if shutil.which("tesseract") is None:
         return ""
-    import pytesseract
+    import pytesseract  # noqa: F401 (an ImportError here if Tesseract's Python side is missing, as before)
     words = []
     for page in pages:
         for picture in sorted(page.images, key=lambda item: -item.image.width * item.image.height)[:1]:

@@ -10,6 +10,7 @@ import zipfile
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems import sort_downloads as sd
+from chat_source import chat_source  # noqa: E402
 
 OLD = time.time() - 3600
 
@@ -221,7 +222,7 @@ class ChatTests(unittest.TestCase):
         self.assertFalse(self.chat._handle_sort_usb("import games from usb"))
 
     def test_wired_before_the_player(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertLess(chat.index("if self._handle_sort_downloads(command):"),
                         chat.index("if self._handle_media_command(command):"))
 

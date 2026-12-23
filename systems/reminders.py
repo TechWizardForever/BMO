@@ -24,6 +24,10 @@ MISSED_REMINDER_HOURS = 12  # a reminder that came due while the PC was off is s
 # An alarm rings this many times, a minute apart, until "stop the alarm" or "snooze" (hunt 2026-12-16: it was said once,
 # softly, as "Reminder: your alarm."). Missed by more than half an hour (the PC was off), it isn't rung late.
 ALARM_RINGS, ALARM_GAP_SECONDS, MISSED_ALARM_MINUTES, SNOOZE_MINUTES = 5, 60, 30, 9
+# A done timer, and an alarm each time it goes off, rings this long, counted from when it went off, unless it's stopped
+# first (the owner, 2026-12-22: a timer said its line once and was gone, so a "stop" a few seconds later had nothing to
+# stop; then "the alarms should be like timers too, 15 seconds").
+RING_SECONDS = 15
 
 _ONES = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen "
                                     "fourteen fifteen sixteen seventeen eighteen nineteen".split())}
@@ -392,12 +396,12 @@ def parse(request: str, now: datetime | None = None) -> dict | None:
 
     # Timers ("set the timer for 5 minutes" and "start the timer" were "I didn't catch the time", and "set my timer"
     # made a timer called "my": hunt 2026-12-16)
-    for pattern in (rf"^(?:set|start|make|put)(?: me)? (?:a |an |the |my |another )?(?:(?P<name>[a-z]+) )?timer "
-                    rf"(?:on )?(?:for |of )?(?P<dur>.+)$",
+    for pattern in (r"^(?:set|start|make|put)(?: me)? (?:a |an |the |my |another )?(?:(?P<name>[a-z]+) )?timer "
+                    r"(?:on )?(?:for |of )?(?P<dur>.+)$",
                     rf"^(?:set|start|make|put)(?: me)? (?:a |an |the |my |another )?(?P<dur>{_DURATION}) "
                     rf"(?:(?P<name>[a-z]+) )?timer(?: on)?$",
                     rf"^(?P<dur>{_DURATION}) (?:(?P<name>[a-z]+) )?timer$",
-                    rf"^timer (?:for )?(?P<dur>.+)$"):
+                    r"^timer (?:for )?(?P<dur>.+)$"):
         found = re.match(pattern, text)
         if found:
             # "a 10 minute timer": the unit is singular before "timer"
@@ -585,16 +589,19 @@ class ReminderBook:
                     return True
             return False
 
-    def ring_again(self, item_id: str, due: float, rang_at: float | None = None) -> None:
+    def ring_again(self, item_id: str, due: float, rang_at: float | None = None) -> bool:
         """An alarm that has rung: once more at `due`, unless it's stopped or snoozed first. `rang_at` is the due time it
-        rang for: snoozed while it was speaking, its due time moved, and the snooze stands (2026-12-22)."""
+        rang for: snoozed while it was speaking, its due time moved, and the snooze stands (2026-12-22). False if it
+        was stopped, snoozed or cancelled while it spoke."""
         with self._lock:
             items = self._load()
             for item in items:
                 if item["id"] == item_id and (rang_at is None or abs(float(item["due"]) - float(rang_at)) < 0.5):
                     item.setdefault("at", item["due"])
                     item["due"], item["rings"], item["delivery_pending"] = float(due), int(item.get("rings", 0)) + 1, False
-            self._save(items)
+                    self._save(items)
+                    return True
+            return False
 
     def ringing(self) -> list[dict]:
         """The alarms going off now: rung at least once, not stopped."""
@@ -611,14 +618,17 @@ class ReminderBook:
                 self._save(items)
             return chosen
 
-    def discard(self, item_id: str, rang_at: float | None = None) -> None:
-        """Gone; with `rang_at`, only if it's still due then (an alarm snoozed while it spoke stays)."""
+    def discard(self, item_id: str, rang_at: float | None = None) -> bool:
+        """Gone; with `rang_at`, only if it's still due then (an alarm snoozed while it spoke stays). False if it wasn't
+        there (a timer cancelled while it spoke)."""
         with self._lock:
             items = self._load()
             remaining = [item for item in items if item["id"] != item_id or
                          (rang_at is not None and abs(float(item["due"]) - float(rang_at)) >= 0.5)]
             if len(remaining) != len(items):
                 self._save(remaining)
+                return True
+            return False
 
 
 # --- what BMO says ----------------------------------------------------------------------------------------------
@@ -704,11 +714,13 @@ def cancelled(chosen: list[dict], kind: str, now: datetime | None = None) -> str
 class ReminderKeeper:
     """Runs in the Supervisor: answers BMO's requests and says each item when it comes due, awake or asleep."""
 
-    def __init__(self, path: str | Path, *, say=None, clock=time.time, poll_seconds: float = 1.0):
+    def __init__(self, path: str | Path, *, say=None, clock=time.time, poll_seconds: float = 1.0, chime=None):
         import logging
         self.book = ReminderBook(path, clock=clock)
         self.clock, self.poll_seconds = clock, float(poll_seconds)
         self._say = say or self._say_aloud
+        self.chime = chime  # the Supervisor's systems/timer_chime.Chime; None (tests) rings without a sound
+        self._ring_until, self._ringing_for = 0.0, set()  # a done timer or an alarm going off rings until then
         self._stop = threading.Event()
         self._delivery_lock = threading.Lock()
         self._failures: dict[str, tuple[int, float]] = {}  # item: (failed tries, when to try again)
@@ -759,24 +771,53 @@ class ReminderKeeper:
                 return {"ok": True, "say": text}
             return {"ok": True, "say": listing(items, kind, now)}
         if op == "cancel" and kind in (TIMER, REMINDER, ALARM):
-            chosen = self.book.cancel(kind, name=str(request.get("name") or ""), task=str(request.get("task") or ""),
-                                      everything=bool(request.get("all")))
+            name, task, everything = str(request.get("name") or ""), str(request.get("task") or ""), bool(request.get("all"))
+            if kind == TIMER and not (name or task or everything) and self._stop_ring(TIMER):
+                return {"ok": True, "say": "Okay."}  # "cancel the timer" while a done one rings: one still running stays
+            chosen = self.book.cancel(kind, name=name, task=task, everything=everything)
             self.log.info("%d %s(s) cancelled", len(chosen), kind)
+            if kind == TIMER and (everything or not chosen):
+                rang = self._stop_ring(TIMER)  # "cancel all timers", or the done one by its name, while it rings
+                if rang and not chosen:
+                    return {"ok": True, "say": "Okay."}
+            if kind == ALARM and any(item.get("rings") for item in chosen):
+                self._stop_ring()  # it was going off
             return {"ok": True, "say": cancelled(chosen, kind, now)}
         if op == "snooze":
             minutes = int(request.get("minutes") or SNOOZE_MINUTES)
             chosen = self.book.snooze(minutes)
             self.log.info("%d alarm(s) snoozed", len(chosen))
-            # "Okay, 1 more minute." (it said "1 more minutes", 2026-12-22)
+            rang = self._stop_ring()
+            # "Okay, 1 more minute." (it said "1 more minutes", 2026-12-22); a done timer can't snooze, but it stops
             return {"ok": True, "say": f"Okay, {minutes} more minute{'' if minutes == 1 else 's'}." if chosen
-                    else "There's no alarm going off right now."}
+                    else "Okay." if rang else "There's no alarm going off right now."}
         if op == "stop_ringing":
             chosen = self.book.ringing()
             for item in chosen:
                 self.book.discard(item["id"])
             self.log.info("%d ringing alarm(s) stopped", len(chosen))
-            return {"ok": True, "say": "Okay, alarm off."} if chosen else {"ok": False}
+            rang = self._stop_ring()
+            if rang:
+                self.log.info("The ring stopped")
+            return {"ok": True, "say": "Okay, alarm off."} if chosen else {"ok": True, "say": "Okay."} if rang else {"ok": False}
         return {"ok": False, "say": "I didn't understand that timer request."}
+
+    def sounding(self, kind: str | None = None) -> bool:
+        """A done timer or an alarm is ringing (`kind`: one of those is)."""
+        return self.clock() < self._ring_until and (kind is None or kind in self._ringing_for)
+
+    def _stop_ring(self, kind: str | None = None) -> bool:
+        """Stop the ring (`kind`: only if that kind's is going); True if it was going."""
+        if kind is not None and not self.sounding(kind):
+            return False
+        rang = self.sounding()
+        self._ring_until, self._ringing_for = 0.0, set()
+        stopped = self.chime.stop() if self.chime is not None else False
+        return rang or stopped
+
+    def _ring(self) -> None:
+        if self.chime is not None and self.sounding():
+            self.chime.ring(self._ring_until)
 
     def check_once(self) -> list[str]:
         """Say everything that is due; returns what was said (for tests and logs)."""
@@ -787,6 +828,9 @@ class ReminderKeeper:
                 late = now - item["due"]
                 if late < 0:
                     break
+                if item["kind"] == ALARM and int(item.get("rings", 0)) >= ALARM_RINGS:
+                    self.book.discard(item["id"], item["due"])  # its last ring has rung out
+                    continue
                 expiry = {TIMER: 120, ALARM: MISSED_ALARM_MINUTES * 60}.get(item["kind"], MISSED_REMINDER_HOURS * 3600)
                 if item.get("rings"):
                     expiry = max(expiry, ALARM_GAP_SECONDS * ALARM_RINGS)  # still going off, not missed
@@ -800,6 +844,8 @@ class ReminderKeeper:
                 if not self.book.mark_delivery(item["id"]):
                     continue
                 text = alert(item, late_minutes=late / 60, now=datetime.fromtimestamp(now))
+                if self.chime is not None and self.sounding():
+                    self.chime.stop()  # a line isn't said over a ring that's going: the ring goes on after it
                 try:
                     self._say(text)
                 except Exception:
@@ -813,12 +859,20 @@ class ReminderKeeper:
                     else:
                         self.log.warning("Could not say a %s; trying again in %.0f s", item["kind"], self._wait(tries))
                         self._failures[item["id"]] = (tries, now + self._wait(tries))
+                    self._ring()
                     continue
                 self._failures.pop(item["id"], None)
-                if item["kind"] == ALARM and int(item.get("rings", 0)) + 1 < ALARM_RINGS:
-                    self.book.ring_again(item["id"], now + ALARM_GAP_SECONDS, item["due"])  # until it's stopped or snoozed
+                if item["kind"] == ALARM:  # again in a minute until it's stopped or snoozed; after its last, kept while it rings
+                    last = int(item.get("rings", 0)) + 1 >= ALARM_RINGS
+                    going = self.book.ring_again(item["id"], now + (RING_SECONDS if last else ALARM_GAP_SECONDS), item["due"])
                 else:
-                    self.book.discard(item["id"], item["due"] if item["kind"] == ALARM else None)
+                    going = self.book.discard(item["id"]) and item["kind"] == TIMER
+                if going:  # after its line, it rings until 15 seconds after it went off (not if it was stopped as it spoke)
+                    if not self.sounding():
+                        self._ringing_for = set()
+                    self._ringing_for.add(item["kind"])
+                    self._ring_until = max(self._ring_until, now + RING_SECONDS)
+                self._ring()
                 said.append(text)
         return said
 

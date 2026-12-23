@@ -12,6 +12,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 import config
 from systems.chat import Chat
+from chat_source import chat_source  # noqa: E402
 
 
 class SwitchTidy(unittest.TestCase):
@@ -62,7 +63,7 @@ class SwitchTidy(unittest.TestCase):
         self.assertEqual(tidy, config.compact_tokens_for("coding"))
 
     def test_wired_in_before_the_switch_and_skipped_with_a_hand_off(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         block = src[src.index("handing_off = not chosen and self._handoff_due(profile_name)"):][:900]
         self.assertIn("if not chosen and not handing_off:", block)
         self.assertIn("self._tidy_for_switch(profile_name)", block)

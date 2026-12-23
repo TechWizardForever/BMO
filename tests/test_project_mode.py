@@ -28,8 +28,9 @@ from systems.persistence import MemoryStore
 from systems.projects import ProjectManager
 from systems.routing import parse_route_signal
 from systems.typing_box import BrainPicked, TypingBox
+from chat_source import chat_source, method_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 CHOICES = [{"key": "normal", "name": "Main"}, {"key": "coding", "name": "Coding"},
            {"key": "engineering", "name": "Engineering"}, {"key": "deep-vision", "name": "Vision"},
            {"key": "emergency", "name": "Emergency"}]
@@ -166,9 +167,9 @@ class InProjectMode(unittest.TestCase):
         self.assertFalse(c._handle_project_voice("voice on"))
 
     def test_every_speech_path_asks_the_voice_toggle(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
-        speak = source[source.index("    def speak(self, text, *, display_text=None):"):]
-        self.assertIn("not self._voice_on()", speak[:speak.index("    def ", 10)])
+        source = chat_source()
+        speak = method_source('speak', source=source)
+        self.assertIn("not self._voice_on()", speak)  # speak() alone
         pipeline = source[source.index("class _StreamingSpeechPipeline"):source.index("class Chat")]
         self.assertEqual(pipeline.count("self.chat._voice_on()"), 2)
         self.assertEqual(source.count("interface_settings.tts_enabled"), 3)  # status, loading the voice, the hello
@@ -279,7 +280,7 @@ class Handoffs(unittest.TestCase):
         self.assertFalse(authorize_route("name it", "MAIN", current_profile="normal", project_auto=True)[0])
 
     def test_no_yes_and_no_way_back_in_project_mode(self):
-        switch = SOURCE[SOURCE.index("    def _switch_profile("):]
+        switch = method_source('_switch_profile', source=SOURCE)
         self.assertLess(switch.index("elif self._project_brains() is not None:"),
                         switch.index("elif ask or profile_name != config.MAIN_MODEL_PROFILE:"))
         c = chat()
@@ -291,7 +292,7 @@ class Handoffs(unittest.TestCase):
         c._return_to_main_after_specialist("coding")  # stays loaded for the next message
 
     def test_plan_steps_follow_the_toggle(self):
-        step = SOURCE[SOURCE.index("    def _handle_work_on_step("):]
+        step = method_source('_handle_work_on_step', source=SOURCE)
         self.assertIn('covered = True if brains == "auto" else self._plan_switches_ok(slug, current)', step)
         self.assertIn('Brains are on Manual, so the', step)
         self.assertIn("stay = stay or self._project_mode()", step)
@@ -433,7 +434,7 @@ class Drawn(unittest.TestCase):
         a.viewport_rect = None
         view = library.LibraryView()
         view.open("projects", [], grid=False, extra={})
-        scrolled, notes = [], []
+        notes = []
         a.face_renderer = types.SimpleNamespace(click_target=lambda pos: ("notes",) if pos == (5, 5) else ("talk_bar",),
                                                 game_keys=lambda: (), handle_event=lambda e: None, brain_menu_open=False,
                                                 talk_scroll=0, _talk_view={"page": 100, "line": 20, "most": 1000,

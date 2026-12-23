@@ -16,8 +16,9 @@ os.chdir(ROOT)
 import config
 from systems import grounding, media, music, pc_status, reminders, sound, spoken_dates
 from systems.weather import Place, WeatherService, days_asked
+from chat_source import chat_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 
 
 class Questions(unittest.TestCase):

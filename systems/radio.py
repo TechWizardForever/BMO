@@ -147,18 +147,18 @@ _PLAY = r"(?:play|put on|turn on|start|listen to|tune (?:in )?to|tune into|switc
 _KNOWN = r"(?:npr|bbc(?: radio| world service)?(?: \d)?|kexp|wnyc|kcrw|wfmu|soma ?fm|radio paradise|classic fm)"
 
 _FORMS = (
-    ("next", re.compile(rf"^(?:next|another|(?:a )?different|change(?: the)?|skip(?: the| this)?|switch(?: the)?) (?:radio )?stations?$"
+    ("next", re.compile(r"^(?:next|another|(?:a )?different|change(?: the)?|skip(?: the| this)?|switch(?: the)?) (?:radio )?stations?$"
                         # "I don't like this station" (hunt 2026-12-22)
-                        rf"|^i (?:dont|don t|do not) like (?:this|that) (?:radio )?station$"
-                        rf"|^(?:next|skip) (?:on the )?radio$|^change the (?:radio )?station$|^try another (?:radio )?station$")),
+                        r"|^i (?:dont|don t|do not) like (?:this|that) (?:radio )?station$"
+                        r"|^(?:next|skip) (?:on the )?radio$|^change the (?:radio )?station$|^try another (?:radio )?station$")),
     ("previous", re.compile(r"^(?:previous|last|go back(?: a| one| to the (?:last|previous))?|back (?:a|one)) (?:radio )?station$"
                             r"|^(?:one )?station back$|^(?:the|that) (?:station|one) before$|^(?:go )?back to (?:that|the other) station$")),
-    ("what", re.compile(rf"^(?:what|which) (?:radio )?station is (?:this|that|playing|on)$|^what(?: s| is) (?:this|that) station$"
-                        rf"|^what(?: s| is) (?:playing )?on the radio$|^what(?: s| is) the station$|^name (?:of )?(?:this|the) station$")),
-    ("save", re.compile(rf"^(?:save|keep|remember|favou?rite|like) (?:this|that|the) (?:radio )?station$"
-                        rf"|^add (?:this|that) (?:radio )?station to my (?:stations|favou?rites)$|^i like this station$")),
-    ("saved", re.compile(rf"^(?:play|put on|start) my (?:saved |favou?rite )?(?:radio )?stations$|^my (?:radio )?stations$"
-                         rf"|^(?:play|put on) (?:one of )?my favou?rite (?:radio )?stations?$")),
+    ("what", re.compile(r"^(?:what|which) (?:radio )?station is (?:this|that|playing|on)$|^what(?: s| is) (?:this|that) station$"
+                        r"|^what(?: s| is) (?:playing )?on the radio$|^what(?: s| is) the station$|^name (?:of )?(?:this|the) station$")),
+    ("save", re.compile(r"^(?:save|keep|remember|favou?rite|like) (?:this|that|the) (?:radio )?station$"
+                        r"|^add (?:this|that) (?:radio )?station to my (?:stations|favou?rites)$|^i like this station$")),
+    ("saved", re.compile(r"^(?:play|put on|start) my (?:saved |favou?rite )?(?:radio )?stations$|^my (?:radio )?stations$"
+                         r"|^(?:play|put on) (?:one of )?my favou?rite (?:radio )?stations?$")),
     # "What stations do I have?" (hunt 2026-12-22: Main, which can't see them and could make some up)
     ("list", re.compile(r"^(?:what|which) (?:radio )?stations (?:do i have|have i (?:got|saved)|did i save)(?: saved)?$"
                         r"|^what (?:is|are) my (?:saved |favou?rite )?(?:radio )?stations$|^(?:list|read) my (?:saved |favou?rite )?"

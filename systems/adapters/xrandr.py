@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+from systems.quiet_failures import noted
 
 
 class XrandrBackend:
@@ -40,6 +41,7 @@ class XrandrBackend:
                 check=False,
             )
         except Exception:
+            noted("adapters.xrandr.query")
             return None
         if int(getattr(result, "returncode", 1)) != 0:
             return None
@@ -110,6 +112,7 @@ class XrandrBackend:
         try:
             result = self._run(argv, capture_output=True, text=True, timeout=8, check=False)
         except Exception:
+            noted("adapters.xrandr.set_mode")
             return False, "xrandr-failed"
         if int(getattr(result, "returncode", 1)) != 0:
             return False, "xrandr-failed"
@@ -121,6 +124,7 @@ class XrandrBackend:
                                 "--transform", matrix], capture_output=True, text=True, timeout=8, check=False)
             return int(getattr(result, "returncode", 1)) == 0
         except Exception:
+            noted("adapters.xrandr.set_transform")
             return False
 
     def connected_outputs(self) -> list[str]:
@@ -130,6 +134,7 @@ class XrandrBackend:
         try:
             result = self._run([self.binary, "--current"], capture_output=True, text=True, timeout=5, check=False)
         except Exception:
+            noted("adapters.xrandr.connected_outputs")
             return []
         return re.findall(r"^(\S+) connected", str(getattr(result, "stdout", "")), re.M)
 
@@ -140,4 +145,5 @@ class XrandrBackend:
                                capture_output=True, text=True, timeout=5, check=False)
             return int(getattr(result, "returncode", 1)) == 0
         except Exception:
+            noted("adapters.xrandr.set_brightness")
             return False

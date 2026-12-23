@@ -22,6 +22,7 @@ from systems import library as lib, sky, sky_screen
 from systems.chat import Chat
 from systems.render import FaceRenderer
 from systems.weather import Place
+from chat_source import chat_source  # noqa: E402
 
 UTC = timezone.utc
 # An orbit from 2026-11-02, as CelesTrak gives it.
@@ -664,7 +665,7 @@ class ChatTests(unittest.TestCase):
         self.assertIn("can't get the space station's orbit", self.said[-1])
 
     def test_wired_in(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertLess(chat.index("if self._handle_sky_command(command):"), chat.index("topic = live_data_topic(command)"))
         self.assertIn('target=self._watch_sky_alerts', chat)
         supervisor = (ROOT / "supervisor.py").read_text()

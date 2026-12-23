@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import sys
 import unittest
+from chat_source import chat_source  # noqa: E402
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 
@@ -13,7 +14,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 class ReplyLoggingTests(unittest.TestCase):
     def test_the_chat_loop_prints_nothing(self):
         # Under the service, stdout is the journal: any print() in the turn loop lands there.
-        source = (ROOT / "systems" / "chat.py").read_text(encoding="utf-8")
+        source = chat_source()
         printed = [line.strip() for line in source.splitlines() if re.match(r"\s*print\(", line)]
         self.assertEqual(printed, [])
 
@@ -23,7 +24,7 @@ class HeardSpeechTests(unittest.TestCase):
         # Audit 2026-10-24: awake BMO wrote every capture's words into the journal ("Speech timing ...
         # candidate=..."), room conversation included: 616 lines in a week. What is said TO him ("Heard accepted
         # speech") is kept; anything else only as a word count, like standby.
-        source = (ROOT / "systems" / "chat.py").read_text(encoding="utf-8")
+        source = chat_source()
         for leak in ("candidate={!r}", "compression={:.2f} text={!r}", "Whisper had {!r}",
                      "ignored unrelated speech: {!r}"):
             self.assertNotIn(leak, source)

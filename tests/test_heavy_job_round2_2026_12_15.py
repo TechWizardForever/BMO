@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import config
 from systems.chat import Chat
 from test_heavy_job_2026_12_15 import job_chat, play, project_manager
+from chat_source import chat_source  # noqa: E402
 
 
 def write(pm, relative, text):
@@ -304,7 +305,7 @@ class OtherPCs(unittest.TestCase):
 
 class SmallThings(unittest.TestCase):
     def test_no_snippets_on_carry_on_turns(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         block = source[source.index("and self._project_context_wanted(user_input)"):][:400]
         self.assertIn('startswith(getattr(self, "KEEP_GOING_MARK"', block)
 
@@ -318,7 +319,7 @@ class SmallThings(unittest.TestCase):
 
     def test_reading_speed_from_what_was_read(self):
         # The client drops the engine's count (2026-12-16): the engine logs what it read fresh, BMO claims no speed.
-        self.assertNotIn("cached_tokens", (ROOT / "systems" / "chat.py").read_text())
+        self.assertNotIn("cached_tokens", chat_source())
         self.assertIn("read %d new of %d tokens", (ROOT / "systems" / "engine.py").read_text())
 
     def test_a_short_computer_control_on_a_project_job(self):

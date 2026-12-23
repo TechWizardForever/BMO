@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import shutil
 from pathlib import Path
+from systems.quiet_failures import noted
 
 _TEMPERATURE = re.compile(
     r"^(?:so |okay |ok )?(?:how (?:hot|warm) (?:is|are) (?:the |your |my |this )?(?:cpu|processor|computer|pc|machine|you)"
@@ -35,6 +36,7 @@ def processor_celsius(read=None) -> float | None:
         import psutil
         sensors = (read or psutil.sensors_temperatures)()
     except Exception:
+        noted("pc_status.processor_celsius")
         return None
     for chip in ("k10temp", "coretemp", "zenpower", "cpu_thermal", "acpitz"):
         readings = sensors.get(chip) or []

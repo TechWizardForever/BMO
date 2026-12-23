@@ -15,6 +15,8 @@ import subprocess
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from systems import safe_files
+from systems.quiet_failures import noted
 
 GIB = 1024 ** 3
 VENDORS = {"0x1002": "AMD", "0x10de": "NVIDIA", "0x8086": "Intel"}
@@ -122,6 +124,7 @@ def collect(config, sound=None, display=None, min_ram_gib=27.5) -> HardwareRepor
     try:
         report.gpus = detect_gpus()
     except Exception:
+        noted("hardware_report.collect")
         report.gpus = []
     report.models_use_gpu = models_use_gpu()
     report.disk_free_gib = disk_free({"BMO's data": config.DATA_ROOT, "the models": ollama_models_dir()})
@@ -132,6 +135,7 @@ def collect(config, sound=None, display=None, min_ram_gib=27.5) -> HardwareRepor
             mic = next((m for m in sound.inputs() if m.default), None)
             report.microphone = mic.spoken if mic else ""
         except Exception:
+            noted("hardware_report.collect")
             pass
     if display is not None:
         try:
@@ -139,6 +143,7 @@ def collect(config, sound=None, display=None, min_ram_gib=27.5) -> HardwareRepor
             rate = display.current_rate
             report.screen = f"{state.width} by {state.height}" + (f" at {rate:g} hertz" if rate else "")
         except Exception:
+            noted("hardware_report.collect")
             pass
     report.speech_model = f"{config.STT_MODEL} on the CPU, {config.STT_CPU_THREADS} threads"
     return report
@@ -148,7 +153,7 @@ def save(report: HardwareReport, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     data = asdict(report)
     data["gpus"] = [asdict(g) if not isinstance(g, dict) else g for g in report.gpus]
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    safe_files.write_text(path, json.dumps(data, indent=2) + "\n")
 
 
 def _spoken_cpu(name: str) -> str:

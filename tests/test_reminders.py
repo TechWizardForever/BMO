@@ -9,6 +9,7 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems import reminders as r
+from chat_source import chat_source  # noqa: E402
 
 NOW = datetime(2026, 10, 24, 14, 10)  # a Saturday afternoon
 
@@ -177,7 +178,7 @@ class KeeperTests(unittest.TestCase):
 
 class WiringTests(unittest.TestCase):
     def test_bmo_and_the_supervisor(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertIn("if self._handle_reminder_command(command):", chat)
         supervisor = (ROOT / "supervisor.py").read_text()
         self.assertIn('if action == "reminders":', supervisor)

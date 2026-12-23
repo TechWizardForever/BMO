@@ -22,6 +22,7 @@ from systems import coding_memory as cm
 from systems.chat import Chat
 from systems.projects import ProjectManager
 from systems.typing_box import MAX_CHARS, TypingBox
+from chat_source import chat_source  # noqa: E402
 
 
 def manager():
@@ -203,7 +204,7 @@ class HeavyCodingMemory(unittest.TestCase):
         self.assertEqual(adapter.closed, ["w2"])
 
     def test_7_and_9_a_refusal_reloads_the_last_brain_and_a_plan_step_offers(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn("self._finish_heavy_switch(target, supervised, pin or plan_approved)", source)
         self.assertIn("self._reload_after_heavy_refused(old_model, old_profile)", source)
         c = Chat.__new__(Chat)

@@ -6,6 +6,7 @@ import re
 import time
 from pathlib import Path
 from typing import Callable, Iterable
+from systems.quiet_failures import noted
 
 
 IMAGE_EXTENSIONS = {
@@ -56,6 +57,7 @@ class FileLocator:
             try:
                 result.extend(Path(p) for p in self.removable_provider())
             except Exception:
+                noted("assets.roots")
                 pass
         if scope == "all":
             result.extend(root for root in self.system_roots if root.exists())

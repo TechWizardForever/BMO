@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import psutil
+from systems.quiet_failures import noted
 
 
 class DiagnosticsError(ValueError):
@@ -92,6 +93,7 @@ class HardwareDiagnostics:
                 usage = psutil.disk_usage(p.mountpoint)
                 used = {"total": usage.total, "used": usage.used, "free": usage.free, "percent": usage.percent}
             except Exception:
+                noted("diagnostics.storage")
                 used = None
             partitions.append({"device": p.device, "mountpoint": p.mountpoint, "fstype": p.fstype, "usage": used})
         result: dict[str, Any] = {"partitions": partitions}

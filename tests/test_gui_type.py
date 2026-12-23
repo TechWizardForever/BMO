@@ -4,13 +4,13 @@ import os
 from pathlib import Path
 import re
 import sys
-import types
 import unittest
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 import config
 from systems.gui_control import classify, CHANGE, parse_gui_command, verify
+from chat_source import chat_class, chat_source  # noqa: E402
 
 
 class ParseTests(unittest.TestCase):
@@ -32,8 +32,8 @@ class ParseTests(unittest.TestCase):
 
 class TypeCommandTests(unittest.TestCase):
     def mini(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         keep = [n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name == "_gui_type"]
         ns = {"config": config, "re": re}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(
@@ -67,7 +67,7 @@ class TypeCommandTests(unittest.TestCase):
         self.assertEqual(c.acts[0][1], "set_text")  # explicitly single-line fields are replaced
 
     def test_the_gui_tool_uses_the_same_rule(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertIn('kind = "set_text" if "single line" in control.get("states", []) else "append_text"', src)
         self.assertNotIn('"append_text" if "multi line" in', src)
 

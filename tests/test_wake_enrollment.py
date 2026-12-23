@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 from systems import first_boot as fb
 from systems import wake_enrollment as we
 from systems import wakeword as ww
+from chat_source import chat_source  # noqa: E402
 
 
 def voice(seed=1, loud=6000.0, seconds=2.5):
@@ -127,7 +128,7 @@ class DetectorTests(unittest.TestCase):
         self.assertIsNone(detector.heard(np.zeros(fb.RATE * 2, dtype=np.int16).tobytes()))
 
     def test_the_command_to_redo_it(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertIn("if self._handle_learn_voice(command):", chat)
 
 

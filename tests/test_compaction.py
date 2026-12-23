@@ -24,6 +24,7 @@ from systems.chat import Chat, State
 from systems.interface import InterfaceSettings
 from systems.persistence import MemoryStore
 from systems.projects import ProjectManager
+from chat_source import chat_source, method_source  # noqa: E402
 
 CODE = "File: cutlist.py\n```python\n" + "".join(f"line_{n} = {n}\n" for n in range(20)) + "```"
 
@@ -403,8 +404,8 @@ class InProjectMode(unittest.TestCase):
         self.assertEqual(c._notes["text"], notes)
 
     def test_notes_go_to_the_brain_after_its_instructions(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
-        build = source[source.index("    def _ollama_messages("):]
+        source = chat_source()
+        build = method_source('_ollama_messages', source=source)
         self.assertLess(build.index("piece = self._project_mode_brief(brains)"),
                         build.index("piece = NOTES_LABEL + fitted_notes(notes, int(config.COMPACT_NOTES_CHARS))"))
         self.assertLess(build.index("piece = NOTES_LABEL + fitted_notes"), build.index("prior_history = list(self.chat_history)"))
@@ -484,7 +485,7 @@ class InProjectMode(unittest.TestCase):
         self.assertFalse(c._compaction_required())
         c._idle_since = time.monotonic() - config.TIDY_IDLE_SECONDS - 1  # idle a couple of minutes: now
         self.assertTrue(c._compaction_required())
-        self.assertIn("self._chat_mode_full() and self._idle_for_tidy_up()", (ROOT / "systems" / "chat.py").read_text())
+        self.assertIn("self._chat_mode_full() and self._idle_for_tidy_up()", chat_source())
 
     def test_a_heads_up_once_then_a_tidy_up_at_80(self):
         c = self.c
@@ -597,7 +598,7 @@ class InProjectMode(unittest.TestCase):
         self.assertFalse(c.typing_locked())
 
     def test_the_listening_loop_tidies_up_first(self):
-        loop = (ROOT / "systems" / "chat.py").read_text()
+        loop = chat_source()
         loop = loop[loop.index("self._tracer().finish()  # the last turn is over"):]
         self.assertLess(loop.index("if self._compaction_required():"), loop.index("prompt = self.listen(source"))
 
@@ -788,7 +789,7 @@ class InProjectMode(unittest.TestCase):
             self.assertEqual(config.compact_tokens_for("engineering"), 9500)  # about 10 tokens a second there
 
     def test_going_to_sleep_tidies_up_first(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         block = source[source.index("if self._is_sleep_command(normalized):"):][:900]
         self.assertLess(block.index("self._compact_before_closing()"), block.index("self._close_voice_session()"))
 
@@ -862,11 +863,11 @@ class InProjectMode(unittest.TestCase):
         self.assertFalse(c._handle_show_notes("show the notes"))
 
     def test_the_heads_up_comes_after_his_answer_before_he_listens(self):
-        loop = (ROOT / "systems" / "chat.py").read_text()
+        loop = chat_source()
         loop = loop[loop.index("self._tracer().finish()  # the last turn is over"):]
         self.assertLess(loop.index("if self._compaction_required():"), loop.index("if self._compaction_heads_up_due():"))
         self.assertLess(loop.index("if self._compaction_heads_up_due():"), loop.index("prompt = self.listen(source"))
-        self.assertNotIn("_schedule_compaction", (ROOT / "systems" / "chat.py").read_text())  # no background tidy-up
+        self.assertNotIn("_schedule_compaction", chat_source())  # no background tidy-up
 
     def test_the_meter(self):
         c = self.c

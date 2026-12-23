@@ -18,8 +18,9 @@ import config
 from systems.chat import Chat
 from systems.projects import ProjectManager, _QT_APP
 from test_context_budget import chat as small_chat, size
+from chat_source import chat_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 
 
 def manager(auto_git=False):

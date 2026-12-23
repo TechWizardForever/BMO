@@ -24,6 +24,7 @@ from systems.apps import AppEntry, match_app, spoken_app_name
 from systems.computer import ComputerController, ComputerControlError
 from systems.context_policy import tool_names_for_request
 from systems.gui_control import numbered_view
+from chat_source import chat_class, chat_source  # noqa: E402
 
 FIX = ROOT / "tests" / "fixtures" / "gui"
 
@@ -149,8 +150,8 @@ def ids_named(tool_output, name):
 
 class GuiToolTests(unittest.TestCase):
     def setUp(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         keep = {"_gui_tool", "_gui_observe", "_gui_preobserve", "_gui_request", "_screen_only_windows",
                 "_gui_vision", "_gui_click_seen", "_cancel_gui_request", "_gui_act", "_app_action",
                 "_remember_gui_app", "_resolve_app_window", "_app_tools", "_mentions_open_app",
@@ -471,7 +472,6 @@ class VisionClickSafetyTests(unittest.TestCase):
     """Bench 2026-10-18: another window came to the front while BMO was looking and got the click."""
 
     def run_click(self, active, drift_image):
-        from unittest import mock
         from PIL import Image
         from systems import adapters
         from systems.gui_vision import signature
@@ -517,7 +517,7 @@ class VisionClickSafetyTests(unittest.TestCase):
 
 class PseudoToolTextTests(unittest.TestCase):
     def test_steps_written_as_words_are_caught(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         pattern = next(n for n in ast.parse(src).body if isinstance(n, ast.Assign)
                        and getattr(n.targets[0], "id", "") == "_PSEUDO_TOOL_TEXT")
         ns = {"re": re}
@@ -532,7 +532,7 @@ class PseudoToolTextTests(unittest.TestCase):
             self.assertFalse(caught.search(fine), fine)
 
     def test_promise_without_a_tool_call_is_caught(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         pattern = next(n for n in ast.parse(src).body if isinstance(n, ast.Assign)
                        and getattr(n.targets[0], "id", "") == "_PROMISED_GUI_ACTION")
         ns = {"re": re}
@@ -548,8 +548,8 @@ class ApprovalListeningTests(unittest.TestCase):
 
     def setUp(self):
         from voice_commands import VoiceSessionGate
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         body = [n for n in chat.body if isinstance(n, ast.FunctionDef)
                 and n.name in {"_confirm_by_voice", "_normalize_command_text"}]
         self.now = [0.0]
@@ -600,8 +600,8 @@ class ApprovalListeningTests(unittest.TestCase):
 
 class LateYesTests(unittest.TestCase):
     def setUp(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         body = [n for n in chat.body if isinstance(n, ast.FunctionDef)
                 and n.name in {"_handle_local_command", "_is_sleep_command", "_handle_local_command_once", "_normalize_command_text", "_say_local"}]
         self.now = [100.0]

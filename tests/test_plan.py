@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-import threading
 import unittest
 from unittest import mock
 
@@ -14,8 +13,9 @@ import config
 from systems import plan, worklog
 from systems.chat import Chat
 from systems.projects import ProjectManager
+from chat_source import chat_source, method_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 STEPS = [("Measure the wall space", "Main"), ("Design the bracket", "Engineering"), ("Write the cut list script", "Coding")]
 
 
@@ -183,7 +183,7 @@ class Saying(unittest.TestCase):
         self.assertTrue(c._plan_for_brain().startswith("Goal: Build a garage shelf"))
         c.project_manager.close_project()
         self.assertEqual(c._plan_for_brain(), "")
-        messages = SOURCE[SOURCE.index("    def _ollama_messages("):]
+        messages = method_source('_ollama_messages', source=SOURCE)
         self.assertLess(messages.index("plan_text = self._plan_for_brain()"),
                         messages.index('"content": "TURN-SPECIFIC CONTEXT (not policy):'))
         self.assertLessEqual(config.PLAN_CONTEXT_CHARS, 600)

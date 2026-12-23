@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+from systems.quiet_failures import noted
 
 # Verbatim from Tongyi-MAI/MAI-UI src/prompt.py (MAI_MOBILE_SYS_PROMPT_GROUNDING),
 # the prompt used in the 2026-10-18 benchmark.
@@ -209,6 +210,7 @@ class VisionLocator:
             import psutil
             free = psutil.virtual_memory().available / 2**30
         except Exception:
+            noted("gui_vision.start")
             free = float("nan")
         self._log("GUI vision helper started on port {} in {:.1f}s ({:.1f} GB free)", self.port,
                   time.monotonic() - started, free)

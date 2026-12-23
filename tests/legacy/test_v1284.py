@@ -12,9 +12,11 @@ import config
 from voice_commands import VoiceSessionGate
 from systems.voice import prepare_spoken_text
 
-chat_source=(BASE/'systems/chat.py').read_text()
+sys.path.insert(0, str(BASE / 'tests'))  # the helpers that read chat.py and its parts as one
+from chat_source import chat_class, chat_source as chat_text, methods_text  # noqa: E402
+chat_source = chat_text()
 chat_tree=ast.parse(chat_source)
-chat_cls=next(n for n in chat_tree.body if isinstance(n,ast.ClassDef) and n.name=='Chat')
+chat_cls=chat_class(chat_source)  # Chat with its parts
 method_names={'_stop_background_warmup','_profile_spoken_name','_confirm_specialist_switch','_confirm_by_voice','_switch_profile','_return_to_main_after_specialist','_extract_switch_target','_match_profile_name','_normalize_command_text'}
 methods=[n for n in chat_cls.body if isinstance(n,ast.FunctionDef) and n.name in method_names]
 mini=ast.ClassDef(name='ChatMini',bases=[],keywords=[],body=methods,decorator_list=[])
@@ -134,7 +136,7 @@ class V1284Tests(unittest.TestCase):
     def test_return_path_uses_same_switch_gate(self):
         self.assertIn('ok, reason = self._switch_profile(main, preload=True)',chat_source)
         # central switch method must not exempt Main from approval
-        switch_block=chat_source[chat_source.index('    def _switch_profile'):chat_source.index('    def _return_to_main_after_specialist')]
+        switch_block=methods_text('_switch_profile', source=chat_source)
         self.assertNotIn('profile_name != config.MAIN_MODEL_PROFILE and not self._confirm_specialist_switch',switch_block)
         self.assertIn('if not self._confirm_specialist_switch(profile_name):',switch_block)
     def test_return_to_main_denied_stays_on_specialist(self):

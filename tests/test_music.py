@@ -12,9 +12,9 @@ os.environ["SDL_VIDEODRIVER"] = "dummy"
 os.environ["SDL_AUDIODRIVER"] = "dummy"
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
-import config
 from systems import library as lib, music
 from systems.chat import Chat
+from chat_source import chat_source, method_source  # noqa: E402
 
 
 class FakeSong:
@@ -377,8 +377,8 @@ class InChat(unittest.TestCase):
         self.assertIn("service.music = MusicPlayer(say=_Voice._say_aloud)", src)
 
     def test_quiet_while_he_listens(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        self.assertIn('self._music_quiet("hold")', src[src.index("def _heard_wake"):][:300])
+        src = chat_source()
+        self.assertIn('self._music_quiet("hold")', method_source('_heard_wake', source=src)[:300])
         loop = src[src.index('self._music_quiet("hold", 120.0)'):][:800]
         self.assertIn("finally:", loop)
         self.assertIn('self._music_quiet("release", 1.5)', loop)

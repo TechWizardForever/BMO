@@ -15,6 +15,7 @@ import signal
 import subprocess
 import threading
 import time
+from systems.quiet_failures import noted
 
 AUDIO = {".mp3", ".flac", ".ogg", ".oga", ".opus", ".m4a", ".aac", ".wav", ".wma"}
 COVERS = ("cover", "folder", "front", "album")
@@ -134,6 +135,7 @@ def tags(path: Path) -> dict:
         try:
             _TAGS[key] = _read_tags(Path(path))
         except Exception:
+            noted("music.tags")
             _TAGS[key] = {}
     return _TAGS[key]
 
@@ -250,6 +252,7 @@ def cover_file(path: Path, folder: Path | None) -> Path | None:
                 part.replace(out)
                 return out
         except Exception:
+            noted("music.cover_file")
             pass  # an odd file just has no cover of its own
     return cover(path)
 
@@ -527,6 +530,7 @@ class MusicPlayer:
                 try:
                     self.tick()
                 except Exception:
+                    noted("music.loop")
                     pass
         thread = threading.Thread(target=loop, name="bemo-music", daemon=True)
         thread.start()

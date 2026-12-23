@@ -156,6 +156,11 @@ class StandbyWakeListener:
                 else None
             ),
             condition_on_previous_text=False,
+            # Bounded by what this much audio could hold, as his own listening is (systems/chat.py _transcribe_local):
+            # unbounded, Whisper went round in circles on room and TV talk, 87% of all it wrote in standby (Dec 1-22:
+            # 1,648 of 9,322 chunks over 25 words in 3.5 s). A real "Hey BMO" is a few words.
+            max_new_tokens=int(min(config.STT_MAX_NEW_TOKENS_CAP,
+                                   32 + samples.size / float(config.STT_SAMPLE_RATE) * config.STT_MAX_TOKENS_PER_AUDIO_SECOND)),
         )
         # Standby's own hint (config.STANDBY_WAKE_HOTWORDS): with base.en it lifts the owner's "Hey BMO"
         # from 7/10 to 9/10 and hears no room sound as "Bemo"; with tiny.en it heard 4 (2026-10-19).

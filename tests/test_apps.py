@@ -16,6 +16,7 @@ from systems.apps import (
     AppEntry, AppMatch, Window, XdgAppCatalog, match_app, sounds_like_app, spoken_app_name, wait_for_window,
     window_matches,
 )
+from chat_source import chat_class, chat_source  # noqa: E402
 
 FIREFOX = AppEntry("firefox", "Firefox Web Browser", "Web Browser", ("internet", "www"), ("firefox",))
 CALC = AppEntry("org.gnome.Calculator", "Calculator", "", ("math",), ("gnome-calculator",))
@@ -116,8 +117,8 @@ class VerifyTests(unittest.TestCase):
 
 class VoiceHandlerTests(unittest.TestCase):
     def setUp(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         keep = {"_handle_app_launch", "_app_action", "_say_local", "_APP_OPEN", "_NOT_AN_APP", "_stt_hotwords",
                 "_app_tools", "_handle_app_window_command", "_APP_SWITCH", "_APP_CLOSE",
                 "_match_profile_name", "_normalize_command_text", "_remember_gui_app", "_HOME_FOLDER",

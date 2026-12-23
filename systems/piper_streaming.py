@@ -42,6 +42,18 @@ def quiet_session(voice, path, threads: int) -> None:
         logger.exception("Could not give the voice its quiet threads; keeping the default ones")
 
 
+def voice_without_session(path: Path, config_path: Path):
+    """The voice PiperVoice.load makes (piper-tts 1.8.0), without the default ONNX session it builds first: quiet_session
+    builds the one BMO uses, and loading the model twice cost 1.8 s at every wake (2026-12-22)."""
+    import json
+    from piper import PiperVoice
+    from piper.config import PiperConfig
+    from piper.voice import ESPEAK_DATA_DIR
+
+    return PiperVoice(config=PiperConfig.from_dict(json.loads(config_path.read_text(encoding="utf-8"))), session=None,
+                      espeak_data_dir=Path(ESPEAK_DATA_DIR), download_dir=Path.cwd())
+
+
 class PiperSpeechEngine:
     def __init__(self, model_path: str | Path):
         from piper import PiperVoice
@@ -55,8 +67,14 @@ class PiperSpeechEngine:
                 "and ensure its matching .onnx.json is beside it."
             )
         self.path = path
-        self.voice = PiperVoice.load(str(path), use_cuda=False)
+        try:
+            self.voice = voice_without_session(path, config_path)
+        except Exception:
+            logger.exception("Could not make the voice without its default session; loading it the library's way")
+            self.voice = PiperVoice.load(str(path), use_cuda=False)
         quiet_session(self.voice, path, config.PIPER_THREADS)
+        if self.voice.session is None:  # the quiet threads failed: the library's own session, as before
+            self.voice = PiperVoice.load(str(path), use_cuda=False)
         self.sample_rate = int(self.voice.config.sample_rate)
         self._synthesis_lock = threading.Lock()
 

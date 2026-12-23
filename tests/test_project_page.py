@@ -7,7 +7,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import sys
 import tempfile
-import threading
 import types
 import unittest
 from unittest import mock
@@ -25,8 +24,9 @@ from systems.chat import Chat, State
 from systems.persistence import MemoryStore
 from systems.projects import ProjectManager
 from systems.typing_box import Clicked, TypingBox
+from chat_source import chat_source, methods_text  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 STEPS = [("Measure the wall space", "Main"), ("Design the bracket", "Engineering"), ("Write the cut list script", "Coding"),
          ("Write the tests", "Coding")]
 NOW = datetime(2026, 12, 7, 15, 0).astimezone()
@@ -223,7 +223,7 @@ class Saying(unittest.TestCase):
         c._open_clicked(clicked)
         self.assertEqual((c.project_manager.active_slug, self.screen(c)[1]), ("bike-rack", "bike-rack"))
         self.assertEqual((c.said[-1], c.archived), ("Opened Bike Rack.", []))
-        run = SOURCE[SOURCE.index("    def run(self):"):SOURCE.index("    def _restart_after_failure")]
+        run = methods_text('run', '_heard_announcement', '_weak_wake_request', source=SOURCE)
         self.assertLess(run.index("if isinstance(prompt, Clicked):"), run.index("typed = isinstance(prompt, Typed)"))
 
     def test_each_project_gets_its_own_talk_back(self):
@@ -271,7 +271,7 @@ class Saying(unittest.TestCase):
         self.talk(c, "garage-shelf", ("user", "is it level"))
         c._refresh_project_page()
         self.assertEqual(c.library_view.snapshot()["extra"]["page"]["talk"][-1]["text"], "is it level")
-        record = SOURCE[SOURCE.index("    def _record_message("):SOURCE.index("    def _archive_local_exchange(")]
+        record = methods_text('_record_message', source=SOURCE)
         self.assertIn("if project_slug:\n                self._refresh_project_page()", record)
         c._handle_project_command("close project")
         snap = c.library_view.snapshot()

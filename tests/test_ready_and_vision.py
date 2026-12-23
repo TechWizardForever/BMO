@@ -10,13 +10,14 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 import config
+from chat_source import chat_class, chat_source  # noqa: E402
 
 
 class ReadyTests(unittest.TestCase):
     def test_warm_up_runs_before_ready(self):
         # "ready" came 12 s before the warm-up finished; the first question waited 17 s.
         self.assertTrue(config.RUNTIME_WARM_ACTIVE_PROMPT_ON_START)
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertLess(src.index("                self._warm_runtime_prompt()\n"),
                         src.index("config.VOICE_STARTUP_READY_ANNOUNCEMENT)"))
 
@@ -29,8 +30,8 @@ class ReadyTests(unittest.TestCase):
 
 class VisionScreenshotTests(unittest.TestCase):
     def mini(self, profile, shot=None):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         keep = [n for n in chat.body if isinstance(n, ast.FunctionDef)
                 and n.name in ("_attach_screenshot_for_vision", "_prune_screenshots", "_scan_kind", "_scan_copy")
                 or isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in (

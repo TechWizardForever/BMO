@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from systems import safe_files
 
 
 class InstrumentError(ValueError):
@@ -41,7 +42,7 @@ class InstrumentManager:
         self.config_path = Path(self.config_path).expanduser().resolve()
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         if not self.config_path.exists():
-            self.config_path.write_text(json.dumps({"profiles": {}}, indent=2), encoding="utf-8")
+            safe_files.write_text(self.config_path, json.dumps({"profiles": {}}, indent=2))
 
     def _profiles(self) -> dict[str, Any]:
         try:

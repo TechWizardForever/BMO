@@ -12,6 +12,7 @@ import pygame
 
 from systems import sky as sky_data
 from systems.weather_screen import MARGIN, _fitted, _text
+from systems.quiet_failures import noted
 
 NIGHT, TEXT, DIM, HEAD, WARM, EDGE = (3, 6, 18), (214, 226, 240), (110, 130, 160), (150, 205, 255), (255, 214, 130), (40, 70, 110)
 BOX = (8, 14, 32)
@@ -374,6 +375,7 @@ def _station(renderer, extra, now, fonts):
             words = f"OVER {live['over']}  {live['miles_up']} MI UP  {live['mph']:,} MPH"
             _text(screen, small_font, _fitted(small_font, words, art.width - 12), TEXT, topleft=(art.left + 6, art.top + 4))
         except Exception:
+            noted("sky_screen._station")
             pass
     box = pygame.Rect(area.left, art.bottom + gap, area.width, area.bottom - art.bottom - gap)
     _box(screen, box)

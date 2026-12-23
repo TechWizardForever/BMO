@@ -10,6 +10,7 @@ import config
 from systems.chat import State
 from systems import runner_game as runner
 from systems import runner_world
+from systems.quiet_failures import noted
 
 
 def ui_font(size, bold=False):
@@ -500,7 +501,7 @@ class FaceRenderer:
 
     def _render_pixel_rain(self, dt, now):
         screen = self._app._screen
-        w, h = self._app.SCREEN_WIDTH, self._app.SCREEN_HEIGHT
+        h = self._app.SCREEN_HEIGHT
         screen.fill((0, 3, 2))
         step = max(8, int(h * 0.022))
         for col in self._rain:
@@ -564,6 +565,7 @@ class FaceRenderer:
             except Exception:
                 # The CRT must still be protected if Wine or a particular SCR
                 # crashes. The built-in saver is always the fallback.
+                noted("render._render_idle_backend")
                 pass
         self._render_screensaver(dt, now)
 
@@ -573,6 +575,7 @@ class FaceRenderer:
             try:
                 manager.stop()
             except Exception:
+                noted("render._stop_external_saver")
                 pass
 
     # ----------------------------------------------------------------------
@@ -1160,6 +1163,7 @@ class FaceRenderer:
                 cache[key] = pygame.transform.smoothscale(
                     image, (max(1, int(image.get_width() * scale)), max(1, int(image.get_height() * scale))))
             except Exception:
+                noted("render._library_picture")
                 cache[key] = None
         return cache[key]
 
@@ -1539,6 +1543,7 @@ class FaceRenderer:
         try:
             snap = self._app.chat.text_display_snapshot()
         except Exception:
+            noted("render._render_text_mode")
             snap = {"messages": [], "state": "ready", "profile": "normal", "tts_enabled": True}
 
         state = str(snap.get("state") or "ready").upper()
@@ -1639,6 +1644,7 @@ class FaceRenderer:
         try:
             room = h - inset_bottom - (self._mouth_bottom() + max(4, h // 120))
         except Exception:
+            noted("render._draw_caption")
             room = h // 4
         sized = getattr(self, "_caption_size", None)
         if not sized or sized[0] != (w, h, room):
@@ -1724,7 +1730,7 @@ class FaceRenderer:
         if box is None or not box.visible:
             return None
         screen = self._app._screen
-        w, h = screen.get_width(), screen.get_height()
+        w = screen.get_width()
         font, pad = self._typing_font_and_pad()
         size = self._typing_font[0]
         left, right = span or (int(w * 0.08), w - int(w * 0.08))
@@ -1989,6 +1995,7 @@ class FaceRenderer:
         try:
             status = self._app.chat.visual_status()
         except Exception:
+            noted("render.render")
             status = {
                 "idle_seconds": 0.0,
                 "model_switch_active": False,
@@ -1999,6 +2006,7 @@ class FaceRenderer:
         try:
             managed_display_active = bool(self._app.chat.managed_display_active())
         except Exception:
+            noted("render.render")
             managed_display_active = False
         # Music on and BMO not listening, thinking or talking: notes bounce around instead of the face (2026-11-17).
         music_notes = (

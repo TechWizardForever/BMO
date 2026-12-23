@@ -12,9 +12,10 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 import config
 from systems.grounding import clock_reply, live_data_topic
+from chat_source import chat_class, chat_source, methods_text  # noqa: E402
 
-SRC = (ROOT / "systems" / "chat.py").read_text()
-CHAT = next(n for n in ast.parse(SRC).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+SRC = chat_source()
+CHAT = chat_class(SRC)
 PDT = timezone(timedelta(hours=-7), "PDT")
 
 
@@ -58,7 +59,7 @@ class ProfileNameTests(unittest.TestCase):
 
 class DiagnosticsTests(unittest.TestCase):
     def test_near_misses_are_logged(self):
-        listen = SRC[SRC.index("    def listen("):SRC.index("    def _recover_dropped_wake")]
+        listen = methods_text('listen', '_stt_hotwords', '_transcribe_local', '_hint_echo', source=SRC)
         self.assertIn("VOICE near miss", listen)
 
 

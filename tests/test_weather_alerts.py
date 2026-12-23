@@ -20,6 +20,7 @@ from systems.chat import Chat
 from systems.grounding import live_data_topic
 from systems.render import FaceRenderer
 from systems.weather import Place
+from chat_source import chat_source  # noqa: E402
 
 SPRINGFIELD = Place("Springfield", "Illinois", "United States", 39.78, -89.65, "America/Chicago")
 NOON = datetime(2026, 11, 3, 18, 0, tzinfo=timezone.utc)  # noon in Springfield
@@ -502,7 +503,7 @@ class RestartingWhenHeStopsListening(unittest.TestCase):
             chat.speak.assert_not_called()
 
     def test_it_starts_out_fine(self):
-        self.assertIn("self.worker_failed = False", (ROOT / "systems" / "chat.py").read_text())
+        self.assertIn("self.worker_failed = False", chat_source())
 
     def test_the_window_leaves_with_an_error_so_the_supervisor_restarts_him(self):
         source = (ROOT / "app.py").read_text()

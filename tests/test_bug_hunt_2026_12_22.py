@@ -1378,5 +1378,56 @@ class RoundFortyFive(unittest.TestCase):
             self.assertEqual(command_router.route(Chat._as_said(said), "idle")[0], "_handle_personal_memory", said)
 
 
+
+class RoundFortySix(unittest.TestCase):
+    """The owner's live check of the clean-up (2026-12-22 evening): "stop" said after a timer had spoken and was done
+    went to Main, which said it had stopped something; "I'll cancel the timer", "cancelled the timer" and "No, stop the
+    alarm" went to Main; "Dimm the screen" went to Main, which said "Screen dimmed." and nothing changed."""
+
+    def route(self, said, state="idle"):
+        import contextlib
+        import io
+        import command_router
+        with contextlib.redirect_stderr(io.StringIO()):
+            return command_router.route(Chat._as_said(said), state)
+
+    def test_a_plain_stop_with_nothing_going_on_gets_no_answer(self):
+        for said in ("stop.", "Stop it!", "okay stop", "wait, stop", "stop stop", "Stuck.", "Stock"):
+            self.assertEqual(self.route(said), ("inline", ""), said)
+        self.assertEqual(self.route("stop", "music")[0], "_handle_music_command")  # with music on it's the music's
+        self.assertEqual(self.route("stop", "movie")[0], "_handle_media_command")  # and over a movie the movie's
+
+    def test_a_word_in_front_of_stopping(self):
+        for said, meant in (("No, stop the alarm.", "stop the alarm."), ("okay, cancel the timer", "cancel the timer"),
+                            ("wait, stop", "stop"), ("Ok, turn off the alarm", "turn off the alarm"),
+                            ("no, snooze it", "snooze it")):
+            self.assertEqual(Chat._as_said(said), meant, said)
+        for said in ("no", "No, thank you.", "no more talking", "okay", "wait for me", "ok google", "No stopping now"):
+            self.assertEqual(Chat._as_said(said), said, said)
+
+    def test_stopping_as_whisper_hears_it(self):
+        for said, handler in (("cancelled the timer.", "_handle_reminder_command"),
+                              ("K cancelled the timer.", "_handle_reminder_command"),
+                              ("I'll cancel the timer.", "_handle_reminder_command"),
+                              ("will turn off the alarm", "_handle_reminder_command"),
+                              ("kids on my alarm.", "_handle_reminder_command"),
+                              ("No, stop the alarm.", "_handle_reminder_command"),
+                              ("Dimm the screen.", "_handle_brightness"),
+                              ("make this green dinner.", "_handle_brightness")):
+            self.assertEqual(self.route(said)[0], handler, said)
+        from systems.sound_alikes import whole_sentence
+        for said in ("I'm stuck", "stuck in traffic", "the stock market", "I cancelled the timer yesterday",
+                     "will you turn off the alarm", "did the screen go dark", "did the screen"):
+            self.assertIsNone(whole_sentence(said), said)
+
+    def test_a_brain_saying_it_changed_the_screen_is_caught(self):
+        from systems.grounding import fabricated_live_claim
+        for reply in ("Screen dimmed.", "I've dimmed the screen for you.", "Done, brightness turned down.",
+                      "Your volume is now louder."):
+            self.assertEqual(fabricated_live_claim(reply), "undone", reply)
+        for reply in ("If the screen is too bright, say dim the screen.", "The screen dims at night.",
+                      "You can turn the volume up with the knob."):
+            self.assertIsNone(fabricated_live_claim(reply), reply)
+
 if __name__ == "__main__":
     unittest.main()

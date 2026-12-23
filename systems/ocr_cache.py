@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+from systems.quiet_failures import noted
 
 CACHE_DIR = "ocr-cache"  # in the project's folder: <sha256>.json {"words": ..., "note": ...}
 IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
@@ -34,6 +35,7 @@ def upright_turn(image) -> int:
         turn = int(re.search(r"Rotate: (\d+)", osd).group(1))
         sure = float(re.search(r"Orientation confidence: ([\d.]+)", osd).group(1))
     except Exception:  # too little text to tell which way is up
+        noted("ocr_cache.upright_turn")
         return 0
     return turn if sure >= SURE_ENOUGH else 0
 
@@ -80,6 +82,7 @@ def image_words(path: Path) -> str:
             image.load()
             words = upright_words(image.convert("RGB"))
     except Exception:
+        noted("ocr_cache.image_words")
         return ""
     real = re.findall(r"[A-Za-z]{2,}|\d+", words)
     return words if len(real) >= MIN_WORDS else ""

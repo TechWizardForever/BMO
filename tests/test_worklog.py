@@ -14,8 +14,9 @@ sys.path.insert(0, str(ROOT))
 from systems import worklog
 from systems.chat import Chat
 from systems.projects import ProjectManager
+from chat_source import chat_source, method_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 NOW = datetime(2026, 12, 6, 15, 0)
 
 
@@ -157,7 +158,7 @@ class DuringATurn(unittest.TestCase):
         self.assertEqual(worklog.WorkLog(c.project_manager.project_dir()).recent()[0]["outcome"], "error")
 
     def test_written_after_the_answer_and_not_in_its_way(self):
-        respond = SOURCE[SOURCE.index("    def respond(self, user_input"):]
+        respond = method_source('respond', source=SOURCE)
         self.assertLess(respond.index("self._start_work_log()"), respond.index("route_hops = 0"))
         finally_block = respond[respond.index("        finally:\n            self._finish_work_log("):]
         self.assertTrue(finally_block.startswith("        finally:\n            self._finish_work_log(user_input, full_response, failed=turn_failed,"))

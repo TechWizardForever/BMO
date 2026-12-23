@@ -14,14 +14,7 @@ import numpy as np
 import config
 
 
-def chime(rate: int) -> np.ndarray:
-    """Two soft notes, like a kitchen timer's ding-ding."""
-    notes = []
-    for freq in (880.0, 1174.7):
-        t = np.arange(int(rate * 0.22)) / rate
-        tone = 0.25 * np.sin(2 * np.pi * freq * t) * np.exp(-6 * t)
-        notes += [tone, np.zeros(int(rate * 0.06))]
-    return np.concatenate(notes).astype(np.float32)
+from systems.timer_chime import chime  # noqa: E402 (BMO's two-note chime, played before a timer's or reminder's line)
 
 
 def main(argv=None) -> int:

@@ -14,6 +14,7 @@ import logging
 from pathlib import Path
 import subprocess
 import sys
+from systems import safe_files
 
 LOG = logging.getLogger("bemo-gamepads")
 
@@ -143,10 +144,9 @@ def prepare(config_dir: Path, state_path: Path, names: list[str]) -> list[str]:
     wanted = render(names)
     if current != wanted:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(wanted, encoding="utf-8")
+        safe_files.write_text(path, wanted)
     Path(state_path).parent.mkdir(parents=True, exist_ok=True)
-    Path(state_path).write_text(json.dumps({"written_sha256": _sha(wanted), "pads": names}, indent=2) + "\n",
-                                encoding="utf-8")
+    safe_files.write_text(state_path, json.dumps({"written_sha256": _sha(wanted), "pads": names}, indent=2) + "\n")
     LOG.info("Gamepads: %d plugged in%s", len(names), f" ({', '.join(names)})" if names else "; keyboard on player 1")
     players = max(1, len(names))
     return [arg for i in range(4)

@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT))
 import numpy as np
 import config
 from systems.wakeword import WakeWordDetector
+from chat_source import chat_source  # noqa: E402
 
 INSTALLED = Path.home() / ".bemo" / "models" / "wakeword"  # BEMO_DATA_DIR is a temp dir in run_all.sh
 OWNER = sorted(glob.glob(str(Path.home() / ".bemo" / "wake-samples" / "*" / "wake" / "*.wav")))
@@ -23,7 +24,7 @@ def load(path):
 
 class WiringTests(unittest.TestCase):
     def test_bmo_and_standby_use_the_detector_beside_whisper(self):
-        chat = (ROOT / "systems" / "chat.py").read_text()
+        chat = chat_source()
         self.assertIn("text = self._wakeword_rescue(audio, text)", chat)
         self.assertIn("rest = raw[max(0, hit.end_sample - int(0.3 * config.STT_SAMPLE_RATE)) * 2:]", chat)
         standby = (ROOT / "standby_wake.py").read_text()

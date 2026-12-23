@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 
 import config
 from systems.chat import Chat, _one_system_message
+from chat_source import chat_source  # noqa: E402
 
 PROMPT = [{"role": "system", "content": "You are WIB."},
           {"role": "system", "content": "Project mode brief."},
@@ -57,7 +58,7 @@ class OneSystemMessage(unittest.TestCase):
         self.assertEqual(Chat._for_brain(c, PROMPT), _one_system_message(PROMPT))
 
     def test_every_request_to_the_brain_goes_through_it(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn('"messages": self._for_brain(messages),  # as a real turn sends them', source)  # the warm-up
         self.assertIn('"stream": True,\n            "messages": self._for_brain(messages),', source)  # every answer
         self.assertIn("messages=self._for_brain(completion_messages)", source)  # finishing a cut-off sentence

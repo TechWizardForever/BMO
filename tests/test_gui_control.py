@@ -23,6 +23,7 @@ from systems.gui_control import (
     CHANGE, CRITICAL, LOOK, NAVIGATE, classify, compact_view, find_controls, parse_gui_command, resolve_window,
     snapshot_changed, spoken_control_names, verify,
 )
+from chat_source import chat_class, chat_source  # noqa: E402
 
 FIX = ROOT / "tests" / "fixtures" / "gui"
 CALC = json.loads((FIX / "gnome-calculator.json").read_text())["controls"]
@@ -243,8 +244,8 @@ class FakeSupervisor:
 
 class VoiceCommandTests(unittest.TestCase):
     def setUp(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        chat = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        src = chat_source()
+        chat = chat_class(src)
         keep = {"_handle_gui_command", "_app_action", "_say_local", "_app_tools", "_said_list",
                 "_remember_gui_app", "_gui_act", "_run_gui_command", "_gui_request", "_cancel_gui_request",
                 "_resolve_app_window", "_screen_only_windows"}

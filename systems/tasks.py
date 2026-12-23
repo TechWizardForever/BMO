@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,14 +12,8 @@ def _utc_now() -> str:
 
 
 def _atomic_write_json(path: Path, value: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
-        json.dump(value, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    from systems import safe_files
+    safe_files.write_json(path, value)
 
 
 class TaskLedger:
@@ -122,16 +115,6 @@ class TaskLedger:
         self._write_task(task)
         self._set_active_id(task_id)
         return task
-
-    def set_project(self, project_slug: str | None) -> dict | None:
-        task = self.active_task()
-        if not task:
-            return None
-        task["project_slug"] = project_slug
-        task.setdefault("events", []).append(
-            {"at": _utc_now(), "type": "project_changed", "project_slug": project_slug}
-        )
-        return self._write_task(task)
 
     def add_asset(self, path: str, *, kind: str = "file") -> dict | None:
         task = self.active_task()

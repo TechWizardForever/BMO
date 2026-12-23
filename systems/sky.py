@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 from systems import spoken_dates
 from systems.media_phrases import first
 from systems.sound_alikes import put_right
+from systems.quiet_failures import noted
 
 try:
     import ephem
@@ -110,6 +111,7 @@ class Sky:
         try:
             self.zone = ZoneInfo(zone) if zone and zone != "auto" else _UTC
         except Exception:
+            noted("sky.__init__")
             self.zone = _UTC
 
     def _site(self, when=None, horizon: str = "0"):
@@ -312,17 +314,17 @@ class Sky:
         for offset in range(days):
             start, _end = self.night(when + timedelta(days=offset))
             look = self._site(start)
-            for first, second, limit in pairs:
-                one, two = getattr(ephem, first)(look), getattr(ephem, second)(look)
+            for planet, second, limit in pairs:
+                one, two = getattr(ephem, planet)(look), getattr(ephem, second)(look)
                 if _degrees(one.alt) < 10 or _degrees(two.alt) < 10:
                     continue
                 apart = _degrees(ephem.separation(one, two))
-                if apart < limit and ((first, second) not in best or apart < best[(first, second)]["apart"]):
-                    bright = first == "Moon" and second in ("Venus", "Jupiter") and apart < 1.5
-                    bright = bright or (first != "Moon" and apart < 1.0 and "Mercury" not in (first, second))
-                    best[(first, second)] = {"kind": "conjunction", "start": start, "peak": start, "apart": round(apart, 1),
+                if apart < limit and ((planet, second) not in best or apart < best[(planet, second)]["apart"]):
+                    bright = planet == "Moon" and second in ("Venus", "Jupiter") and apart < 1.5
+                    bright = bright or (planet != "Moon" and apart < 1.0 and "Mercury" not in (planet, second))
+                    best[(planet, second)] = {"kind": "conjunction", "start": start, "peak": start, "apart": round(apart, 1),
                                              "direction": compass(two.az), "important": bright,
-                                             "title": f"{'The moon' if first == 'Moon' else first} and {second} close together"}
+                                             "title": f"{'The moon' if planet == 'Moon' else planet} and {second} close together"}
         return list(best.values())
 
     def events(self, when: datetime, days: int = 365) -> list[dict]:
@@ -817,6 +819,7 @@ class SkyWatcher:
         try:
             percent = clouds_at(self.forecast(place), when)
         except Exception:
+            noted("sky._cloudy")
             return False
         return percent is not None and percent >= CLOUDY_PERCENT
 

@@ -180,7 +180,6 @@ class TelemetryLogger:
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
         x = []
-        series = {c: [] for c in selected}
         valid_rows = []
         for row in rows:
             try: elapsed = float(row.get("elapsed_s") or 0)

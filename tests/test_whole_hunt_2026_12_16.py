@@ -2,7 +2,6 @@
 is on, video seeks, Esc on a screen, music by name, names and notes, the weather, the brains' date, yes and no, wake
 words from room talk, the Supervisor's own announcements, the service's stop, the version, and the coding extras kept
 out of the update."""
-import json
 import os
 from pathlib import Path
 import sys
@@ -20,6 +19,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import config  # noqa: E402
 from systems import reminders  # noqa: E402
 from systems.chat import Chat  # noqa: E402
+from chat_source import chat_source  # noqa: E402
 
 DAY = datetime(2026, 12, 16, 14, 0)
 NIGHT = datetime(2026, 12, 16, 21, 0)
@@ -286,7 +286,7 @@ class WhatWhisperLeaves(unittest.TestCase):
 class TheDate(unittest.TestCase):
     def test_the_line(self):
         self.assertEqual(Chat._date_line(datetime(2026, 12, 16, 9)), "Today is Wednesday, December 16, 2026.")
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn('if not self.active_profile.get("project_tools"):\n            # Today\'s date', source)
 
 
@@ -368,8 +368,10 @@ class TheService(unittest.TestCase):
 class VersionAndCodingExtras(unittest.TestCase):
     def test_version(self):
         from systems import radio
-        self.assertIn("v1.41.0", config.APP_VERSION)
-        self.assertTrue(radio.AGENT.startswith("BMO/1.41.0 "))
+        import re
+        number = re.search(r"v(\d+\.\d+\.\d+)", config.APP_VERSION).group(1)
+        self.assertGreaterEqual(tuple(int(n) for n in number.split(".")), (1, 41, 0))  # never older than 1.41.0
+        self.assertTrue(radio.AGENT.startswith(f"BMO/{number} "))  # the radio says the same version
 
     def test_the_update_needs_nothing_new(self):
         import subprocess
@@ -409,7 +411,7 @@ class SmallerOnes(unittest.TestCase):
         self.assertIn("didn't actually change", HONEST_REPLIES["unchanged_timer"])
 
     def test_project_without_a_name_and_folders(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn("What should I call it? Say, create project, and then its name.", source)
         self.assertTrue(Chat._HOME_FOLDER.fullmatch("downloads"))
         self.assertTrue(Chat._HOME_FOLDER.fullmatch("my documents folder"))

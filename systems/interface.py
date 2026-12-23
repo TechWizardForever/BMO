@@ -153,6 +153,3 @@ class InterfaceSettings:
             self._tts_enabled = bool(enabled)
         self._save()
         return self.tts_enabled
-
-    def toggle_tts(self) -> bool:
-        return self.set_tts_enabled(not self.tts_enabled)

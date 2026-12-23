@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from loguru import logger
+from systems.quiet_failures import noted
 
 SILENT_AUDIO_OVERRIDES = "winepulse.drv,winealsa.drv,wineoss.drv,winecoreaudio.drv=d"
 
@@ -289,6 +290,7 @@ class WindowsScreensaverManager:
         try:
             self._screen_before = self.display.query()
         except Exception:
+            noted("windows_screensaver._remember_screen_locked")
             self._screen_before = None
 
     def _restore_screen_locked(self, ran: Path | None = None) -> None:
@@ -332,6 +334,7 @@ class WindowsScreensaverManager:
             value = self.desktop_idle_provider()
             return None if value is None else max(0.0, float(value))
         except Exception:
+            noted("windows_screensaver._desktop_idle_seconds")
             return None
 
     def _poll_locked(self, now: float | None = None) -> None:

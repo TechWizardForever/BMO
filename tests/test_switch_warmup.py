@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+from chat_source import chat_source, method_source  # noqa: E402
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
@@ -151,8 +152,8 @@ class SwapStopsWarmupTests(unittest.TestCase):
             self.assertTrue(ollama.closed.wait(2))
 
     def test_switching_stops_it_before_the_supervisor_loads_the_new_brain(self):
-        src = (ROOT / "systems" / "chat.py").read_text()
-        switch = src[src.index("    def _switch_profile("):]
+        src = chat_source()
+        switch = method_source('_switch_profile', source=src)
         self.assertLess(switch.index("self._stop_background_warmup(keep_model=target_model)"),
                         switch.index("supervised = self._supervisor_switch_model("))
 

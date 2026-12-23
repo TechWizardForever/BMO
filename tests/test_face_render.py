@@ -26,6 +26,7 @@ from systems import runner_game as runner
 from systems.chat import Chat, State
 from systems import render
 from systems.render import FaceRenderer
+from chat_source import chat_source  # noqa: E402
 
 
 class FaceRenderTests(unittest.TestCase):
@@ -400,7 +401,7 @@ class FaceRenderTests(unittest.TestCase):
         self.assertIn(("whisper", True), calls)
         self.assertEqual(calls.count("reset"), 2)                      # no trace of the warm-up left in the watcher
         self.assertTrue(any(call[0] == "feed" for call in calls if isinstance(call, tuple)))
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         self.assertLess(src.index("self._warm_listening()\n"), src.index("config.VOICE_STARTUP_READY_ANNOUNCEMENT)"))
 
     def test_trouble_warming_up_never_stops_him(self):
@@ -415,14 +416,14 @@ class FaceRenderTests(unittest.TestCase):
         self.assertEqual(config.VOICE_WAKE_FOLLOWUP_SECONDS, 4.0)
         if not os.environ.get("BEMO_ANSWER_FOLLOWUP_SECONDS"):
             self.assertEqual(config.VOICE_ANSWER_FOLLOWUP_SECONDS, 6.0)
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         start = src.index("self.speak(config.VOICE_WAKE_ACKNOWLEDGEMENT)")
         self.assertIn("float(config.VOICE_WAKE_FOLLOWUP_SECONDS)", src[start:start + 420])
 
     def test_an_accepted_command_shows_he_is_working(self):
         # Live 2026-11-01: while he ran his own commands (eject, sort) the symbol stayed green or on the microphone,
         # and the microphone could blink after a turn.
-        src = (ROOT / "systems" / "chat.py").read_text()
+        src = chat_source()
         start = src.index('logger.info("Heard accepted speech: {}", shown)')
         turn = src[start:start + 220]
         self.assertIn("self.state = State.THINKING", turn)

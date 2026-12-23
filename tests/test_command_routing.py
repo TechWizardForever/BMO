@@ -5,7 +5,6 @@ another's words, or a wording that stops working, shows up here.
 Each row: the situation, what was said, and where it must go: a _handle_* method's name (without "_handle_"),
 "BRAIN" for the main brain, or "said:<start>" for a command answered inline.
 """
-import os
 from pathlib import Path
 import sys
 import tempfile

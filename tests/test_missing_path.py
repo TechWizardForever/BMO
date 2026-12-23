@@ -11,14 +11,14 @@ from unittest import mock
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
-import config
 from systems.computer import ComputerController, ComputerControlError
+from chat_source import chat_class, chat_source  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 
 
 def mini():
-    chat = next(n for n in ast.parse(SOURCE).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+    chat = chat_class(SOURCE)
     keep = [n for n in chat.body if (isinstance(n, ast.FunctionDef) and n.name in ("_missing_path_reply", "_similar_paths"))
             or (isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "_PATH_ACTIONS" for t in n.targets))]
     ns = {"re": re, "Path": Path, "logger": type("L", (), {"info": staticmethod(lambda *a, **k: None)})}
@@ -64,7 +64,7 @@ class MissingPathTests(unittest.TestCase):
 
     def test_a_short_answer_keeps_the_tools_of_the_question(self):
         # Live 2026-10-20: "Yes" to "Did you mean …?" got no tools; Main said "Deleted …" without deleting.
-        chat = next(n for n in ast.parse(SOURCE).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+        chat = chat_class(SOURCE)
         pattern = next(n for n in chat.body if isinstance(n, ast.Assign)
                        and any(getattr(t, "id", "") == "_SHORT_ANSWER" for t in n.targets))
         short = eval(compile(ast.Expression(pattern.value), "p", "eval"), {"re": re})

@@ -29,6 +29,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
+from systems.quiet_failures import noted
 
 
 @dataclass(frozen=True)
@@ -50,12 +51,6 @@ class DisplayState:
     @property
     def viewport_height(self) -> int:
         return max(1, self.height - self.crop_top - self.crop_bottom)
-
-    def crop_summary(self) -> str:
-        return (
-            f"left {self.crop_left}, right {self.crop_right}, "
-            f"top {self.crop_top}, bottom {self.crop_bottom} pixels"
-        )
 
     @property
     def has_crop(self) -> bool:
@@ -164,6 +159,7 @@ class DisplayManager:
         try:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
         except Exception:
+            noted("display._load_saved")
             return
         try:
             if isinstance(data.get("screens"), dict):
@@ -171,6 +167,7 @@ class DisplayManager:
                     try:
                         self._saved_screens[str(key)] = self._state_from(dict(value, monitor_id=key))
                     except Exception:
+                        noted("display._load_saved")
                         continue
                 self._last_screen = str(data.get("last") or "")
             else:
@@ -178,6 +175,7 @@ class DisplayManager:
                 self._saved_screens[old.monitor_id] = old
                 self._last_screen = old.monitor_id
         except Exception:
+            noted("display._load_saved")
             self._saved_screens = {}
 
     def _saved_for(self, monitor_id: str | None) -> DisplayState | None:
@@ -498,6 +496,7 @@ def saved_for_connected(state_path: str | Path, backend=None) -> DisplayState | 
         entry = screens.get(found["monitor_id"])
         return DisplayManager._state_from(dict(entry, monitor_id=found["monitor_id"])) if entry else None
     except Exception:
+        noted("display.saved_for_connected")
         return None
 
 

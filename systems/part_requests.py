@@ -152,7 +152,7 @@ def _read(text: str):
     r.take(rf"(?:a )?height of {_N}|{_N} (?:tall|high|in height|height|thick)", ("tall", "tall"))
     r.take(rf"{_N} long", ("long",))
     r.take(rf"{_N} deep", ("deep",))
-    r.take(rf"(\d+) sided", ("sides",))
+    r.take(r"(\d+) sided", ("sides",))
 
     # The shape's own word, and a size said right before or after it ("a 20 mm cube", "a cube 20 mm").
     nouns = [w for w in r.text.split() if w in _NOUNS]

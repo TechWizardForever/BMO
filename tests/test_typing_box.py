@@ -18,8 +18,9 @@ import pygame
 
 import config
 from systems.typing_box import MAX_CHARS, Typed, TypingBox
+from chat_source import chat_class, chat_source, methods_text  # noqa: E402
 
-SOURCE = (ROOT / "systems" / "chat.py").read_text()
+SOURCE = chat_source()
 K = pygame
 
 
@@ -196,7 +197,7 @@ class TheBox(unittest.TestCase):
 
 def mini_chat(names, extra=None):
     """Chat's own methods `names`, on a bare class (as tests/test_gui_tasks.py does)."""
-    chat = next(n for n in ast.parse(SOURCE).body if isinstance(n, ast.ClassDef) and n.name == "Chat")
+    chat = chat_class(SOURCE)
     body = [n for n in chat.body if isinstance(n, ast.FunctionDef) and n.name in set(names) | {"_update_input_locked"}]
     clock = types.SimpleNamespace(t=0.0)
     clock.monotonic = lambda: clock.t
@@ -295,7 +296,7 @@ class Listening(unittest.TestCase):
         self.assertEqual(c.typed_waiting(), 1)
 
     def test_the_main_loop_takes_them_like_hey_bmo(self):
-        run = SOURCE[SOURCE.index("    def run(self):"):SOURCE.index("    def _restart_after_failure")]
+        run = methods_text('run', '_heard_announcement', '_weak_wake_request', source=SOURCE)
         self.assertIn("prompt = self.listen(source, take_typed=True)", run)
         self.assertIn("typed = isinstance(prompt, Typed)", run)
         self.assertIn("self._current_turn_explicit_wake = typed or self.voice_gate.has_wake_prefix(prompt)", run)
@@ -307,9 +308,9 @@ class Listening(unittest.TestCase):
         self.assertEqual(gate.parse(Typed("what's next"))[1], "what's next")
 
     def test_typed_words_stay_out_of_the_log(self):
-        run = SOURCE[SOURCE.index("    def run(self):"):SOURCE.index("    def _restart_after_failure")]
+        run = methods_text('run', '_heard_announcement', '_weak_wake_request', source=SOURCE)
         self.assertIn('logger.info("Typed request ({} words)", len(gated_prompt.split()))', run)
-        submit = SOURCE[SOURCE.index("    def submit_typed("):SOURCE.index("    def typed_waiting(")]
+        submit = methods_text('submit_typed', source=SOURCE)
         self.assertNotIn("{!r}", submit)
         self.assertIn('logger.info("TYPED message waiting ({} words)", len(text.split()))', submit)
 

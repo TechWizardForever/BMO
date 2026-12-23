@@ -17,6 +17,7 @@ from systems.chat import Chat
 from systems.grounding import live_data_topic
 from systems.sound_alikes import put_right
 from systems.weather import Place, WeatherService
+from chat_source import chat_source  # noqa: E402
 
 TODAY = date(2026, 11, 3)
 DATES = [(TODAY + timedelta(days=n)).isoformat() for n in range(15)]  # through November 17th
@@ -244,7 +245,7 @@ class WhatCanYouDo(unittest.TestCase):
             self.assertTrue(self.chat(True)._handle_help(said), said)
 
     def test_the_turn_loop_marks_a_follow_up(self):
-        source = (ROOT / "systems" / "chat.py").read_text()
+        source = chat_source()
         self.assertIn('self._current_turn_followup = (not self._current_turn_explicit_wake\n', source)
         self.assertIn('and getattr(self, "_answer_followup_open", False))', source)
 
