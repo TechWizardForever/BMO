@@ -33,6 +33,7 @@ def command_handler():
         name="Mini", bases=[], keywords=[], body=keep, decorator_list=[])], type_ignores=[])), "m", "exec"), ns)
     mini = ns["Mini"]()
     mini.interface_settings = InterfaceSettings(Path(tempfile.mkdtemp()) / "interface.json")
+    mini._player = lambda: type("NoMovie", (), {"running": lambda self: False})()  # "captions" over a movie is the movie's
     return mini
 
 

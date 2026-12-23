@@ -14,7 +14,9 @@ _EDGE_WORDS = {"left": "left", "right": "right", "top": "top", "bottom": "bottom
 START = re.compile(
     r"\b(?:calibrat(?:e|es|ed|ing|ion)|fit|adjust|fix|centre|center|line up)\b.*\b(?:screen|display|picture|tv|monitor|crt)\b"
     r"|\b(?:screen|display|picture|tv|monitor|crt)\b.*\b(?:calibration|is cut off|are cut off|gets cut off|cut off)\b"
-    r"|^(?:the\s+)?(?:left|right|top|bottom|sides?|edges?)\b.*\bcut off\b", re.I)
+    r"|^(?:the\s+)?(?:left|right|top|bottom|sides?|edges?)\b.*\bcut off\b"
+    # "Make the picture bigger", "the picture is too big" (hunt 2026-12-22: Main): the calibration, which does just that
+    r"|^(?:make\s+)?(?:the\s+)?(?:picture|screen|display|image|tv)\s+(?:is\s+)?(?:too\s+)?(?:bigger|smaller|larger|big|small)$", re.I)
 
 
 def should_start(text: str) -> bool:

@@ -10,7 +10,10 @@ _STICK = r"(?:usb(?: (?:stick|drive|key))?|thumb ?drive|flash ?drive|memory stic
 _ASK = re.compile(r"^(?:eject|unmount|dismount|safely (?:eject|remove|unmount)|remove|unplug|disconnect|take out)"
                   r"(?: (?:the|my|this|that|your))? " + _STICK + r"(?: safely)?$"
                   r"|^eject$"
-                  r"|^(?:make|get) (?:the |my )?" + _STICK + r" (?:safe|ready) to (?:remove|unplug|pull out)$")
+                  r"|^(?:make|get) (?:the |my )?" + _STICK + r" (?:safe|ready) to (?:remove|unplug|pull out)$"
+                  # "Is it safe to remove the USB?" (hunt 2026-12-22: Main, which could say yes with it still mounted)
+                  r"|^(?:is it|its) (?:safe|ok|okay) to (?:remove|unplug|pull out|take out) (?:the |my |this |that )?" + _STICK
+                  + r"(?: now)?$")
 
 
 def is_request(text: str) -> bool:

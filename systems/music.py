@@ -62,9 +62,26 @@ def title(path: Path) -> str:
 
 
 def _name_key(text: str) -> str:
-    """A name as compared: lower case, letters and digits only, no "the" in front ("The Beatles" is "beatles")."""
-    text = re.sub(r"^the\s+", "", str(text or "").lower().strip())
+    """A name as compared: lower case, letters and digits only, no "the" in front ("The Beatles" is "beatles"). Accents
+    go and "&" or "n'" is "and" (hunt 2026-12-22: "play Beyonce" missed "Beyoncé", "Guns and Roses" missed "Guns N'
+    Roses")."""
+    import unicodedata
+    text = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"^the\s+", "", text.lower().strip())
+    text = re.sub(r"\s(?:&|n'?|'n'?)\s", " and ", text)
     return re.sub(r"[^a-z0-9]+", "", text)
+
+
+def _folders(path: Path, roots) -> tuple[str, str]:
+    """(artist, album) from the folders a song is in under the music folder, as "Queen/A Night at the Opera/11 Bohemian
+    Rhapsody.flac" has them, for songs whose tags don't say (FLAC's aren't read); "" for what isn't there."""
+    for root in roots:
+        try:
+            parts = Path(path).relative_to(Path(root).expanduser()).parts[:-1]
+        except ValueError:
+            continue
+        return (parts[-2] if len(parts) >= 2 else "", parts[-1] if parts else "")
+    return "", ""
 
 
 def find(query: str, folders) -> tuple[list[Path], str]:
@@ -81,10 +98,18 @@ def find(query: str, folders) -> tuple[list[Path], str]:
     by_title = [p for p in everything if _name_key(names(p)[0]) == key]
     if by_title:
         return by_title, "song"
-    by_artist = [p for p in everything if key in (_name_key(names(p)[1]), _name_key(tags(p).get("band", "")))]
+    # An artist or album also said the everyday ways (hunt 2026-12-22): "something by Queen", "Queen songs", "a Green
+    # Day song", "Queen please"; only after no song had the whole name, so "Some Nights" is still that song.
+    plain = re.sub(r"\s+(?:please|for me|now)$", "", said)
+    plain = re.sub(r"^(?:something|anything|a song|a track|a tune|some songs|a few songs|songs|music|stuff)\s+(?:by|from)\s+",
+                   "", plain)
+    plain = re.sub(r"^(?:(?:a|some|my|the)\s+)?(.+?)\s+(?:songs?|music|tracks?|tunes?|stuff)$", r"\1", plain)
+    keys = {key, _name_key(plain)} - {""}
+    by_artist = [p for p in everything if keys & {_name_key(names(p)[1]), _name_key(tags(p).get("band", "")),
+                                                  _name_key(_folders(p, folders)[0])}]
     if by_artist:
         return by_artist, "artist"
-    by_album = [p for p in everything if _name_key(tags(p).get("album", "")) == key]
+    by_album = [p for p in everything if keys & {_name_key(tags(p).get("album", "")), _name_key(_folders(p, folders)[1])}]
     return (by_album, "album") if by_album else ([], "")
 
 
@@ -244,7 +269,12 @@ def cover(path: Path) -> Path | None:
 _MUSIC = r"(?:music|songs?|tunes?|tracks?|playlist)"
 _SONG = r"(?:song|son|track|tune)"
 _PLAY_ALL = re.compile(rf"^(?:play|put on|start|turn on|throw on)(?: (?:some|my|the|all my|all the|all of my))? {_MUSIC}$|"
-                       rf"^(?:play|put on)(?: (?:some|my|the))? {_MUSIC} (?:please|for me)$|^(?:music|some music)(?: please)?$")
+                       rf"^(?:play|put on)(?: (?:some|my|the))? {_MUSIC} (?:please|for me)$|^(?:music|some music)(?: please)?$|"
+                       # More ways (hunt 2026-12-22): "play me some music" asked the game launcher for "me some music"
+                       rf"^play me (?:some |my |the )?{_MUSIC}$|^(?:turn|put|switch) (?:some|my|the) {_MUSIC} on$|"
+                       rf"^(?:listen to|hear)(?: (?:some|my|the|all my|all the))? {_MUSIC}$|^some tunes(?: please)?$|"
+                       # "Music time", "let's have some music" (hunt 2026-12-22)
+                       rf"^(?:its )?music time$|^have (?:some|a little) {_MUSIC}$")
 _SHUFFLE = re.compile(rf"^(?:shuffle|play shuffled|shuffle play|mix up)(?: (?:some|my|the|all my|all the))? {_MUSIC}$|"
                       rf"^(?:play|put on)(?: (?:some|my|the))? {_MUSIC} (?:on )?shuffle(?:d)?$|^shuffle$|"
                       # More ways (2026-11-17)
@@ -253,6 +283,7 @@ _SHUFFLE = re.compile(rf"^(?:shuffle|play shuffled|shuffle play|mix up)(?: (?:so
                       rf"^(?:put|play|turn)(?: (?:it|them|my music|the music|my songs|everything))? on shuffle$|"
                       rf"^(?:turn on|switch on|start) shuffle(?: mode)?$|^shuffle (?:mode|on|all)$|"
                       rf"^(?:play|put on)(?: (?:me|us))? (?:something|anything) random$|"
+                      rf"^put (?:something|anything) on$|"  # as "play something" (hunt 2026-12-22)
                       rf"^(?:play|put on)(?: (?:me|us))? (?:a|some) random {_MUSIC}$|^random (?:{_MUSIC}|order)$|"
                       rf"^(?:play|put on)(?: (?:some|my|the|all my))? {_MUSIC} (?:in (?:a )?random order|randomly|at random|mixed up)$|"
                       rf"^(?:surprise me|play me a surprise)$")
@@ -269,15 +300,23 @@ _STOP = re.compile(rf"^(?:stop|turn off|kill|end|quit|shut off)(?: (?:the|my|all
                    rf"^(?:get rid of|make|i dont want|i dont need)(?: the| that| this)? (?:music|{_SONG})(?: stop| anymore)?$|"
                    rf"^(?:im|i am|were|we are) done with(?: the| this| my)? (?:music|{_SONG}s?)$")
 _NEXT = re.compile(rf"^(?:next|skip|skip this|skip the|skip to the next|play the next|go to the next|change the)(?: one)? {_SONG}$|"
-                   rf"^skip(?: this| the)? {_SONG}$|^next {_SONG} please$")
+                   rf"^skip(?: this| the)? {_SONG}$|^next {_SONG} please$|"
+                   # "Play a different song" asked the game launcher (hunt 2026-12-22); "I don't like this song"
+                   rf"^(?:play )?(?:a )?different {_SONG}$|^(?:play )?another {_SONG}$|^i (?:dont|do not) like (?:this|that) {_SONG}$")
 _PREVIOUS = re.compile(rf"^(?:previous|last|play the previous|play the last|go back(?: to)? the(?: last| previous)?|back) {_SONG}$|"
-                       rf"^go back a {_SONG}$|^(?:play )?(?:that|the) last {_SONG} again$")
+                       rf"^go back a {_SONG}$|^(?:play )?(?:that|the) last {_SONG} again$|"
+                       rf"^go back one {_SONG}$|^(?:play )?the {_SONG} before(?: this one)?$")  # hunt 2026-12-22
 _WHAT = re.compile(rf"^(?:what|which) {_SONG} is (?:this|playing|on)$|^whats (?:this {_SONG}|playing|this)$|"
                    rf"^what(?:s| is) (?:the name of )?(?:this|the) {_SONG}$|^what am i listening to$|^who sings this$|"
                    rf"^what(?:s| is) (?:the )?(?:music|{_SONG}) (?:playing|on)$|"
-                   rf"^what (?:was|s) (?:that|the last) {_SONG}$|^what {_SONG} was (?:that|this)$|^who sang (?:that|this)$")
+                   rf"^what (?:was|s) (?:that|the last) {_SONG}$|^what {_SONG} was (?:that|this)$|^who sang (?:that|this)$|"
+                   # More ways (hunt 2026-12-22: Main, which can't hear what's playing)
+                   rf"^what(?:s| is) (?:this|that|the) {_SONG} called$|^name (?:this|that|the) {_SONG}$|^who(?:s| is) singing(?: this)?$|"
+                   rf"^who(?:s| is) (?:this|that|it) by$|^what band is (?:this|that)$|^who(?:s| is) the (?:singer|artist|band)$|"
+                   rf"^what are we listening to$")
 # Said while music plays and no video is on: the music's, like a movie's.
-_PLAIN = {"pause": "pause", "stop": "stop", "resume": "resume", "unpause": "resume", "next": "next", "skip": "next",
+_PLAIN = {"whos the spy": "what", "whos this spy": "what", "whos this pie": "what",  # "who's this by", music on (12-22)
+          "pause": "pause", "stop": "stop", "resume": "resume", "unpause": "resume", "next": "next", "skip": "next",
           "skip it": "next", "previous": "previous", "keep going": "resume", "go on": "resume", "play": "resume",
           # 2026-11-17
           "stop it": "stop", "stop playing": "stop", "turn it off": "stop", "turn that off": "stop", "shut it off": "stop",
@@ -285,7 +324,16 @@ _PLAIN = {"pause": "pause", "stop": "stop", "resume": "resume", "unpause": "resu
           "stop that": "stop", "turn this off": "stop",
           # 2026-11-24 command check: as on the movie and library screens
           "close": "stop", "close it": "stop", "close that": "stop", "go back": "previous", "back": "previous",
-          "go back one": "previous", "skip this": "next", "skip that": "next", "next one": "next"}
+          "go back one": "previous", "skip this": "next", "skip that": "next", "next one": "next",
+          # Hunt 2026-12-22: with the music paused, "play it" and "continue" went to the game launcher and the movies
+          "play it": "resume", "continue": "resume", "carry on": "resume", "start it again": "resume",
+          "start it back up": "resume", "resume it": "resume", "unpause it": "resume", "keep playing": "resume",
+          # With music or the radio on (hunt 2026-12-22: "play something else" asked the game launcher for a game called
+          # "something else"; "what is this?" went to Main)
+          "another one": "next", "try another one": "next", "something else": "next", "play something else": "next",
+          "what is this": "what", "who is this": "what", "pause it": "pause", "pause that": "pause", "pause this": "pause",
+          "stop everything": "stop", "turn everything off": "stop", "turn off everything": "stop",
+          "be quiet": "pause", "quiet": "pause", "hush": "pause", "shut up": "pause", "quiet please": "pause"}
 
 
 def request(text: str, *, playing: bool = False) -> str | None:
@@ -317,8 +365,8 @@ class MusicPlayer:
     STATION_DOWN = "That station stopped answering, so I turned the radio off."
 
     def __init__(self, *, start=None, signal_to=os.kill, clock=time.monotonic, say=None):
-        self._start = start or (lambda path: subprocess.Popen(
-            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
+        self._start = start or (lambda path, offset=0.0: subprocess.Popen(
+            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", *(["-ss", f"{offset:.1f}"] if offset else []),
              *(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
                if str(path).startswith(("http://", "https://")) else []), str(path)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
@@ -334,6 +382,9 @@ class MusicPlayer:
         self._retries = 0
         self._dead_stations = 0  # in a row, none of them playing a minute: all of them and it stops (2026-12-15)
         self._say = say
+        # How far into the song it is, for "rewind" and "skip ahead 30 seconds" (2026-12-22): seconds played before it
+        # last ran, and when it started running again (None while it's paused, held for "Hey BMO", or stopped).
+        self._played, self._run_from = 0.0, None
 
     def _kill(self):
         if self._proc is not None and self._proc.poll() is None:
@@ -347,16 +398,24 @@ class MusicPlayer:
                 pass
         self._proc = None
 
-    def _play_index(self):
+    def _play_index(self, offset: float = 0.0):
         self._kill()
+        self._played, self._run_from = float(offset), None
         if 0 <= self.index < len(self.queue):
-            self._proc = self._start(self.queue[self.index])
-            self._started_at = self._clock()
+            path = self.queue[self.index]
+            self._proc = self._start(path, offset) if offset else self._start(path)
+            self._started_at = self._run_from = self._clock()
             if self.paused or self._held_until > self._clock():
                 self._pause_proc()
 
+    def position(self) -> float:
+        """Seconds into the song that's on."""
+        return self._played + (self._clock() - self._run_from if self._run_from is not None else 0.0)
+
     def _pause_proc(self):
         if self._proc is not None and self._proc.poll() is None:
+            if self._run_from is not None:
+                self._played, self._run_from = self.position(), None
             try:
                 self._signal(self._proc.pid, signal.SIGSTOP)
             except OSError:
@@ -364,6 +423,8 @@ class MusicPlayer:
 
     def _resume_proc(self):
         if self._proc is not None and self._proc.poll() is None:
+            if self._run_from is None:
+                self._run_from = self._clock()
             try:
                 self._signal(self._proc.pid, signal.SIGCONT)
             except OSError:
@@ -404,6 +465,13 @@ class MusicPlayer:
             elif op == "stop":
                 self.queue, self.stations, self.paused, self._held_until = [], [], False, 0.0
                 self._kill()
+            elif op == "seek":  # "rewind", "skip ahead 30 seconds", "go to 2 minutes" in a song (2026-12-22)
+                if not self.queue or self.stations:
+                    return {"ok": False, "radio": bool(self.stations)}  # a live station can't be skipped around in
+                to = request_.get("to")
+                target = float(to) if to is not None else self.position() + float(request_.get("seconds") or 0)
+                self._retries = 0
+                self._play_index(max(0.0, target))
             elif op == "again":  # "play it again" (hunt 2026-12-16): the song that's on, from its start
                 if not self.queue:
                     return {"ok": False}

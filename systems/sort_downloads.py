@@ -333,7 +333,9 @@ _USB_ASK = re.compile(
     r"(?:import|copy|take|get|grab|bring in|add|put away)(?: (?:all|everything))?(?: (?:the|my|all the|all my))? "
     r"(?:movies|shows|tv shows|videos|films|movies and games|games and movies|movies and shows|everything|stuff|"
     r"music|songs|mp3s|tunes|movies and music|music and movies)"
-    r"(?: (?:from|off|off of|on) (?:the |my |this |that )?" + _USB + r"))$")
+    r"(?: (?:from|off|off of|on) (?:the |my |this |that )?" + _USB + r")|"
+    # "What's on the USB?" (hunt 2026-12-22: Main, which can't see it): what he'd copy, and the question
+    r"(?:whats|what is) on (?:the |my |this |that )?" + _USB + r")$")
 
 
 def is_usb_request(text: str) -> bool:

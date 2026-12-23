@@ -42,6 +42,14 @@ ROWS = (
     ("music", "pause", "music_command"), ("music", "next", "music_command"), ("music", "skip", "music_command"),
     ("music", "go back", "music_command"), ("music", "close", "music_command"), ("music", "turn the music of", "music_command"),
     ("music", "what song is this", "music_command"),
+    # A jump that names the movie is the movie's, music on or not (after the hunt, 2026-12-22)
+    ("music", "rewind the movie two minutes", "media_command"), ("music", "go to 2 minutes in the movie", "media_command"),
+    ("music", "skip the show ahead 30 seconds", "media_command"), ("radio", "rewind the movie two minutes", "media_command"),
+    ("idle", "rewind the movie two minutes", "media_command"), ("idle", "pause the movie", "media_command"),
+    ("movie", "rewind the movie two minutes", "media_command"),
+    ("music", "rewind two minutes", "music_command"), ("music", "rewind the song two minutes", "music_command"),
+    ("music", "skip ahead 30 seconds", "music_command"), ("music", "go to 2 minutes", "music_command"),
+    ("music", "skip the song", "music_command"),
     # Movies and shows
     ("idle", "play Spirited Away", "media_command"), ("idle", "watch Spirited Away", "media_command"),
     ("idle", "play the next episode of Jimmy Neutron", "media_command"), ("idle", "continue watching", "media_command"),
@@ -85,6 +93,15 @@ ROWS = (
     ("idle", "rename the file report to final", "BRAIN"), ("idle", "mark it done", "BRAIN"),
     ("idle", "show this project", "said:No project is open"), ("idle", "show the project files", "BRAIN"),
     ("idle", "show me how to start a project", "BRAIN"),
+    # Hunt 2026-12-22, round 5: the screen's brightness, updates, and a movie's length
+    ("idle", "it's too bright", "brightness"), ("idle", "turn the brightness all the way down", "brightness"),
+    ("idle", "it's too bright outside", "BRAIN"), ("idle", "are you up to date", "update_command"),
+    ("movie", "how long is this movie", "said:It's 2 hours"), ("movie", "how much is left", "said:About"),
+    ("idle", "shut down.", "said:Say Hey Bemo, shutdown yourself"), ("idle", "power off", "said:Say Hey Bemo, shutdown yourself"),
+    ("idle", "shut down the computer", "said:I can't control the computer's power"), ("idle", "let's watch a movie", "library_command"),
+    ("idle", "I want to listen to music", "music_command"),
+    # Round 7: "play it again" over a movie is its last bit again; with only music on, the song from its start
+    ("movie", "play it again", "said:Okay"), ("music", "play it again", "said:A Song, again"),
 )
 
 

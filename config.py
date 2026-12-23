@@ -66,7 +66,7 @@ PERSONAL_NOTES_PATH = DATA_ROOT / "memory" / "notes.json"
 BMO_CREATOR = "Tech Wizard"  # who made him: every brain is told, and he says it himself when asked
 PROJECTS_ROOT = DATA_ROOT / "projects"
 TASKS_ROOT = DATA_ROOT / "tasks"
-APP_VERSION = "supervisor-v1.40.0-heavy-jobs-and-voice"
+APP_VERSION = "supervisor-v1.41.0-everyday-speech"
 
 # Raw messages stay indefinitely on disk. New sessions start with an empty
 # live prompt. Historical summary and archive hits are retrieved on recall.
@@ -516,6 +516,7 @@ AUTO_RETURN_SPECIALISTS_TO_MAIN = True
 SCREEN_WIDTH = 1280
 SCREEN_HEIGHT = 800
 DISPLAY_SETTINGS_PATH = DATA_ROOT / "display" / "settings.json"
+SCREEN_BRIGHTNESS_PATH = DATA_ROOT / "display" / "brightness.json"  # software dimming by voice (2026-12-22)
 DISPLAY_PREVIEW_TIMEOUT_SECONDS = 45.0
 FPS = 30
 SHOW_DEBUG_OVERLAY = False
@@ -744,7 +745,11 @@ VOICE_SLEEP_PHRASES = (CANONICAL_SLEEP_PHRASE, "go back to sleep", "good asleep"
                        # Plain too (2026-12-15): "Hey BMO, goodnight" reaches here without the name and went to Main.
                        "goodnight", "night bmo", "nighty night",  # not two-word "good night": said to people
                        "good night bemo", "night night", "go night night", "go to sleep bmo", "go to sleep bemo",
-                       "go to slip", "go to sheep", "go to sleeps", "go too sleep", "go two sleep")
+                       "go to slip", "go to sheep", "go to sleeps", "go too sleep", "go two sleep",
+                       # More ways (hunt 2026-12-22): each went to Main
+                       "go into sleep mode", "go to sleep mode", "enter sleep mode", "you can sleep now", "sleep time",
+                       "its bedtime", "it s bedtime", "it is bedtime", "its bed time", "go on standby", "go into standby",
+                       "standby mode", "you can go to bed", "you can go to bed now")
 
 # Standby wake listener.  When the full Bemo process is stopped, the permanent
 # Supervisor loads one small speech model and waits for "Hey Bemo".  Hearing it

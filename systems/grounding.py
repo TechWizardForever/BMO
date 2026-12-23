@@ -55,6 +55,11 @@ _WEATHER_QUESTION = re.compile(
     r"|\bhow (?:hot|cold|warm|chilly) (?:is it (?:going to|gonna) (?:get|be)|will it (?:get|be)|does it get)\b"
     r"|\b(?:is|any) (?:the )?(?:rain|snow)\b.*\b(?:coming|today|tonight|tomorrow|week(?:end)?|on the way)\b"
     r"|\b(?:do|should|will) (?:i|we) (?:need|bring|take|grab|want) (?:an? )?(?:umbrella|jacket|coat|raincoat)\b"
+    # "Should I wear a coat?", "is it going to be sunny?" (hunt 2026-12-22: Main, which has no weather). Whole questions.
+    r"|^\W*(?:should|do) (?:i|we) (?:wear|need|bring|take|put on) (?:an? |my |some )?(?:coat|jacket|sweater|hoodie|hat|gloves|"
+    r"scarf|shorts|sunscreen|boots|raincoat|umbrella|layers?)(?: today| tonight| tomorrow| out| outside)?\W*$"
+    r"|^\W*(?:is it|will it be|is it going to be|is it gonna be) (?:sunny|cloudy|windy|hot|cold|warm|rainy|snowy|clear|foggy|"
+    r"stormy|chilly)(?: (?:today|tomorrow|tonight|later|this weekend|this afternoon|this evening|out|outside))?\W*$"
     # More of the everyday ways (2026-12-15 bug hunt: each of these went to Main, who has no weather). Whole questions only,
     # with a day or a place after them, so "how much rain does Seattle get a year" or a project's "what's the wind speed
     # it can take" still go to a brain (re-check 2026-12-15).
@@ -80,8 +85,13 @@ _WEATHER_QUESTION = re.compile(
 _CLOSING_WEATHER = re.compile(r"\b(?:close|clothes|cloze|hide|exit|quit|dismiss|get rid of|take away|turn off|shut off|put away) "
                               r"(?:the |this |that |my )?(?:\w+ )?(?:weather|forecast|radar|map)\b", re.IGNORECASE)
 _UNDER_THE_WEATHER = re.compile(r"\bunder the weather\b", re.IGNORECASE)
+# "Where are we on the plan?" and "where are we in the movie?" aren't about the place (hunt 2026-12-22: both got "I
+# don't have GPS"; the plan's is one of BMO's own commands).
+_NOT_A_PLACE_TO_BE = (r"(?!\s+(?:on|with|in|at|up to)\s+(?:the|this|our|my|that)\s+(?:plan|project|movie|show|episode|film|video|"
+                      r"song|music|list|steps?|tasks?|job|book|story|game|level|chapter|playlist|album|season|series|cartoon)\b)")
 _LOCATION_QUESTION = re.compile(
-    r"\bwhere am i\b|\bwhere are we\b|\bmy (?:current )?location\b|\bmy gps\b|\bwhat (?:city|town) am i in\b",
+    rf"\bwhere am i\b{_NOT_A_PLACE_TO_BE}|\bwhere are we\b{_NOT_A_PLACE_TO_BE}|\bmy (?:current )?location\b|\bmy gps\b|"
+    r"\bwhat (?:city|town) am i in\b|\bwhere do you think (?:i am|we are)\b",
     re.IGNORECASE,
 )
 
@@ -195,10 +205,20 @@ _CLOCK_QUESTIONS = (
     ("tomorrow", re.compile(r"\bwhat(?:'s| is) (?:the )?date tomorrow\b|\bwhat day is (?:it )?tomorrow\b|"
                             r"\bwhat(?:'s| is) tomorrow(?:'s|’s) date\b|\bwhat(?:'s| is) the date going to be tomorrow\b", re.IGNORECASE)),
     ("date", re.compile(rf"\bwhat(?:'s| is) (?:the |today's |today’s )?date\b{_NOT_TODAY}|\bwhat day is (?:it|today)\b{_NOT_TODAY}|"
-                        r"\bwhat(?:'s| is) today\W*$", re.IGNORECASE)),
+                        r"\bwhat(?:'s| is) today\W*$|"
+                        # "What day of the week is it?", "remind me what day it is", "what year is it?" (hunt 2026-12-22)
+                        rf"\bwhat day of the week is (?:it|today)\b{_NOT_TODAY}|"
+                        r"\b(?:do you know|tell me|remind me|you know) what day it is\W*$|^\W*what (?:year|month) is it\W*$",
+                        re.IGNORECASE)),
     ("time_in", re.compile(rf"\bwhat time is it (?:in|at|over in|over at|right now in) (?!{_NOT_A_PLACE})(?P<place>\w.*)|"
                            rf"\bwhat(?:'s| is) the time (?:in|at|over in) (?!{_NOT_A_PLACE})(?P<place2>\w.*)", re.IGNORECASE)),
-    ("time", re.compile(rf"\bwhat time is it\b{_ELSEWHERE}|\bwhat(?:'s| is) the time\b{_ELSEWHERE}|\bwhat time do you have\b", re.IGNORECASE)),
+    ("time", re.compile(rf"\bwhat time is it\b{_ELSEWHERE}|\bwhat(?:'s| is) the time\b{_ELSEWHERE}|\bwhat time do you have\b|"
+                        # Main isn't told the time (only the date), so these were guesses (hunt 2026-12-22): "tell me the
+                        # time", "do you know what time it is", "can you tell me what time it is", "how late is it"
+                        r"\b(?:tell|give) me the (?:current )?time(?: now| right now)?\W*$|"
+                        r"\b(?:do you know|tell me|remind me|you know|say) what time it is(?: now| right now)?\W*$|"
+                        r"^\W*how late is it(?: now)?\W*$|^\W*(?:the |current )?time(?: now)?\W*$|^\W*(?:you )?got the time\W*$",
+                        re.IGNORECASE)),
     # "What version are you" went to Main, who isn't told it (2026-12-15).
     # Whole questions only (re-check 2026-12-15: "write your version of the poem" got the version number).
     ("version", re.compile(r"^\W*(?:(?:hey )?(?:bmo|bemo|beemo)\W+)?(?:(?:what|which) version (?:are you|is this|of (?:bmo|bemo) is this|"

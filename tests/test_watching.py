@@ -15,9 +15,10 @@ sys.path.insert(0, str(ROOT))
 import config
 
 SOURCE = (ROOT / "systems" / "chat.py").read_text()
-METHODS = {"_handle_one_request", "_game_or_video_open", "_command_pieces", "_LEADING_NOISE", "_open_answer_followup", "managed_display_active", "_player", "_watching_command",
+METHODS = {"_handle_one_request", "_game_or_video_open", "_game_running", "_EMERGENCY_CALL", "_command_pieces", "_LEADING_NOISE", "_open_answer_followup", "managed_display_active", "_player", "_watching_command",
            "_music", "_music_playing",
-           "_plain_words", "_WATCHING_COMMAND", "_is_good_night", "_REMINDER_LIKE", "_PART_WORDS", "_3D_REQUEST", "_show_parts_menu"}
+           "_plain_words", "_WATCHING_COMMAND", "_is_good_night", "_REMINDER_LIKE", "_is_sleep_command", "_normalize_command_text",
+           "_normalize_spaces", "_PART_WORDS", "_3D_REQUEST", "_show_parts_menu"}
 
 
 class Log:
@@ -66,7 +67,8 @@ class WatchingTests(unittest.TestCase):
             self.m._handle_one_request(heard)
         self.assertEqual(self.m.answered, [])
         # Two short non-questions: commands he didn't catch (2026-11-28), not questions to put off
-        self.assertEqual(self.m.said, ["Sorry, I didn't catch that. Say pause, play or stop."] * 2)
+        # A game's own words (hunt 2026-12-22: pause and play don't work in a game, so it isn't told to say them)
+        self.assertEqual(self.m.said, ["Sorry, I didn't catch that. Say close the game when you're done playing."] * 2)
 
     def test_game_and_video_commands_still_work(self):
         self.m.on(apps=("game-session",), video=True)

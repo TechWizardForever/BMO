@@ -39,6 +39,7 @@ class HandlerTests(unittest.TestCase):
         c.speak = lambda text, **kw: c.said.append(text)
         c._say_local = lambda command, text: c.said.append(text) or True
         c._warm_runtime_prompt = lambda: c.warmed.append(True)
+        c._confirm_by_voice = lambda question, **kw: c.said.append(question) or True  # asked first (2026-12-22)
         return c
 
     def run_test(self, c, result):
@@ -66,6 +67,16 @@ class HandlerTests(unittest.TestCase):
         self.assertEqual(c.warmed, [True])               # on the winning thread count
         self.assertIn("won't hear you", c.said[0])       # said before it starts
         self.assertIn("8 threads", c.said[-1])
+
+    def test_he_asks_first_and_a_no_runs_nothing(self):
+        c = self.chat()
+        c._confirm_by_voice = lambda question, **kw: c.said.append(question) or False
+        with mock.patch.object(hardware_autotune, "run_benchmark") as benchmark:
+            self.assertTrue(c._handle_speed_test("do a speed test"))
+        benchmark.assert_not_called()
+        self.assertIn("ten minutes", c.said[0])
+        self.assertEqual(c.said[-1], "Okay, I won't run it.")
+        self.assertFalse(hardware_autotune.is_request("check my speed"))  # the owner's internet, not his
 
     def test_a_failed_test_keeps_what_he_had(self):
         for result in ({"ok": False, "reason": "no brain"}, RuntimeError("boom")):

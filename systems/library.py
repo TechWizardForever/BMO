@@ -339,7 +339,7 @@ class LibraryView:
 # spoken count, so those two verbs need "my" / "the movies".
 # Project mode's names (2026-12-09), with Whisper's "mood", "mod" and "work bench".
 # What Whisper writes for "mode" (live 2026-12-12: "Project Mound." went to the brain as a question).
-_MODE = r"(?:mode|mood|mod|modes|mound|mold|molds|mould|mowed|moat|mote|moe|mo|node|made|mud|moade|mall|mole)"
+_MODE = r"(?:mode|mood|mod|modes|mound|mold|molds|mould|mowed|moat|mote|moe|mo|node|made|mud|moade|mall|mole|mount|mounts)"
 _WORKBENCH = (r"(?:(?:projects?|project s|projector|prodject|productivity|work) " + _MODE + r"|"
               r"(?:workbench|work bench|work bunch|word bench)(?: mode)?|projects? (?:area|screen|page|view|workspace))")
 _WHAT = (r"(?P<what>movies?|films?|shows?|tv shows?|videos?|movie library|movies and shows|shows and movies|cartoons|"
@@ -363,6 +363,9 @@ _OPEN = re.compile(
     r"(?P<games>(?:the |my )?(?:games|game library|game list|game menu|gamecube games|video games)|"
     r"(?:play|pick|choose|start|find|lets play) (?:a|some|me a) (?:game|video game)s?|(?:its )?game time|"
     r"(?:show me |tell me )?what games (?:we have|i have|you have|there are|weve got|ive got))|"
+    # "Let's watch a movie", "I want to watch something" (hunt 2026-12-22: Main took them): the movies to pick from.
+    r"(?P<watching>(?:watch|see|find|pick|choose|put on) (?:a|some|me a|me some) (?:movie|film|show|cartoon|tv show)s?|"
+    r"watch (?:something|anything|something good|some tv|tv|a little tv)|(?:its )?movie (?:time|night))|"
     # One "project" only after "my": "show me the project" is the open one.
     r"(?:show|bring up|pull up|see|let me see|display)(?: me)? (?:my|all my|all of my) (?P<one>project)|"
     # Project mode by its other names (2026-12-09): "project mode", "open workbench", "the project area".
@@ -394,6 +397,8 @@ def open_request(text: str) -> str | None:
         return "music"
     if found.group("games"):
         return "games"
+    if found.group("watching"):
+        return "movies"
     if found.group("verb") or found.group("verb2") or found.group("verb3"):
         return "games" if "play" in (found.group("verb"), found.group("verb2"), found.group("verb3")) else "movies"
     if found.group("one") or found.group("workbench"):
@@ -490,7 +495,9 @@ _CLOSE = re.compile(
     r"^(?:get rid of|take away) (?:the |my )?(?:games|game library|game list|carousel)$|^(?:im |i am |were )?done (?:with the games|playing)$|"
     r"^(?:im |i am |were |we are |all )?done$|^never ?mind$|^forget it$|^(?:thats|that is) (?:all|it)$|"
     r"^no thanks?(?: you)?$|^nothing$|^none(?: of (?:them|these|those))?$|^not (?:now|right now)$|^go away$|"
-    r"^put it away$|^(?:go )?back to (?:your|the|bmos?|my) face$|^show (?:your|me your) face$")
+    r"^put it away$|^(?:go )?back to (?:your|the|bmos?|my) face$|^show (?:your|me your) face$|"
+    # More ways (hunt 2026-12-22): "home", "I'm finished", "I don't want any of these"
+    r"^(?:go |back )?home$|^(?:im |i am |were |we are |all )?finished$|^i (?:dont|do not) want any of (?:them|these|those)$")
 # "play number 3", "number three", "the third one", "I'll take 5", "let's do 2", "go with four", and a plain "three"
 _PLAY_NUMBER = re.compile(
     r"^(?:(?:play|watch|start|open|pick|choose|select|put on|launch|load|show me|go with|do|give me|try|"

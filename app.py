@@ -139,6 +139,11 @@ class App:
         # Approved settings are reapplied on startup when the current monitor
         # supports them. A different monitor safely falls back to its live mode.
         self.display_manager.apply_startup()
+        try:
+            from systems.brightness import Brightness
+            Brightness(config.SCREEN_BRIGHTNESS_PATH).restore()  # a dimmed screen stays dimmed (2026-12-22)
+        except Exception:
+            pass
         pygame.init()
         self._apply_display_state(force=True)
         self.face_renderer = FaceRenderer(self)

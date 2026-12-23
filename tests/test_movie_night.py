@@ -34,7 +34,8 @@ class MisheardDuringAMovie(unittest.TestCase):
         self.assertLess(branch.index("meant = media.sounds_like_control(piece)"),
                         branch.index('logger.info("WATCHING: not a game or video command'))
         self.assertIn("if movie_on:", branch)
-        self.assertIn('"Sorry, I didn\'t catch that. Say pause, play or stop." if words <= 4 and not question', branch)
+        self.assertIn('hint = "Sorry, I didn\'t catch that. Say pause, play or stop."', branch)  # a game has its own (2026-12-22)
+        self.assertIn("hint if words <= 4 and not question", branch)
         self.assertIn('f"I\'ll answer that once the {what} is off."', branch)
 
 

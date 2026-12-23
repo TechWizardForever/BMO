@@ -251,8 +251,8 @@ def _hour_on(clock: str, day, now: datetime, part: str = "") -> datetime | None:
     return datetime.combine(day, datetime.min.time()).replace(hour=hour, minute=minute)
 
 
-def _day_and_time(rest: str, now: datetime):
-    """(due, spans) for a reminder's day and time, or (None, [])."""
+def _day_and_time(rest: str, now: datetime, past_too: bool = False):
+    """(due, spans) for a reminder's day and time, or (None, []); with `past_too`, a time already gone today too."""
     from systems import spoken_dates
     today = now.date()
     day, part, spans, groups = None, "", [], {}
@@ -297,7 +297,7 @@ def _day_and_time(rest: str, now: datetime):
         return None, []  # "today" with no time, or nothing at all: not something he can set
     if when is not None and when <= now and groups.get("inpart"):
         when += timedelta(days=1)  # "in the morning", said after it: tomorrow's
-    if when is None or when <= now:
+    if when is None or (when <= now and not past_too):
         return None, []
     merged = []  # "at 8 tonight": the time and the day overlap; cut once (review 2026-12-12: both cuts broke the task)
     for start, end in sorted(spans):
@@ -331,6 +331,16 @@ def parse(request: str, now: datetime | None = None) -> dict | None:
     now = now or datetime.now()
     text = re.sub(_POLITE, "", plain(request))
     text = re.sub(r" please$", "", text)
+    # Durations said the short way (hunt 2026-12-22: "set a timer for an hour thirty", "half a minute" and "a quarter of
+    # an hour" were "I didn't catch the time")
+    text = re.sub(r"\b(?:three|3) quarters of an hour\b", "45 minutes", text)
+    text = re.sub(r"\b(?:a )?quarter (?:of an )?hour\b", "15 minutes", text)
+    text = re.sub(r"\bhalf a minute\b", "30 seconds", text)
+    text = re.sub(rf"\b({_NUM}) (hours?|hrs?) (\d{{1,2}})\b(?! (?:minutes?|mins?|seconds?|secs?|am|pm|a m|p m)\b)",
+                  r"\1 \2 \3 minutes", text)
+    text = re.sub(r"\ba couple(?: of)? (?=(?:seconds?|minutes?|hours?|days?|weeks?)\b)", "2 ", text)
+    # "I need to remember to water the plants tomorrow", "help me remember to ..." (hunt 2026-12-22)
+    text = re.sub(r"^(?:i need to|i have to|i ve got to|ive got to|i gotta|make sure i|help me) remember to\b", "remind me to", text)
     # "Remind the next Tuesday morning to call the supplier", "reminding the next…" (BMO's own voice through base.en,
     # 2026-12-12): only when a time or "to" follows, so "remind the team about it" isn't taken.
     text = re.sub(r"^(?:reminding(?: the| me)?|remind the|remind a|remained|remain me) (?=(?:to|next|on|at|in|tomorrow|"
@@ -358,10 +368,14 @@ def parse(request: str, now: datetime | None = None) -> dict | None:
     if re.fullmatch(r"(?:set|make|start)(?: me)? (?:an |my |the |a )?alarm|wake me up|alarm", text):
         return {"action": "need_time", "what": "wake up" if text == "wake me up" else "alarm"}  # "set an alarm" with no time (re-check 2026-12-15: it went to Main)
     alarm = re.fullmatch(r"(?:(?:set|make)(?: me)? (?:an |my |the |a )?alarm (?:for|at)|alarm (?:for|at)|"
-                         r"wake me(?: up)?(?: at)?) (?P<when>.+)", text)
+                         r"wake me(?: up)?(?: at)?) (?P<when>.+)|"
+                         # "Set an alarm in two minutes", "alarm in 10 minutes", "set an alarm tomorrow at 6" (after the
+                         # hunt, 2026-12-22: they went to Main, which can't set one)
+                         r"(?:(?:set|make)(?: me)? (?:an |my |the |a )?alarm|alarm) "
+                         r"(?P<when2>(?:in|tomorrow|tonight|this|next|on)\b.*)", text)
     alarm_task = ""
     if alarm:
-        when = re.sub(r"^(?:for|at) ", "", alarm.group("when"))
+        when = re.sub(r"^(?:for|at) ", "", alarm.group("when") or alarm.group("when2"))
         when = re.sub(rf"^({_DURATION})$", r"in \1", when)  # "set an alarm for 20 minutes": from now, not 8 o'clock
         alarm_task = "wake up" if alarm.group(0).startswith("wake") else "alarm"
         if not re.search(r"\d|\bnoon\b|\bmidnight\b", when):
@@ -404,6 +418,14 @@ def parse(request: str, now: datetime | None = None) -> dict | None:
                 due, spans, relative = now + timedelta(seconds=seconds), [match.span()], seconds
         if due is None:
             due, spans = _day_and_time(rest, now)
+        if due is None and _day_and_time(rest, now, past_too=True)[0] is not None:
+            # Understood, but already gone today (hunt 2026-12-22: "set an alarm for 7 tonight" at 9 PM was "I didn't
+            # catch the time"). "Tonight" alone after its 8 o'clock, while it's still the night: at what time?
+            part = re.search(r"\b(morning|afternoon|evening|night|tonight)\b", rest)
+            if not re.search(rf" at {_CLOCK}(?= )", rest) and part and now.hour < {"morning": 12, "afternoon": 18}.get(
+                    part.group(1), 24):
+                return {"action": "need_time", "what": alarm_task or "reminder"}
+            return {"action": "passed"}
         if due is None and alarm_task:
             return None
         if due is None:
@@ -425,34 +447,65 @@ def parse(request: str, now: datetime | None = None) -> dict | None:
     # Alarms asked about, stopped and snoozed (hunt 2026-12-16: each went to Main)
     alarms = r"(?:alarms?|wake ?up calls?)"
     if re.fullmatch(rf"(?:cancel|stop|delete|remove|clear|turn off|shut off|switch off|dismiss|disable|kill) "
-                    rf"(?:the |my |that |this |all (?:the |my )?|all )?{alarms}(?: (?:for|at) .+)?", text):
-        return {"action": "cancel", "kind": ALARM, "all": "all" in text.split()[:3]}
-    snooze = re.fullmatch(rf"(?:hit )?snooze(?: (?:the |my |that |this )?{alarms})?(?: for (?P<n>\d+) min(?:ute)?s?)?|"
-                          rf"(?P<more>\d+) more minutes", text)
+                    rf"(?:the |my |that |this |all (?:the |my )?|all )?{alarms}(?: (?:for|at) .+)?|"
+                    # "Turn the alarm off", "alarm off" (hunt 2026-12-22)
+                    rf"(?:turn|shut|switch) (?:the |my |that |this |all (?:the |my )?|all )?{alarms} off|{alarms} off", text):
+        # "Cancel my alarms" is all of them, as "all" is (hunt 2026-12-22: it cancelled the first one only)
+        plural = re.search(r"\b(?:alarms|calls)\b", text) and not re.search(r" (?:for|at) ", text)
+        return {"action": "cancel", "kind": ALARM, "all": "all" in text.split()[:3] or bool(plural)}
+    snooze = re.fullmatch(rf"(?:hit |press )?snooze(?: it| that| this)?(?: (?:the |my |that |this )?{alarms})?"
+                          rf"(?: for (?P<n>\d+)(?: min(?:ute)?s?)?)?(?: please)?|"
+                          # "Okay, one more minute", heard as "K, one more minute" too (the owner's re-check
+                          # 2026-12-22: Main said "I'm already on it" and the alarm rang on)
+                          rf"(?:give me |just |okay |ok |kay |k )*(?P<more>\d+) more min(?:ute)?s?(?: please)?", text)
     if snooze:
         minutes = int(snooze.group("n") or snooze.group("more") or SNOOZE_MINUTES)
         return {"action": "snooze", "minutes": min(max(minutes, 1), 60)}
     if re.fullmatch(rf"(?:what|which|any) {alarms} (?:do i have|are (?:set|there|on))|(?:list|read) (?:my |the )?{alarms}|"
                     rf"do i have (?:an |any )?{alarms}(?: set)?|(?:is|are) my {alarms} (?:set|on)|"
-                    rf"(?:when|what time) is my {alarms}(?: set for)?|whats my alarm set for|my {alarms}", text):
+                    rf"(?:when|what time) is my {alarms}(?: set for)?|whats my alarm set for|my {alarms}|"
+                    # "How long until my alarm?", "when does my alarm go off?" (hunt 2026-12-22)
+                    rf"how long (?:until|till|before) (?:my |the )?{alarms}(?: goes off| rings)?|"
+                    rf"when (?:does|will) (?:my |the )?{alarms} (?:go off|ring)|"
+                    # "What are my alarms?", "when is my next alarm?" (hunt 2026-12-22: Main, which can't see them)
+                    rf"what are my {alarms}|(?:when|what time) is my next {alarms}|whats my next {alarms}|"
+                    # "How many alarms do I have?", "is the alarm set?", "did you set my alarm?" (hunt 2026-12-22)
+                    rf"how many {alarms} (?:do i have|are (?:set|there))|are there any {alarms}(?: set)?|"
+                    rf"is (?:the|my) alarm (?:set|on)|did you set (?:the|my|an?) alarm", text):
         return {"action": "list", "kind": ALARM}
-    if re.fullmatch(r"stop|stop it|turn it off|shut it off|dismiss|enough|(?:okay |ok )?(?:i m|im|i am) (?:up|awake)", text):
+    if re.fullmatch(r"stop|stop it|turn it off|shut it off|dismiss|enough|(?:okay |ok )?(?:i m|im|i am) (?:up|awake)(?: now)?|"
+                    # More ways (hunt 2026-12-22); with nothing going off they're still other commands' or the brain's
+                    r"stop (?:the )?ringing|shut up|be quiet|quiet|hush|"
+                    r"(?:okay |ok )?(?:i m|im|i am) getting up", text):
         return {"action": "stop_ringing"}  # only when an alarm is going off; anything else, these are other commands'
 
     # Questions and cancelling
-    named = re.fullmatch(r"(?:how (?:much time|long) (?:is |s )?(?:left|remaining) on|whats left on|"
-                         r"how long until|is|what about) (?:the |my )?"
-                         r"(?P<name>(?!(?:my|the) )[a-z]+) timer(?: is done| done)?", text)
-    if named:
+    # "How much time on the pizza timer", "when does the pizza timer go off" too (hunt 2026-12-22)
+    named = re.fullmatch(r"(?:how (?:much time|long) (?:is |s )?(?:(?:left|remaining) )?on|whats left on|time left on|"
+                         r"how long until|is|what about|when (?:does|will)) (?:the |my )?"
+                         r"(?P<name>(?!(?:my|the) )[a-z]+) timer(?: is done| done| go off| ring| be done| finish| still (?:going|running|on))?",
+                         text)
+    if named and named["name"] not in ("a", "an", "any", "this", "that", "your", "our"):
         return {"action": "list", "kind": TIMER, "name": named["name"]}
     if re.fullmatch(r"(?:how (?:much time|long) (?:is |s )?(?:left|remaining)(?: on (?:the |my )?(?:[a-z]+ )?timers?)?|"
                     r"time left|whats left on (?:the |my )?timers?|how long until (?:the |my )?timer(?: is done)?|"
-                    r"is my timer done)", text):
+                    r"is my timer done|how (?:much time|long) (?:is |s )?on (?:the |my )?timers?|time left on (?:the |my )?timers?|"
+                    r"when (?:does|will) (?:the |my )?timers? (?:go off|ring|be done|finish)|how long is (?:my|the) timer|"
+                    # "Is there a timer running?", "is my timer still going?" (hunt 2026-12-22)
+                    r"is (?:there )?a timer (?:running|going|set|on)|is (?:my|the) timer (?:still )?(?:running|going|on|set))", text):
         return {"action": "list", "kind": TIMER}
     nouns = r"(?:timers and reminders|reminders and timers|timers|reminders)"
     if re.fullmatch(rf"(?:what|which) {nouns} (?:do i have|are (?:set|there)|have i (?:got|set))|"
-                    rf"(?:list|read) (?:my |the )?{nouns}|(?:do i have any|any|my) {nouns}", text):
-        kind = (TIMER if "reminders" not in text else REMINDER if "timers" not in text else None)
+                    rf"(?:list|read) (?:my |the )?{nouns}|(?:do i have any|any|my) {nouns}|"
+                    # "What are my reminders?", "when is my next reminder?", "do I have any reminders today?", "what's on
+                    # my schedule?" (hunt 2026-12-22: Main, which can't see them and could make some up)
+                    rf"what are my {nouns}|(?:do i have any|any) {nouns} (?:today|tonight|tomorrow|set|coming up)|"
+                    r"(?:when is|whens|whats|what is) my next (?:reminder|timer)|whats on my schedule(?: today| tonight| tomorrow)?|"
+                    # "How many timers do I have?", "do I have a reminder?", "did you set the timer?" (hunt 2026-12-22)
+                    rf"how many {nouns} (?:do i have|are (?:set|there|running|going))|"
+                    r"do i have (?:a|any) (?:timer|reminder)s?(?: (?:running|going|set))?|did you set (?:the|my|a) (?:timer|reminder)", text):
+        kind = (REMINDER if re.search(r"\breminder\b|\bschedule\b", text) else TIMER if re.search(r"\btimer\b", text) else
+                TIMER if "reminders" not in text else REMINDER if "timers" not in text else None)
         return {"action": "list", "kind": kind}
     found = re.fullmatch(r"(?:cancel|stop|delete|remove|clear|turn off) (?:the |my |all (?:the |my )?|all )?"
                          r"(?:(?P<name>[a-z]+) )?(?P<kind>timers?|reminders?)(?: (?:to|about) (?P<task>.+))?", text)
@@ -460,8 +513,10 @@ def parse(request: str, now: datetime | None = None) -> dict | None:
         name = found.group("name") or ""
         if name in ("all", "both", "every"):
             name = ""
+        # "Clear my timers" is all of them, as "all" is (hunt 2026-12-22: it cancelled the soonest one only)
         return {"action": "cancel", "kind": TIMER if found.group("kind").startswith("timer") else REMINDER,
-                "name": name, "task": found.group("task") or "", "all": "all" in text.split()[:3]}
+                "name": name, "task": found.group("task") or "",
+                "all": "all" in text.split()[:3] or (found.group("kind").endswith("s") and not name and not found.group("task"))}
     return None
 
 
@@ -530,12 +585,13 @@ class ReminderBook:
                     return True
             return False
 
-    def ring_again(self, item_id: str, due: float) -> None:
-        """An alarm that has rung: once more at `due`, unless it's stopped or snoozed first."""
+    def ring_again(self, item_id: str, due: float, rang_at: float | None = None) -> None:
+        """An alarm that has rung: once more at `due`, unless it's stopped or snoozed first. `rang_at` is the due time it
+        rang for: snoozed while it was speaking, its due time moved, and the snooze stands (2026-12-22)."""
         with self._lock:
             items = self._load()
             for item in items:
-                if item["id"] == item_id:
+                if item["id"] == item_id and (rang_at is None or abs(float(item["due"]) - float(rang_at)) < 0.5):
                     item.setdefault("at", item["due"])
                     item["due"], item["rings"], item["delivery_pending"] = float(due), int(item.get("rings", 0)) + 1, False
             self._save(items)
@@ -555,10 +611,12 @@ class ReminderBook:
                 self._save(items)
             return chosen
 
-    def discard(self, item_id: str) -> None:
+    def discard(self, item_id: str, rang_at: float | None = None) -> None:
+        """Gone; with `rang_at`, only if it's still due then (an alarm snoozed while it spoke stays)."""
         with self._lock:
             items = self._load()
-            remaining = [item for item in items if item["id"] != item_id]
+            remaining = [item for item in items if item["id"] != item_id or
+                         (rang_at is not None and abs(float(item["due"]) - float(rang_at)) >= 0.5)]
             if len(remaining) != len(items):
                 self._save(remaining)
 
@@ -586,7 +644,10 @@ def alert(item: dict, *, late_minutes: float = 0, now: datetime | None = None) -
     if item["kind"] == TIMER:
         return f"Ding ding! Your {timer_name(item)} is done."
     if item["kind"] == ALARM:
-        clock = spoken_clock(datetime.fromtimestamp(item.get("at") or item["due"]), now or datetime.now())
+        # The time it is now (hunt 2026-12-22: rung again after a snooze at 9:29, it said "It's 9:20 PM", the time it was
+        # set for).
+        now = now or datetime.now()
+        clock = spoken_clock(now, now)
         clock = clock[:1].upper() + clock[1:] if clock in ("noon", "midnight") else clock
         return f"It's {clock}. Time to wake up!" if item.get("task") == "wake up" else f"It's {clock}. This is your alarm."
     task = second_person(item.get("task", ""))
@@ -605,7 +666,10 @@ def listing(items: list[dict], kind: str | None, now: datetime | None = None) ->
     for item in items[:6]:
         left = item["due"] - now.timestamp()
         if item["kind"] == ALARM:
-            lines.append(f"an alarm at {spoken_clock(datetime.fromtimestamp(item.get('at') or item['due']), now)}")
+            # When it goes off next: a snoozed one's new time (hunt 2026-12-22: "when is my alarm?" after a snooze gave
+            # the time it was set for); one ringing now, its own time.
+            when = (item.get("at") or item["due"]) if item.get("rings") else item["due"]
+            lines.append(f"an alarm at {spoken_clock(datetime.fromtimestamp(when), now)}")
         elif item["kind"] == TIMER:
             lines.append(f"the {timer_name(item)} has {spoken_duration(max(0, left))} left")
         else:
@@ -700,9 +764,11 @@ class ReminderKeeper:
             self.log.info("%d %s(s) cancelled", len(chosen), kind)
             return {"ok": True, "say": cancelled(chosen, kind, now)}
         if op == "snooze":
-            chosen = self.book.snooze(int(request.get("minutes") or SNOOZE_MINUTES))
+            minutes = int(request.get("minutes") or SNOOZE_MINUTES)
+            chosen = self.book.snooze(minutes)
             self.log.info("%d alarm(s) snoozed", len(chosen))
-            return {"ok": True, "say": f"Okay, {int(request.get('minutes') or SNOOZE_MINUTES)} more minutes." if chosen
+            # "Okay, 1 more minute." (it said "1 more minutes", 2026-12-22)
+            return {"ok": True, "say": f"Okay, {minutes} more minute{'' if minutes == 1 else 's'}." if chosen
                     else "There's no alarm going off right now."}
         if op == "stop_ringing":
             chosen = self.book.ringing()
@@ -750,9 +816,9 @@ class ReminderKeeper:
                     continue
                 self._failures.pop(item["id"], None)
                 if item["kind"] == ALARM and int(item.get("rings", 0)) + 1 < ALARM_RINGS:
-                    self.book.ring_again(item["id"], now + ALARM_GAP_SECONDS)  # until it's stopped or snoozed
+                    self.book.ring_again(item["id"], now + ALARM_GAP_SECONDS, item["due"])  # until it's stopped or snoozed
                 else:
-                    self.book.discard(item["id"])
+                    self.book.discard(item["id"], item["due"] if item["kind"] == ALARM else None)
                 said.append(text)
         return said
 

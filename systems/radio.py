@@ -147,7 +147,9 @@ _PLAY = r"(?:play|put on|turn on|start|listen to|tune (?:in )?to|tune into|switc
 _KNOWN = r"(?:npr|bbc(?: radio| world service)?(?: \d)?|kexp|wnyc|kcrw|wfmu|soma ?fm|radio paradise|classic fm)"
 
 _FORMS = (
-    ("next", re.compile(rf"^(?:next|another|a different|change(?: the)?|skip(?: the)?|switch(?: the)?) (?:radio )?stations?$"
+    ("next", re.compile(rf"^(?:next|another|(?:a )?different|change(?: the)?|skip(?: the| this)?|switch(?: the)?) (?:radio )?stations?$"
+                        # "I don't like this station" (hunt 2026-12-22)
+                        rf"|^i (?:dont|don t|do not) like (?:this|that) (?:radio )?station$"
                         rf"|^(?:next|skip) (?:on the )?radio$|^change the (?:radio )?station$|^try another (?:radio )?station$")),
     ("previous", re.compile(r"^(?:previous|last|go back(?: a| one| to the (?:last|previous))?|back (?:a|one)) (?:radio )?station$"
                             r"|^(?:one )?station back$|^(?:the|that) (?:station|one) before$|^(?:go )?back to (?:that|the other) station$")),
@@ -157,11 +159,17 @@ _FORMS = (
                         rf"|^add (?:this|that) (?:radio )?station to my (?:stations|favou?rites)$|^i like this station$")),
     ("saved", re.compile(rf"^(?:play|put on|start) my (?:saved |favou?rite )?(?:radio )?stations$|^my (?:radio )?stations$"
                          rf"|^(?:play|put on) (?:one of )?my favou?rite (?:radio )?stations?$")),
+    # "What stations do I have?" (hunt 2026-12-22: Main, which can't see them and could make some up)
+    ("list", re.compile(r"^(?:what|which) (?:radio )?stations (?:do i have|have i (?:got|saved)|did i save)(?: saved)?$"
+                        r"|^what (?:is|are) my (?:saved |favou?rite )?(?:radio )?stations$|^(?:list|read) my (?:saved |favou?rite )?"
+                        r"(?:radio )?stations$")),
     ("off", re.compile(rf"^(?:turn|switch|shut) (?:off )?{_RADIO}(?: off)?$|^(?:stop|close|kill|end) {_RADIO}$|^{_RADIO} off$"
                        rf"|^no more radio$")),
     ("pause", re.compile(rf"^pause {_RADIO}$|^{_RADIO} pause$")),
     ("resume", re.compile(rf"^(?:resume|unpause|continue) {_RADIO}$")),
-    ("last", re.compile(rf"^(?:{_PLAY} )?{_RADIO}(?: on| please| for me| again| back on)?$|^radio time$")),
+    ("last", re.compile(rf"^(?:{_PLAY} )?{_RADIO}(?: on| please| for me| again| back on)?$|^radio time$|"
+                        # "Turn the radio on", "put the radio on", "switch on the radio" (hunt 2026-12-22)
+                        rf"^(?:turn|put|switch|flip) (?:on )?{_RADIO}(?: back)?(?: on)?$")),
 )
 _PLAY_STYLE = re.compile(rf"^{_PLAY} (?:a |an |some |the )?(?P<what>.+?) (?:radio|radio station|station)s?(?: on| please| for me)?$")
 _PLAY_ON_RADIO = re.compile(rf"^{_PLAY} (?P<what>.+?) on the radio$")
@@ -192,7 +200,7 @@ def request(text: str) -> tuple[str, str] | None:
     said = _put_right(" ".join(said.split()))
     said = re.sub(r"\bwhats\b", "what is", said)  # "what's", once the apostrophe is gone
     said = re.sub(r"^(?:hey )?(?:bmo|bemo|beemo)\b ?", "", said)
-    said = re.sub(r"^(?:can you|could you|would you|will you|please|i want to|i wanna|let s|lets) ", "", said)
+    said = re.sub(r"^(?:can you|could you|would you|will you|please|i want to|i wanna|let s|lets|can i|could i|may i) ", "", said)
     said = re.sub(r" please$", "", said).strip()
     for name, form in _FORMS:
         if form.match(said):

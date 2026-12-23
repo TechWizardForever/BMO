@@ -583,6 +583,14 @@ _COMMAND = re.compile(r"^(?:how(?:'s| is| are)|what(?:'s| is)|are|is)\b.{0,25}\b
                       r"downloads?\b|\bhow much (?:is |are )?left to download\b", re.I)
 
 
+# The Downloads folder, not BMO's own downloads (hunt 2026-12-22: "what's in my downloads?" got "4 of my brains aren't
+# downloaded").
+_FOLDER = re.compile(r"\b(?:in|inside|from) my downloads?\b|\bdownloads? folder\b|\bwhat(?:'s| is| s) in (?:my|the) downloads?\b",
+                     re.I)
+
+
 def is_progress_question(text: str | None, *, waiting: bool = False) -> bool:
     text = str(text or "").strip()
+    if _FOLDER.search(text):
+        return False
     return bool((_WAITING_QUESTION if waiting else _COMMAND).search(text))

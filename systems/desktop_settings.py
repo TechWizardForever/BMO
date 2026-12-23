@@ -147,11 +147,17 @@ def parse_setting(text: str) -> dict | None:
     t = re.sub(r"\s+", " ", t).strip()
     t = re.sub(r"^(?:(?:can|could|would|will) you |please )+", "", t)
     text_word = r"(?:text|font|fonts|writing|letters|words)"
-    pointer_word = r"(?:mouse pointer|mouse cursor|pointer|cursor|mouse arrow|arrow)"
+    pointer_word = r"(?:mouse pointer|mouse cursor|pointer|cursor|mouse arrow|arrow|mouse)"  # "make the mouse bigger" (2026-12-22)
     panel_word = r"(?:panel|taskbar|task bar|menu bar|bottom bar|top bar)"
     up = r"\b(?:bigger|larger|large|increase|grow|up)\b"
     down = r"\b(?:smaller|tinier|decrease|shrink|down)\b"
     normal = r"\b(?:normal|default|regular|reset|standard)\b"
+    # "I can't read the text", "the words are too small" (hunt 2026-12-22: Main)
+    if re.search(rf"\b(?:i )?(?:can t|cant|cannot|can not) read (?:the |your |my )?(?:{text_word}|screen)\b|"
+                 rf"\b{text_word} (?:is|are) (?:hard to read|too (?:small|tiny|little))\b", t):
+        return {"kind": "text", "dir": +1, "big": False}
+    if re.search(rf"\b{text_word} (?:is|are) too (?:big|large|huge)\b", t):
+        return {"kind": "text", "dir": -1, "big": False}
     for kind, word, levels in (("text", text_word, TEXT_LEVELS), ("pointer", pointer_word, POINTER_LEVELS)):
         if not re.search(rf"\b{word}\b", t):
             continue

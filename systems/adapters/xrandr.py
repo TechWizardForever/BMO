@@ -122,3 +122,22 @@ class XrandrBackend:
             return int(getattr(result, "returncode", 1)) == 0
         except Exception:
             return False
+
+    def connected_outputs(self) -> list[str]:
+        """Every connected screen's output name (X's own record, no re-read of the monitors)."""
+        if self.real and (not os.environ.get("DISPLAY") or not shutil.which(self.binary)):
+            return []
+        try:
+            result = self._run([self.binary, "--current"], capture_output=True, text=True, timeout=5, check=False)
+        except Exception:
+            return []
+        return re.findall(r"^(\S+) connected", str(getattr(result, "stdout", "")), re.M)
+
+    def set_brightness(self, output: str, level: float) -> bool:
+        """Software dimming of one screen (xrandr --brightness; 1.0 is normal)."""
+        try:
+            result = self._run([self.binary, "--output", output, "--brightness", f"{float(level):.2f}"],
+                               capture_output=True, text=True, timeout=5, check=False)
+            return int(getattr(result, "returncode", 1)) == 0
+        except Exception:
+            return False

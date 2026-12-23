@@ -59,7 +59,13 @@ _TABLE = tuple((re.compile(heard, re.IGNORECASE), meant) for heard, meant in (
     (r"\b(?:media|meter|metro|meaty|meteorite|meteoric|metier|meet your|meat your)s? showers?\b", "meteor shower"),
     # "land aids" and "Leonades" heard live 2026-11-03; the rest are what these names sound like.
     (r"\b(?:land aids|leonades|leonides|leonards?|lee on ids|leon ids|lion ids|lionids|leo nids|lee and ids|leonid)(?= (?:meteors?|showers?)\b)", "Leonids"),
+    # "Did I miss the Gemini's Meteor Shower?" (live 2026-12-17); only before "meteor", so "I'm a Gemini" stays.
+    (r"\b(?:gemini['’]?s|geminis|gemini|gemenids|geminites|jim and ids)(?= (?:meteors?|meteor showers?|showers?)\b)", "Geminids"),
     (r"\b(?:gem in ids|gemini ids|gemini'?s?|jim in ids|gem and ids|geminoids|geminid)(?= (?:meteors?|showers?)\b)", "Geminids"),
+    # Without "meteor" after it (made up with a text-to-speech voice and BMO's Whisper, 2026-12-22): only after "did I
+    # miss the" and the like.
+    (r"\b(did i miss|when (?:are|is)|can i see|will i see|are) the (?:geminets|jiminids|jamminets|germanis|germanets|"
+     r"germanids|geminis|gym minutes)\b", r"\1 the Geminids"),
     (r"\b(?:per seeds?|purse ids|percy ids|perseus|perseid|purse aids)(?= (?:meteors?|showers?)\b)", "Perseids"),
     (r"\b(?:orion ids|orion'?s?|orionid)(?= (?:meteors?|showers?)\b)", "Orionids"),
     (r"\b(?:er sids|earth sids|her sids|your sids|ursid)(?= (?:meteors?|showers?)\b)", "Ursids"),
@@ -146,3 +152,83 @@ def put_right(text: str) -> str:
     for heard, meant in _TABLE:
         said = heard.sub(meant, said)
     return said
+
+
+# Whole sentences Whisper wrote for BMO's commands, heard -> meant (2026-12-22, after the bug hunt): found by having six
+# voices of a text-to-speech model say each new command, clean, over room noise and over music, and hearing them with
+# BMO's own Whisper (base.en, his settings). Made up that way, not heard from the owner yet. Each one only as the whole
+# sentence (without "Hey BMO" and its leftovers, punctuation and apostrophes), and only where it means nothing else:
+# Chat._as_said puts a spoken request right before any of his commands, or the brain, sees it.
+_WHOLE = tuple((re.compile(heard), meant) for heard, meant in (
+    # Going to sleep
+    (r"go (?:on |un)?(?:stand|sand) ?(?:by|bye)", "go on standby"),
+    (r"going to sleep mode", "go to sleep mode"),
+    (r"go into (?:sweet mode|sleep mug)", "go into sleep mode"),
+    (r"go to sleep (?:by|bye)", "go to sleep"),
+    (r"time for bet(?: please)?", "time for bed please"),
+    (r"you can sweep now", "you can sleep now"),
+    # Quiet, and saying it again
+    (r"stop parking", "stop talking"),
+    (r"it didnt hear you", "I didn't hear you"),
+    # Text and face mode ("switched to" is Whisper's usual "switch to": it got the brain-switch answer)
+    (r"(?:switched|switching) to (text|face)( mode)?", r"switch to \1\2"),
+    (r"switch to tex", "switch to text"),
+    (r"(?:tex mode|text mo|tex mo|tech smoke)", "text mode"),
+    # The screen and the text
+    (r"(?:brighten this|breakness) (\d+) ?(?:%|percent)", r"brightness \1 percent"),
+    (r"its subrite", "it's too bright"),
+    (r"is too (dark|bright)", r"it's too \1"),
+    (r"i cant rid the (?:text|tux)", "I can't read the text"),
+    # The volume
+    (r"(?:un ?nuke|will unmute) the music", "unmute the music"),
+    (r"meet the music", "mute the music"),
+    (r"lure your voice", "lower your voice"),
+    (r"tock quieter", "talk quieter"),
+    # The time, alarms, reminders and timers
+    (r"what day of week is it", "what day of the week is it"),
+    (r"(?:what is|wheres|where is) my next alarm", "when is my next alarm"),
+    (r"where are my reminders", "what are my reminders"),
+    (r"how much i am on the (\w+(?: \w+)?) timer", r"how much time on the \1 timer"),
+    (r"its at a timer for (.+)", r"set a timer for \1"),
+    # An emergency: said plainly at once ("call 9, 111", "called an ambulance")
+    (r"call 9(?: ?1){2,4}", "call 911"),
+    (r"(?:called|call and|call then|call ben|colin) an? ?ambulance", "call an ambulance"),
+    (r"(?:call and|call then|call ben|colin) ambulance", "call an ambulance"),
+    # His own setup and the computer
+    (r"install the (?:coating|coring|code and) tools", "install the coding tools"),
+    (r"(?:well|we|you|wheres) start the computer", "restart the computer"),
+    (r"is their (?:a )?new version", "is there a new version"),
+    (r"whats under usb", "what's on the USB"),
+    (r"when a speed test", "run a speed test"),
+    # Movies, music and the radio
+    (r"its (?:a movie night|moving knight|movie 9)", "it's movie night"),
+    (r"whats the last thing i watch", "what's the last thing I watched"),
+    (r"turned everything off", "turn everything off"),
+    (r"difference song", "different song"),
+    (r"defense station", "different station"),
+    # "Play me some music" heard as "my name is some music": he kept "Some Music" as the owner's name
+    (r"my names? (?:is )?some (music|songs|tunes)", r"play me some \1"),
+    # With a list up ("surprised me", "player random one")
+    (r"surprised me", "surprise me"),
+    (r"player random one", "play a random one"),
+    (r"i dont want any of this", "I don't want any of these"),
+    (r"unfinished", "I'm finished"),
+    # The weather and the sky
+    (r"is he going to be sunny", "is it going to be sunny"),
+    (r"do i need some screen today", "do I need sunscreen today"),
+    (r"(?:well|will we) be windy tomorrow", "will it be windy tomorrow"),
+    (r"where do you think that i am", "where do you think I am"),
+    (r"show me the planet", "show me the planets"),
+    (r"show me space snooze", "show me space news"),
+))
+
+
+def whole_sentence(text: str) -> str | None:
+    """What was meant, when the whole sentence is one of Whisper's mishearings in _WHOLE; else None."""
+    said = re.sub(r"[^a-z0-9%' ]+", " ", str(text or "").lower().replace("’", "'")).replace("'", "")
+    said = re.sub(r"\s+", " ", said).strip()
+    for heard, meant in _WHOLE:
+        found = heard.fullmatch(said)
+        if found:
+            return found.expand(meant)
+    return None

@@ -49,7 +49,7 @@ BENCH_REPEATS = 3
 
 _ASK = re.compile(r"^(?:(?:run|do|start|begin|redo|rerun|try)(?: (?:a|the|your|that|another|my))? )?"
                   r"(?:speed test|speed benchmark|benchmark|speed check)$"
-                  r"|^(?:test|check|benchmark) (?:your|my) speed$")
+                  r"|^(?:test|check|benchmark) your speed$")  # "check my speed" is the owner's internet, not his
 
 
 def is_request(text: str) -> bool:

@@ -8,6 +8,7 @@ voice commands in the background.
 """
 from __future__ import annotations
 
+import json
 import os
 import random
 import shutil
@@ -67,6 +68,11 @@ class WindowsScreensaverManager:
         # desktop at 640x480 after it was woken). The mode before a saver is put back when it ends.
         self.display = display
         self._screen_before: dict | None = None
+        # Switching the screen's mode is what froze this PC twice (2026-12-18 and 12-19, each within half a minute of an
+        # old saver starting or stopping): Wine isn't allowed to switch it (_keep_screen_mode), and a saver that still
+        # does is skipped from then on, in every BMO process (it's kept in a file).
+        self._mode_changers_path = (self.wine_prefix or self.saver_dir) / "bmo-skipped-savers.json"
+        self._screen_mode_kept = False
 
     # ------------------------------------------------------------------
     # Discovery / capability
@@ -159,8 +165,52 @@ class WindowsScreensaverManager:
         except OSError:
             return str(path.absolute())
 
+    def _mode_changers(self) -> set[str]:
+        try:
+            return set(json.loads(self._mode_changers_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError):
+            return set()
+
+    def _remember_mode_changer(self, path: Path) -> None:
+        changers = self._mode_changers() | {self._key(path)}
+        try:
+            # Whole or not at all, and on the disk before the screen is switched back (hunt 2026-12-22): this PC's
+            # freezes come right around a mode switch, and a file cut off by one (a log there is 256 zero bytes) would
+            # read as no savers skipped.
+            self._mode_changers_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._mode_changers_path.with_name(self._mode_changers_path.name + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as file:
+                file.write(json.dumps(sorted(changers), indent=1))
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(tmp, self._mode_changers_path)
+        except OSError:
+            logger.exception("Could not save the screensavers that change the screen")
+
+    def _keep_screen_mode(self, wine: str) -> None:
+        """Wine's own switches off: a saver can't change the screen's mode (Wine 9 reads these from its X11 driver
+        settings). Once per Wine folder, marked by a file in it; a failure is logged and savers still run."""
+        if self._screen_mode_kept or not self.wine_prefix:
+            return
+        mark = self.wine_prefix / "bmo-keeps-screen-mode"
+        if mark.exists():
+            self._screen_mode_kept = True
+            return
+        try:
+            for name in ("UseXRandR", "UseXVidMode"):
+                subprocess.run([wine, "reg", "add", r"HKCU\Software\Wine\X11 Driver", "/v", name, "/t", "REG_SZ",
+                                "/d", "N", "/f"], env=self._environment(), stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True)
+            mark.write_text("UseXRandR=N UseXVidMode=N\n", encoding="utf-8")
+            self._screen_mode_kept = True
+            logger.info("Screensavers can no longer change the screen's mode (Wine settings)")
+        except (OSError, subprocess.SubprocessError):
+            logger.exception("Could not stop Wine changing the screen's mode")
+            self._screen_mode_kept = True  # tried once in this BMO: a slow or broken Wine doesn't hold up every saver
+
     def _choose(self, savers: list[Path]) -> Path | None:
-        healthy = [p for p in savers if self._key(p) not in self._quarantined]
+        changers = self._mode_changers()
+        healthy = [p for p in savers if self._key(p) not in self._quarantined and self._key(p) not in changers]
         if not healthy:
             return None
         if len(healthy) == 1:
@@ -176,6 +226,7 @@ class WindowsScreensaverManager:
         if not wine:
             self._last_error = "Wine is not installed or not on PATH."
             return False
+        self._keep_screen_mode(wine)
         self._remember_screen_locked()
         try:
             # Some classic savers load BMP/DLL/INI companions using relative
@@ -203,7 +254,7 @@ class WindowsScreensaverManager:
         return True
 
     def _stop_locked(self, *, expected: bool = True) -> None:
-        proc = self._proc
+        proc, ran = self._proc, self._current_path
         if proc is None:
             self._current_path = None
             return
@@ -230,7 +281,7 @@ class WindowsScreensaverManager:
             self._started_monotonic = 0.0
             if not expected:
                 self._unexpected_exit = True
-            self._restore_screen_locked()
+            self._restore_screen_locked(ran)
 
     def _remember_screen_locked(self) -> None:
         if self.display is None or self._screen_before is not None:
@@ -240,7 +291,7 @@ class WindowsScreensaverManager:
         except Exception:
             self._screen_before = None
 
-    def _restore_screen_locked(self) -> None:
+    def _restore_screen_locked(self, ran: Path | None = None) -> None:
         before, self._screen_before = self._screen_before, None
         if not before or self.display is None:
             return
@@ -249,6 +300,8 @@ class WindowsScreensaverManager:
             same = now and all(now.get(k) == before.get(k) for k in ("output", "width", "height"))
             if same:
                 return
+            if ran is not None:
+                self._remember_mode_changer(ran)  # never chosen again: a mode switch is what froze the PC
             ok, _ = self.display.set_mode(before["output"], before["width"], before["height"],
                                           float(before.get("current_rate") or 0.0))
             logger.info("Screen put back to {}x{} after a screensaver changed it to {} ({})",
@@ -294,7 +347,7 @@ class WindowsScreensaverManager:
         self._proc = None
         self._current_path = None
         self._started_monotonic = 0.0
-        self._restore_screen_locked()
+        self._restore_screen_locked(path)
 
         # A valid classic .scr can also exit inside the startup grace window if
         # the user moves the mouse or types immediately after it launches. Check

@@ -21,7 +21,7 @@ _START_FILLER = re.compile(
     r"^(?:um|uh|er|erm|hmm|well|so|okay|ok|alright|all right|now|just|yeah|yes|oh|hey|and|then|please|actually|"
     r"maybe|right|alrighty|okay so|ok so)\s+")
 _POLITE = re.compile(
-    r"^(?:would you mind|do you mind|(?:can|could|would|will) you(?: please)?(?: just)?|(?:can|could|shall) we|"
+    r"^(?:would you mind|do you mind|(?:can|could|would|will) you(?: please)?(?: just)?|(?:can|could|shall) we|(?:can|could|may) i|"
     r"i want(?: you)? to|i wanna|i want|id like(?: you)? to|i would like(?: you)? to|i need(?: you)? to|you need to|"
     r"you can|lets|let us|go ahead and|how about we|we want to|we wanna|i feel like|im gonna|im going to|"
     r"i am going to|time to|try to|please|"
@@ -106,6 +106,27 @@ def clean(text: str) -> str:
     said = re.sub(r"^(?:post|pause|close|quit|exit|stop|end)(?: the| this| my)? (?:cane|gain|came|gate|gang|gave|gay|"
                   r"games|gam)$", "close the game", said)
     said = re.sub(r"^post the game$", "close the game", said)
+    # Over a movie's sound (live 2026-12-19): "we're wind one minute" for "rewind one minute", "stop the shell" for "stop
+    # the show" (apostrophes are gone by now: "we're" is "were").
+    said = re.sub(r"^(?:were|we|re) wind\b", "rewind", said)
+    # And "we'll wind", or "wind" alone (made up with a voice and BMO's Whisper, 2026-12-22): a player command only
+    # does anything while something plays.
+    said = re.sub(r"^(?:well )?wind\b(?! down\b)", "rewind", said)
+    # "Skip, I had 30 seconds" for "skip ahead 30 seconds" (the same way): "I had" after a jump is "ahead".
+    said = re.sub(r"^((?:skip|jump|go|move|fast forward)(?: (?:it|this|the movie|the show|the episode|the video|the song))?) "
+                  r"i had\b", r"\1 ahead", said)
+    said = re.sub(r"^(stop|close|end|pause|quit|exit|turn off) (the |this )?(?:shell|shoe|shelf)$", r"\1 \2show", said)
+    # "Skip ahead one minute in the song" and Whisper's "fast forward in hour and ten minutes" for "an hour" (the owner's
+    # own requests, 2026-12): the place named at the end goes, and "in hour" after a jump is "an hour".
+    said = re.sub(r" in (?:the|this) (?:song|track|movie|show|episode|video|film|cartoon)$", "", said)
+    said = re.sub(r"^((?:fast )?forward|skip(?: ahead| forward| back)?|jump(?: ahead| forward| back)?|rewind|go (?:back|ahead|forward)) "
+                  r"in (hours?)\b", r"\1 an \2", said)
+    # "Rewind the movie two minutes", "skip it ahead 5 minutes" (live 2026-12-19: "I didn't catch that"): what's named
+    # between the verb and how far goes, so the rest reads as usual.
+    said = re.sub(r"^(skip|jump|go|fast forward|forward|rewind|go back|back up|move|seek|skip back|jump back) "
+                  r"(?:it|this|that|(?:the|this|that|my) (?:movie|show|episode|video|film|cartoon)) "
+                  r"(?=(?:ahead|forward|back|backward|backwards|by|to|half|an? |\d|[a-z]+ (?:seconds?|secs?|minutes?|mins?|hours?)\b))",
+                  r"\1 ", said)
     return said
 
 
@@ -117,18 +138,26 @@ _GAME_PLAY = re.compile(
     r"(?: (?:on|in) (?:the )?(?:gamecube|game cube|dolphin))?$")
 _NOT_A_GAME = {"games", "game", "a game", "the game", "game library", "the game library", "gamecube", "game cube",
                "dolphin", "the games", "my games", "some games", "video games", "emulator", "the emulator",
-               "library", "the library", "game library", "games library", "menu", "the menu"}
+               "library", "the library", "game library", "games library", "menu", "the menu",
+               # Not names (hunt 2026-12-22: "play all" asked the game launcher for a game called "all")
+               "all", "everything", "them all", "all of them", "it all", "a random one", "whatever", "it", "that", "this",
+               "something else", "anything else", "a different song", "a different one", "another song",
+               "my favorites", "my favourites", "favorites", "favourites"}
 
 
 def game_request(text: str) -> tuple[str, bool] | None:
     """(name, sure) for "play Zelda", "let's play Smash Bros", "fire up Custom Robo", "launch the game Zelda".
     sure: said with play / launch, so a game was meant even if none matches; with the other verbs only a game BMO
     has counts (so "open Firefox" stays an app)."""
+    # "Can I play outside?" is a question, not a game to look for (hunt 2026-12-22): asked that way, only a game BMO
+    # has counts.
+    asked = re.search(r"\b(?:can|could|may) i\b", _words(text))
+
     def parse(said):
         found = _GAME_PLAY.match(said)
         if not found or found.group("what") in _NOT_A_GAME:
             return None
-        return found.group("what"), found.group("verb") in ("play", "launch", "go play")
+        return found.group("what"), found.group("verb") in ("play", "launch", "go play") and not asked
     return first(text, parse)
 
 
@@ -155,7 +184,10 @@ _CONTINUE = re.compile(
     r"^(?:(?:continue|keep|resume|go back to|get back to|carry on|finish|start) watching|"
     r"pick up where (?:i|we) left off|(?:play|put on|start) (?:what|whatever) (?:i|we) (?:was|were) watching|"
     r"(?:continue|resume|finish) (?:my|the|our) (?:movie|show|episode|video|film)|"
-    r"(?:play|continue|resume) where (?:i|we) left off|where (?:was i|were we))$")
+    r"(?:play|continue|resume) where (?:i|we) left off|where (?:was i|were we)|"
+    # "Play the next episode" with nothing on (hunt 2026-12-22: the game launcher looked for a game called "the next
+    # episode"); with a show on, it's the player's Next.
+    r"(?:play|put on|start|watch) (?:the )?next episode|(?:play|put on|watch) (?:another|one more) episode|next episode)$")
 
 
 def continue_watching(text: str) -> bool:

@@ -213,6 +213,9 @@ class _StreamingSpeechPipeline:
         self._start()
         self._queued_any = True
         self.text_queue.put(chunk)
+        spoken = getattr(self.chat, "_spoken_now", None)
+        if isinstance(spoken, list):
+            spoken.append(chunk)  # what he said this turn, for "repeat what you just said" (2026-12-22)
         return True
 
     def cancel_pending(self):
@@ -1235,6 +1238,8 @@ class Chat:
         if (asked.get("action") == "list" and not re.search(r"\b(?:timers?|reminders?|alarms?)\b", command, re.I)
                 and self._movie_running()):
             return False  # "how long is left" over a movie is the movie's (2026-12-15)
+        if asked.get("action") == "passed":
+            return self._say_local(command, "That time has already passed today. Say it again with another time.")
         if asked.get("action") == "repeating":
             return self._say_local(command, "I can only do one-time reminders for now. Say it for one time, like: "
                                             "remind me at 8 to water the plants.")
@@ -1269,6 +1274,71 @@ class Chat:
     def _personal_notes(self):
         from systems.personal_memory import PersonalNotes
         return PersonalNotes(config.PERSONAL_NOTES_PATH, creator=getattr(config, "BMO_CREATOR", ""))
+
+    # "Repeat what you just said" and "repeat after me ..." (live 2026-12-19: tried about 25 times while filming; Main
+    # reworded his answer every time, and added its own words to what it was asked to say): BMO's own, word for word.
+    _REPEAT_LAST = re.compile(r"^(?:(?:can|could|would) you |please |hey |okay |ok |now |sorry )*(?:repeat (?:what you (?:just )?"
+                              r"said|that|it|yourself|the last thing you said|your last answer)|say (?:that|it) (?:again|one more "
+                              r"time)|what did you (?:just )?say|come again|pardon(?: me)?|one more time|repeat|sorry what|"
+                              # More ways (hunt 2026-12-22): "I didn't catch that", "sorry, what?", "say that one more time"
+                              r"i didn(?:'| )?t (?:catch|hear|get) (?:that|it|you|what you said)|i missed (?:that|what you said))"
+                              r"(?: (?:please|exactly|again|word for word|one more time|for me))*$")
+    _REPEAT_AFTER = re.compile(r"^\W*(?:(?:can|could|would) you |please |now |okay |ok )*(?:repeat[.,]? after me|repeat exactly what i "
+                               r"say|repeat exactly(?: after me)?|repeat what i['’]?(?:m| am)? (?:about to )?say(?: exactly)?|"
+                               r"say exactly what i say|say this exactly|say after me)\b(?P<rest>.*)$", re.I | re.S)
+    _REPEAT_FILLER = re.compile(r"^(?:[\s,.:;!?-]+|exactly\b|word for word\b|with no (?:extra|added) words\b|no (?:extra|added) "
+                                r"words\b|(?:and )?don['’]?t add anything\b|without adding anything\b|and nothing else\b|"
+                                r"please\b)", re.I)
+
+    # "Call 911" (hunt 2026-12-22): it went to Main like any request; BMO can't call anyone, and that has to be said
+    # plainly and at once, never left to a brain's wording.
+    _QUIET_PLEASE = re.compile(r"^(?:(?:please|ok|okay|hey|now)\s+)*(?:be quiet|shut up|hush|quiet|shh+|stop talking|"
+                               r"zip it|that s enough talking|thats enough talking|no more talking)(?:\s+(?:please|now|bmo|bemo))*$")
+
+    _EMERGENCY_CALL = re.compile(r"^(?:(?:please|hey|quick|quickly|now)\s+)*(?:call|dial|phone|ring|get|text)\s+(?P<who>9\s?1\s?1|nine one one|"
+                                 r"1\s?1\s?2|9\s?9\s?9|the police|the cops|an ambulance|the fire department|the fire brigade|"
+                                 r"emergency services|an emergency|for help)\b.*$", re.I)
+
+    def _handle_emergency_call(self, command):
+        found = self._EMERGENCY_CALL.match(re.sub(r"[,.!?]+", " ", str(command)).strip())
+        if not found:
+            return False
+        number = re.sub(r"\s", "", found.group("who")) if re.match(r"[0-9]", found.group("who")) else ""
+        number = {"nineoneone": "911"}.get(number, number) or ("911" if "nine one one" in found.group("who").lower() else "")
+        logger.warning("EMERGENCY call asked for; BMO can't call")
+        return self._say_local(command, f"I can't make phone calls. Please call {number or 'for help'} from a phone right away.")
+
+    def _handle_repeat(self, command):
+        waiting = getattr(self, "_repeat_waiting", 0.0)
+        if waiting:
+            self._repeat_waiting = 0.0
+            if time.monotonic() < waiting and str(command).strip():
+                return self._say_local(command, str(command).strip())  # the words after "repeat after me", alone
+        if self._game_or_video_open():
+            return False  # "say that again" over a movie goes back in the movie
+        plain = re.sub(r"\s+", " ", re.sub(r"[^\w\s']", " ", str(command).lower())).strip()
+        if self._REPEAT_LAST.match(plain):
+            last = getattr(self, "_last_spoken", "") or ""
+            logger.info("REPEAT last answer ({} words)", len(last.split()))
+            return self._say_local(command, last or "I haven't said anything yet.")
+        found = self._REPEAT_AFTER.match(str(command).strip())
+        if not found:
+            return False
+        rest, previous = found.group("rest"), None
+        while rest != previous:
+            previous, rest = rest, self._REPEAT_FILLER.sub("", rest, count=1)
+        rest = rest.strip()
+        if rest:
+            logger.info("REPEAT after the owner ({} words)", len(rest.split()))
+            return self._say_local(command, rest)
+        # "Repeat after me." on its own: the next thing said, without Hey BMO.
+        self._repeat_waiting = time.monotonic() + 20.0
+        self._say_local(command, "Go ahead.")
+        try:
+            self.voice_gate.followup_armed_until = time.monotonic() + 15.0
+        except Exception:
+            pass
+        return True
 
     def _handle_personal_memory(self, command):
         """General memory (2026-10-24): BMO saves, reads back and forgets the owner's own words himself."""
@@ -1320,6 +1390,24 @@ class Chat:
             return bool(self._player().running())
         except Exception:
             return False
+
+    _CODING_TOOLS = re.compile(r"^(?:(?:please|can you|could you|hey|bmo|bemo) )*(?:install|add|set up|setup|get|download|finish installing|"
+                               r"retry installing|reinstall|put in)(?: the| my| all the| all my)? (?:coding|programming|code|developer) "
+                               r"(?:tools|languages|packages|extras|stuff|libraries)(?: again| now)?$")
+
+    def _handle_coding_tools(self, command):
+        """"Install the coding tools" (2026-12-22): after an update they're added once, behind one administrator prompt;
+        if that prompt was missed or refused, this asks again instead of waiting for the next update."""
+        if not self._CODING_TOOLS.match(self._plain_words(command)):
+            return False
+        from systems.updates import default_updater
+        try:
+            line = default_updater().start_coding_packages().strip()
+        except Exception:
+            logger.exception("Could not start the coding tools")
+            line = ""
+        logger.info("CODING TOOLS {}", "started" if line else "already there")
+        return self._say_local(command, line or "The coding tools are all installed.")
 
     def _handle_update_command(self, command):
         """'Hey BMO, check for updates' (installer plan I5): signed releases only; installing needs Hey BMO, yes."""
@@ -1517,12 +1605,20 @@ class Chat:
         music on and no video, a plain "pause", "stop" or "next" is the music's."""
         from systems import library, music
         asked = music.request(command)
-        if asked is None and music.request(command, playing=True):
+        # Only with no video or game on (hunt 2026-12-22: with the music paused for a movie, "pause" and "stop" went to
+        # the music and the movie carried on; the movie's own handler comes after this one).
+        if asked is None and music.request(command, playing=True) and not self._game_or_video_open():
             state = self._music("status")
             if state.get("playing") or state.get("paused"):
                 asked = music.request(command, playing=True)
         if asked is None:
-            return False
+            # "Put on Queen", "listen to Bohemian Rhapsody", "I want to hear Queen" (hunt 2026-12-22: Main): a song or an
+            # artist by its whole name, as "play" finds them; anything else carries on to the movies and the rest.
+            named = re.match(r"^(?:put on|listen to|i want to hear|i wanna hear|let me hear|can i hear)\s+(?P<what>.+)$",
+                             self._plain_words(command).replace("'", ""))
+            if named and not self._game_or_video_open() and self._play_by_name(command, named["what"], True):
+                return True
+            return self._music_cant(command) or self._seek_in_song(command)
         if asked in ("play all", "shuffle"):
             paths = [str(p) for p in music.songs(getattr(config, "MUSIC_DIRS", []))]
             if not paths:
@@ -1534,8 +1630,8 @@ class Chat:
                                    else f"Playing your music, starting with {reply.get('song')}.")
         if asked == "what":
             state = self._music("status")
-            if not state.get("song") and self._player().running():
-                return False  # a movie's on: "what's playing" is the movie's (_handle_media_command)
+            if (not state.get("song") or state.get("paused")) and self._player().running():
+                return False  # a movie's on: "what's playing" is the movie's (_handle_media_command), paused music too
             if not state.get("ok"):
                 return self._say_local(command, self._MUSIC_DOWN)
             return self._say_local(command, f"This is {state['song']}." if state.get("song") else "No music is playing.")
@@ -1555,8 +1651,8 @@ class Chat:
 
     _VAGUE_WATCH = re.compile(r"^(?:a |an |some |something to |anything to )?(?:movie|movies|film|films|show|shows|cartoon|"
                               r"cartoons|tv|watch|something to watch)$")
-    _VAGUE_LISTEN = re.compile(r"^(?:a |an |some |any )?(?:song|songs|tune|tunes|track|tracks|something|anything|"
-                               r"something good|anything good)$")
+    _VAGUE_LISTEN = re.compile(r"^(?:me )?(?:a |an |some |any )?(?:song|songs|tune|tunes|track|tracks|something|anything|"
+                               r"something good|anything good)$")  # "play me a song" (hunt 2026-12-22) too
     _AGAIN = re.compile(r"^(?:it|that|this|the song|that song|this song|the last song) (?:again|over)$")
 
     def _play_by_name(self, command, what, sure):
@@ -1577,10 +1673,12 @@ class Chat:
                     reply = self._music("next")
                 return self._say_local(command, f"{reply.get('song') or state['song']}, again.")
             return self._say_local(command, "Play what again? Say play music, or continue watching.")
-        if not sure:
-            return False
+        if not sure or self._game_named(what):
+            return False  # a game by that very name comes before a song (2026-12-22)
         try:
             found, by = music.find(what, getattr(config, "MUSIC_DIRS", []))
+            if not found and what.startswith("me "):  # "play me Bohemian Rhapsody" (hunt 2026-12-22)
+                found, by = music.find(what[3:], getattr(config, "MUSIC_DIRS", []))
         except OSError:
             found, by = [], ""
         if not found:
@@ -1592,6 +1690,85 @@ class Chat:
         if by == "song" or len(found) == 1:
             return self._say_local(command, f"Playing {reply.get('song')}.")
         return self._say_local(command, f"Playing {len(found)} songs, starting with {reply.get('song')}.")
+
+    @staticmethod
+    def _game_named(what):
+        """One of BMO's games has exactly this name (not the launcher's close-enough match)."""
+        try:
+            from systems.games import GameLibrary, _norm
+            wanted = _norm(what)
+            return bool(wanted) and any(_norm(g.title) == wanted or _norm(Path(g.filename).stem) == wanted
+                                        for g in GameLibrary(config.GAME_ROOT, config.APP_ROOT).scan())
+        except Exception:
+            return False
+
+    _SONG_RESTART = re.compile(r"^(?:(?:please|can you|could you) )*(?:(?:restart|replay) (?:the|this|that|my) (?:song|track|tune)|"
+                               r"start (?:the|this|that) (?:song|track|tune) (?:over|again)|(?:go |skip |jump )?(?:back )?to the "
+                               r"(?:start|beginning|top) of (?:the|this|that) (?:song|track|tune)|(?:play )?(?:the|this|that) "
+                               r"(?:song|track|tune) from the (?:start|beginning|top))(?: please)?$")
+
+    _NO_SHUFFLE = re.compile(r"^(?:(?:please|can you|could you) )*(?:turn off (?:the )?shuffle|turn (?:the )?shuffle off|shuffle off|"
+                             r"stop shuffling|unshuffle|no (?:more )?shuffle|no shuffling|play (?:them|it|the songs) in order)$")
+    _ON_REPEAT = re.compile(r"^(?:(?:please|can you|could you) )*(?:(?:repeat|loop) (?:this|the|that) (?:song|track|tune)|put (?:this|the|"
+                            r"that) (?:song|track|tune|it) on (?:repeat|loop)|turn on repeat|turn repeat on|repeat on|loop it|"
+                            r"keep playing this song)$")
+
+    def _music_cant(self, command):
+        """"Turn off shuffle" and "repeat this song" with music on (hunt 2026-12-22): Main could say it did; the player
+        can do neither yet."""
+        said = self._plain_words(command).replace("'", "")
+        if not (self._NO_SHUFFLE.match(said) or self._ON_REPEAT.match(said)):
+            return False
+        state = self._music("status")
+        if not state.get("song") or state.get("radio"):
+            return False
+        if self._NO_SHUFFLE.match(said):
+            return self._say_local(command, "I can't turn shuffle off in the middle. Say play music to hear them in order.")
+        return self._say_local(command, "I can't repeat a song yet. Say play it again when it's done.")
+
+    _NAMES_A_VIDEO = re.compile(r"\b(?:movie|video|show|episode|film|cartoon|tv|player|playback|playing|thing)\b")
+    # Followed by how far, or (only for the verbs that can't mean the next song) by nothing: "skip the song" stays next.
+    _SONG_NAMED = re.compile(r"^((?:fast )?forward|skip(?: ahead| forward| back)?|jump(?: ahead| forward| back)?|rewind|"
+                             r"go(?: back| ahead| forward)?|back up|move|seek) (?:the|this|my) (?:song|track|music)"
+                             r"(?= (?:ahead|forward|back|backward|backwards|by|to|half|an?|\d+|[a-z]+ (?:seconds?|secs?|"
+                             r"minutes?|mins?|hours?))\b)|^(rewind|fast forward|go back|back up) (?:the|this|my) (?:song|track|music)$")
+
+    def _seek_in_song(self, command):
+        """"Rewind", "fast forward", "skip ahead 30 seconds", "go to 2 minutes" while music plays and no video is on (live
+        2026-12-18: "fast forward one minute" went to Main). False when no music is on."""
+        from systems import media
+        plain = self._plain_words(command).replace("'", "")
+        # "Rewind the song two minutes", "skip the song ahead 30 seconds" (hunt follow-up 2026-12-22: Main took them):
+        # the song named between the verb and how far goes, as the movie's does. "Skip the song" is still the next one.
+        heard = self._SONG_NAMED.sub(lambda m: m.group(1) or m.group(2), plain)
+        control = media.control_command(heard)
+        position = media.position_command(heard)
+        # A jump, a place or a restart that names a video is the movie's, music on or not (hunt follow-up 2026-12-22:
+        # "rewind the movie two minutes" rewound the song).
+        if self._NAMES_A_VIDEO.search(plain):
+            return False
+        restart = self._SONG_RESTART.match(plain) or (control and control[0] == "Restart")
+        if not ((control and control[0] == "Seek") or (position is not None and position != media.END) or restart):
+            return False
+        if self._game_or_video_open():
+            return False  # the movie's
+        state = self._music("status")
+        if not state.get("song"):
+            return False
+        if state.get("radio"):
+            return self._say_local(command, "I can't skip around in a radio station. Say next station for another one.")
+        if restart:  # "restart the song", "start over", "go to the beginning" (hunt 2026-12-22: Main took them)
+            reply = self._music("again")
+            if not reply.get("ok"):  # a Supervisor from before 1.40: back one and on one is the same song again
+                self._music("previous")
+                self._music("next")
+            self.state = State.READY
+            return True
+        reply = self._music("seek", **({"to": position} if position is not None else {"seconds": control[1]}))
+        if not reply.get("ok"):  # a Supervisor from before this (it's restarted at the next login)
+            return self._say_local(command, "I can't skip within a song yet. Say next song to skip it.")
+        self.state = State.READY  # the music jumping is the answer
+        return True
 
     def _radio_play(self, command, stations, said):
         """Hand the stations to the music player (the first one plays); `said` is what BMO says, with {name}."""
@@ -1650,6 +1827,13 @@ class Chat:
                 return self._say_local(command, "You haven't saved any stations yet. While one plays, say save this "
                                                 "station.")
             return self._radio_play(command, saved, "Your stations. First, {name}.")
+        if what == "list":
+            names = [s.get("name", "a station") for s in stations.saved()]
+            if not names:
+                return self._say_local(command, "You haven't saved any stations yet. While one plays, say save this "
+                                                "station.")
+            listed = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+            return self._say_local(command, f"Your saved stations are {listed}. Say play my stations to hear them.")
         if not state:
             return self._say_local(command, self._MUSIC_DOWN)
         if not on_radio:
@@ -1706,6 +1890,22 @@ class Chat:
             if not now or not now[2]:
                 return self._say_local(command, "I can't tell how long it is.")
             return self._say_local(command, f"About {media.spoken_time(max(0.0, now[2] - now[1]))} left.")
+        if running and re.fullmatch(r"(?:play it again|replay it|play (?:it|that) back)", media._plain(command)):
+            # Over a movie, the last bit again as "play that again" (hunt 2026-12-22: "Play what again? Say play music");
+            # with only music on, "play it again" is still the song from its start.
+            ok = player.seek(-media.BACK_SECONDS)
+            return self._say_local(command, "Okay." if ok else "The player didn't answer.")
+        if running and media.where_in_request(command):
+            now = player.now_playing()
+            if not now:
+                return self._say_local(command, "I can't tell what's on right now.")
+            left = f", with about {media.spoken_time(max(0.0, now[2] - now[1]))} left" if now[2] else ""
+            return self._say_local(command, f"We're {media.spoken_time(now[1])} in{left}.")
+        if running and media.length_request(command):
+            now = player.now_playing()
+            if not now or not now[2]:
+                return self._say_local(command, "I can't tell how long it is.")
+            return self._say_local(command, f"It's {media.spoken_time(now[2])} long.")
         if running and media.subtitles_request(command):
             # The player's subtitles aren't something BMO can reach (2026-12-15: it went to Main, who can't either).
             return self._say_local(command, "I can't change the movie's subtitles. Press V on the keyboard to turn "
@@ -1744,10 +1944,34 @@ class Chat:
         from systems import media_phrases
         if not running and media_phrases.continue_watching(command):
             return self._continue_watching(command)
+        if not running and not self._game_or_video_open() and re.search(
+                r"\b(?:movie|video|show|episode|film|cartoon)\b", self._plain_words(command)):
+            # "Rewind the movie two minutes", "pause the show", "stop the movie" with none on (hunt follow-up
+            # 2026-12-22): Main, which can't see the player, could say it did.
+            control = media.control_command(command)
+            if (control and control[0] in ("Pause", "Stop", "Restart", "Seek")) or media.position_command(command) is not None:
+                return self._say_local(command, "There's no movie or show on.")
+        if not running and self._LAST_WATCHED.match(media._plain(command)):
+            # "What was I watching?" (hunt 2026-12-22: Main, which can't know): the last thing on, from his own memory
+            last = media.LastPlayed(config.MEDIA_STATE_PATH).last()
+            if not last:
+                return self._say_local(command, "I don't know what you were watching yet. Say play, and its name.")
+            return self._say_local(command, f"The last thing you watched was {media.describe(Path(last)).spoken}. Say continue "
+                                            "watching to pick it up.")
         wanted = media.play_request(command)
         if not wanted:
             return False
         return self._play_video(command, wanted, from_start=media.from_start(command))
+
+    _LAST_WATCHED = re.compile(r"^(?:what was i watching|what were we watching|what did (?:i|we) (?:watch|see) last|what did (?:i|we) "
+                               r"last watch|whats? (?:is |was )?the last (?:thing|movie|show|episode|video|cartoon) (?:i|we) (?:watched|saw)|"
+                               r"what (?:movie|show|episode|cartoon) was i watching)$")
+
+    _ALREADY_CLOSED = re.compile(r"^(?:(?:please|can you|could you) )*(?:close|clothes|hide|exit|dismiss|get rid of|take away|turn off|"
+                                 r"shut off|put away) (?:the |this |that |my )?(?:weather(?: window| screen| station| forecast| map)?|"
+                                 r"forecast|radar|weather radar|rain map|map|sky|night sky|moon|space station|events|space events|"
+                                 r"planets|stars|help(?: screen| center| menu| page)?|commands|command list|library|movie library|"
+                                 r"music library|game library|games library|movie list|song list)$")
 
     def _handle_library_command(self, command):
         """'show my movies' / 'show my games'; while one is on the screen: scroll, 'play number 3', close."""
@@ -1784,6 +2008,10 @@ class Chat:
         if view is None or not view.active:
             if library.command(command) and library.command(command)[0] == "play":
                 return self._say_local(command, "Say, show my movies, or show my games, and then the number.")
+            if self._ALREADY_CLOSED.match(self._plain_words(command)):
+                # The screen closed by itself (live 2026-12-18: "close the weather" then went to Main, which could say it
+                # closed something). Only screens: "close the game" and "close Firefox" are others'.
+                return self._say_local(command, "That's already closed.")
             return False
         action = None
         if re.fullmatch(r"(?:(?:play|watch|open|start|pick|choose|select|put on) )?(?:the )?(?:last|final|bottom) "
@@ -1791,6 +2019,14 @@ class Chat:
             # "play the last one" (2026-12-15: it went to the game launcher); before the list's own commands, which
             # took "the last one" as back a page (hunt 2026-12-16: "That's the top of the list.")
             action = ("play", len(view.items))
+        said = self._normalize_command_text(command).strip(" .!?")
+        if view.kind in ("movies", "music", "games") and view.items and self._PICK_FOR_ME.fullmatch(said):
+            # "Play a random one", "pick one for me", "surprise me" with a list up (hunt 2026-12-22: the game launcher was
+            # asked for "a random one", and "pick one for me" played number one); the music's are shuffled.
+            import random
+            action = ("shuffle", 0) if view.kind == "music" else ("play", random.randint(1, len(view.items)))
+        elif view.kind == "music" and view.items and self._PLAY_THEM_ALL.fullmatch(said):
+            action = ("play", 1)  # "play all" (it went to the game launcher): from the first song on through the rest
         action = action or library.command(command)
         if not action:
             # A list command after something misheard ("40 episodes in the season two four. Scroll down." went to Main,
@@ -1800,6 +2036,12 @@ class Chat:
                 action = library.command(last)
                 command = last if action else command
         return self._library_action(command, *action) if action and self._screen_takes(view, action) else False
+
+    _PICK_FOR_ME = re.compile(r"^(?:(?:(?:play|watch|start|pick|choose|put on|select|open) )?(?:a |any )?random (?:one|movie|show|"
+                              r"song|game|episode|thing)|(?:you )?(?:pick|choose)(?: one| something| any one)? for me|you (?:pick|"
+                              r"choose)(?: one)?|surprise me|(?:play|watch|pick|choose) (?:any|anything|any one|something)"
+                              r"(?: of them)?(?: at random)?|(?:play|watch) whatever(?: you want)?|whatever you want|anything you want)$")
+    _PLAY_THEM_ALL = re.compile(r"^play (?:all|them all|all of them|everything|all the songs|all of it|the whole list|the lot)$")
 
     @staticmethod
     def _screen_takes(view, action):
@@ -1878,6 +2120,10 @@ class Chat:
         if self.managed_display_active():
             return self._say_local(command, "Close the movie or game first, then ask me again. "
                                             "They'd throw the test off.")
+        # Asked first (2026-12-22): "do a speed test" can mean the internet's, and this leaves him deaf for ten minutes.
+        if not self._confirm_by_voice("That's my own speed test. It takes about ten minutes, and I won't hear you until "
+                                      "it's done. Start it? Say, Hey BMO, yes.", tag="SPEED_TEST", target="threads"):
+            return self._say_local(command, "Okay, I won't run it.")
         self.speak("Okay. This takes about ten minutes, and I won't hear you until I'm done.")
         result = {}
 
@@ -2238,6 +2484,8 @@ class Chat:
                 return self._say_local(command, "The supervisor is not responding.")
             if result.get("ok"):
                 self._watch_started_at = time.monotonic()
+                self._game_title = item.title  # for "what game is this?"
+                self._quiet_music_for_watching()
                 return self._say_local(command, f"Launching {item.title}.")
             return self._say_local(command, str(result.get("error") or f"I couldn't start {item.title}."))
         if item.kind == "show":
@@ -2303,11 +2551,24 @@ class Chat:
         self._watch_started_at = time.monotonic()
         queue = media.queue_for(video, videos)
         player.play_files(queue, from_start=from_start)
+        self._quiet_music_for_watching()
         memory.remember(video)
         self._start_media_watch(player, memory)
         logger.info("MEDIA playing {} ({} queued{})", video.path.name, len(queue),
                     ", from the start" if from_start else f", resuming at {int(at)} s" if at else "")
         return True
+
+    def _quiet_music_for_watching(self):
+        """A movie or game starting: the music pauses and the radio stops (hunt 2026-12-22: both played at once, with
+        nothing on the screen to stop the music). "Resume the music" carries it on after."""
+        try:
+            state = self._music("status")
+            if state.get("radio"):
+                self._music("stop")
+            elif state.get("playing"):
+                self._music("pause")
+        except Exception:
+            logger.exception("Could not quiet the music for a movie or game")
 
     def _start_media_watch(self, player, memory):
         """While the player is open, note which episode is on (systems/media.watch); a new play replaces it."""
@@ -3091,18 +3352,28 @@ class Chat:
         left him on screen, deaf, until Esc."""
         if self._update_input_locked():
             return
+        self._spoken_now = []
         try:
             self._handle_one_request(request)
         except Exception:
             logger.exception("A request failed; BMO keeps listening")
             self._say_local(request, "Sorry, something went wrong with that one.")
+        finally:
+            spoken, self._spoken_now = self._spoken_now, None
+            if spoken:
+                self._last_spoken = " ".join(spoken)
 
     # What Whisper leaves at the start of a spoken request after "Hey BMO" (voice test 2026-12-16): the tail of "BMO's",
     # a "so", or his name as it misheard it ("Kemo sent an alarm for 730 AM", "Memo opened the file manager."), and the
     # verb it misheard right after it. Only at the very start.
     # "Memo mode" is the memo's own command, not his name (hunt 2026-12-16: it became "mode").
+    # And the everyday words Whisper makes of "Hey BMO" (live 2026-12-17: "They'd be more volume 80%" went to Main, though
+    # the wake was found in the recording).
     _SAID_LEAD = re.compile(r"^\s*(?:(?:'s|so)\b[\s,.!]*|(?:hey\s+)?(?:bemo|beemo|bmo|b m o|kemo|(?:memo|demo)(?![\s,.!:]+(?:mode|done|"
-                            r"over)\b))\b[\s,.!:]*)+", re.I)
+                            r"over)\b))\b[\s,.!:]*|(?:they|he|it)['’]?d be (?:more|most)\b[\s,.!:]*|hey people\b[\s,.!:]*|"
+                            # "Go turn the brightness all the way up." (live 2026-12-22: Main): a "go" in front of what to do
+                            r"go[\s,.!]+(?=(?:turn|make|set|put|dim|mute|unmute|show|open|close|switch|change|raise|lower|"
+                            r"play|pause|start)\b))+", re.I)
 
     @classmethod
     def _as_said(cls, request):
@@ -3110,7 +3381,8 @@ class Chat:
         text = cls._SAID_LEAD.sub("", str(request))
         text = re.sub(r"^sent (an?|the|my) ", r"set \1 ", text, flags=re.I)
         text = re.sub(r"^opened (?=\w)", "open ", text, flags=re.I)
-        return text.strip() or str(request)
+        from systems.sound_alikes import whole_sentence  # Whisper's whole-sentence mishearings (2026-12-22)
+        return whole_sentence(text) or text.strip() or str(request)
 
     def _handle_one_request(self, request):
         """One question or command: BMO's own commands first, then "didn't catch", then the brain."""
@@ -3166,8 +3438,16 @@ class Chat:
             # to put off (live 2026-11-28: "Buzz" for "pause" got "I'll answer that once the game or video is off").
             question = bool(re.match(r"^\W*(?:what|whats|what's|when|where|who|why|how|is|are|can|could|do|does|will|"
                                      r"would|should|did|tell me)\b", str(request), re.IGNORECASE)) or "?" in str(request)
-            self._say_local(request, "Sorry, I didn't catch that. Say pause, play or stop." if words <= 4 and not question
-                            else f"I'll answer that once the {what} is off.")
+            # A game can't be paused or played by voice (hunt 2026-12-22: "pause" over a game got "Say pause, play or
+            # stop.", and saying pause again got the same): what works there is closing it.
+            # (A movie just started may not show yet: only a game that's really running gets the game's.)
+            hint = "Sorry, I didn't catch that. Say pause, play or stop."
+            if not movie_on and self._game_running():
+                control = media.control_command(request)
+                hint = ("I can't pause or play a game by voice. Say close the game when you're done playing."
+                        if control and control[0] in ("Pause", "Play") else
+                        "Sorry, I didn't catch that. Say close the game when you're done playing.")
+            self._say_local(request, hint if words <= 4 and not question else f"I'll answer that once the {what} is off.")
             return
         if self._handle_local_command(request):
             return
@@ -3231,17 +3511,23 @@ class Chat:
         # "Go to 10 minutes", "how much time is left?", "turn on subtitles" too (voice test 2026-12-16: dropped as "not a
         # game or video command" while the episode played).
         if (media.control_command(request) or media.position_command(request) is not None
-                or media.time_left_request(request) or media.subtitles_request(request)
+                or media.time_left_request(request) or media.length_request(request) or media.subtitles_request(request)
+                or media.where_in_request(request)
                 or media_phrases.close_game(request, game_on=True)):
             return True
         # And what's on, the sound said any way, good night, timers, reminders and alarms, and the time (hunt
         # 2026-12-16: "what am I watching?", "it's too loud" and "set a timer" got "I'll answer that once the movie is
         # off" or "I didn't catch that"). None of them goes to a brain.
+        from systems import brightness
         from systems.grounding import CLOCK_TOPICS, live_data_topic
         plain = reminders.plain(request)
         waiting = getattr(self, "_reminder_waiting", None)
+        # The screen's brightness too (hunt 2026-12-22: "dim the screen" over a movie was "Sorry, I didn't catch that").
         return bool(media.what_on_request(request) or sound.parse_sound_command(request) is not None
-                    or self._is_good_night(request) or reminders.parse(request) is not None
+                    or brightness.parse(request) is not None
+                    or self._EMERGENCY_CALL.match(re.sub(r"[,.!?]+", " ", str(request)).strip())  # over a movie too
+                    or self._is_good_night(request) or self._is_sleep_command(self._normalize_command_text(request))
+                    or reminders.parse(request) is not None
                     or self._REMINDER_LIKE.match(plain) or live_data_topic(str(request)) in CLOCK_TOPICS
                     or (waiting and time.monotonic() < waiting["until"]))
 
@@ -3628,6 +3914,11 @@ class Chat:
         text = re.sub(r"[^a-z0-9.\- ]+", " ", text)
         return re.sub(r"\s+", " ", text).strip()
 
+    _SLEEP_LATER = re.compile(r"^(?:(?:you can|please|can you|could you) )?(?:go (?:back )?to sleep|go to bed|sleep|take a nap|nap|"
+                              r"turn (?:yourself )?off|shut (?:yourself )?down)(?: now)?(?: in (?:\d+|an?|half an?|one|two|three|"
+                              r"four|five|ten|fifteen|twenty|thirty|forty|sixty|a few|a couple of)\b.*| (?:after|when|once) .+| at "
+                              r"(?:\d+|noon|midnight|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b.*)$")
+
     @staticmethod
     def _is_sleep_command(normalized):
         """"go to sleep", also after a misheard "Hey BMO" ("Ybemo, go to sleep.") and as the first sentence when
@@ -3637,6 +3928,17 @@ class Chat:
         said = normalized.strip(" .!?")
         said = re.sub(r"^(?:(?:hey|hi|a|okay|ok|ay|y)\s*)?(?:bemo|beemo|bmo|be mo|bima|beema)\b[\s,.!]*", "", said).strip(" .!?")
         if said in phrases:
+            return True
+        # With a word or two after it (live 2026-12-18: "go to sleep for now" went to Main and he stayed up).
+        trimmed = re.sub(r"(?:[\s,]+(?:for now|now|please|buddy|bud|pal|little buddy|my friend|for a while|for a bit|"
+                         r"for the night|for tonight|okay|ok|thanks|thank you|bmo|bemo|beemo))+$", "", said).strip(" .!?,")
+        if trimmed != said and trimmed in phrases:
+            return True
+        # Whisper's broken "Hey BMO" in front ("He'd be my go to sleep", "Hey B-Melt, go to sleep": both refused over a
+        # movie): only wake-like words, so "my kids go to sleep at 8" isn't taken.
+        garbled = re.match(r"^((?:(?:hey|hi|he|hed|he'd|d|a|ay|b|be|bee|my|melt|nemo|mo|me|beam|bemo|beemo|bmo|okay|ok|y)[\s,.-]+){1,4})"
+                           r"(?P<rest>.+)$", said)
+        if garbled and len(garbled.group("rest").split()) > 1 and garbled.group("rest").strip(" .!?,") in phrases:
             return True
         first = re.split(r"[.!?]\s+", said, maxsplit=1)[0].strip(" .!?")
         return first != said and len(first.split()) > 1 and first in phrases
@@ -4107,11 +4409,14 @@ class Chat:
         re.compile(r"\bi\s+(?:want|need|would like)\s+(?:the\s+|my\s+)?weather\s+(?:location\s+)?(?:set\s+)?(?:to|for|in)\s+(?P<place>.+)", re.I),
         re.compile(r"\buse\s+(?P<place>.+?)\s+for\s+(?:the\s+|my\s+)?weather\b", re.I),
         re.compile(r"\bmy\s+weather\s+location\s+(?:is|should be)\s+(?P<place>.+)", re.I),
+        # "Set my location to Seattle" (hunt 2026-12-22: it got "I don't have GPS ... unless you tell me")
+        re.compile(r"\b(?:set|change|update)\s+(?:my\s+)?(?:location|town|city)\s+(?:to|as)\s+(?P<place>.+)", re.I),
+        re.compile(r"^\W*my\s+(?:location|town|city)\s+(?:is|should be)\s+(?P<place>.+)", re.I),
     )
     _WEATHER_ASK_SAVED = re.compile(
         r"\b(?:what|which|where)\b.*\b(?:town|city|place|location|zip)\b.*\bweather\b"
         r"|\b(?:what|where)\W*s?\s*(?:is\s+)?(?:my|the)\s+weather\s+location\b", re.I)
-    _WEATHER_FORGET = re.compile(r"\b(?:forget|clear|remove|delete)\s+(?:my\s+|the\s+)?weather\s+location\b", re.I)
+    _WEATHER_FORGET = re.compile(r"\b(?:forget|clear|remove|delete)\s+(?:my\s+|the\s+)?(?:weather\s+)?location\b", re.I)
     _WEATHER_SETUPISH = re.compile(r"\bweather\b.*\b(?:set|location|zip|town|city)\b|\b(?:set|zip|town|city)\b.*\bweather\b", re.I)
 
     @staticmethod
@@ -4237,6 +4542,36 @@ class Chat:
         except WeatherError as exc:
             logger.warning("WEATHER fetch failed: {}", exc.__cause__ or exc)
             return f"{exc}, so I can't tell you the weather right now."
+
+    # "What about tomorrow?" with the weather up (hunt 2026-12-22: it went to Main, which has no forecast to read).
+    _DAY = r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+    _WEATHER_MORE = re.compile(r"^(?:(?:and|what|how)(?: about)? )?(?:for |on |in )?(?P<when>today|tonight|tomorrow(?: (?:night|"
+                               r"morning|afternoon|evening))?|the day after tomorrow|(?:this |the )?weekend|next week|"
+                               rf"(?:this |next )?{_DAY}(?: (?:night|morning|afternoon|evening))?|"
+                               # "this afternoon", "the morning", "the next few days", "Saturday and Sunday" (hunt 2026-12-22)
+                               rf"this (?:morning|afternoon|evening)|the morning|the next (?:few|couple of|two|three|four|five|\d) "
+                               rf"days|{_DAY} and {_DAY})$")
+
+    def _weather_follow_up(self, command):
+        """With the weather on the screen, a day on its own is that day's weather, for the place shown."""
+        view = getattr(self, "library_view", None)
+        if view is None or not view.active or view.kind != "weather" or not getattr(config, "ENABLE_WEATHER", True):
+            return False
+        found = self._WEATHER_MORE.match(self._plain_words(command).replace("'", ""))
+        if not found:
+            return False
+        shown = str(view.extra.get("place") or "")
+        home = self._weather_tools()[0].load()
+        where = f" in {shown.title()}" if shown and (home is None or shown != str(home.name).upper()) else ""
+        asked = f"what's the weather {found.group('when')}{where}"
+        response = self._weather_reply("weather", asked)
+        if not response:
+            return True
+        self._show_weather(asked)
+        self.state = State.RESPONDING
+        self.speak(response)
+        self._archive_local_exchange(command, response)
+        return True
 
     def _show_weather(self, command):
         """The window that goes with a weather answer (2026-11-02), even for just today: one day as a mini
@@ -6073,6 +6408,14 @@ class Chat:
                     return key
         return None
 
+    _COMPUTER_POWER = re.compile(r"^(?:please )?(?:(?:restart|reboot|turn off|shut down|shutdown|power off|power down|switch off) "
+                                 r"(?:the |this |my )?(?:computer|pc|machine|laptop)(?: now)?|(?:put|send) (?:the |this |my )?"
+                                 r"(?:computer|pc|machine|laptop) to sleep|(?:turn|shut|switch|power) (?:the |this |my )?"
+                                 r"(?:computer|pc|machine|laptop) (?:off|down))$")
+    _WHAT_GAME = re.compile(r"^(?:(?:what|which) game is (?:this|that|on|playing)|what (?:am i|are we|is he|is she) playing|"
+                            r"what game (?:am i|are we) playing|what(?: s| is) this game(?: called)?|what(?: s| is) the name of "
+                            r"(?:this|the) game)$")
+
     def _handle_supervisor_command(self, command):
         if not config.ENABLE_SUPERVISOR or not self.supervisor:
             return False
@@ -6097,7 +6440,16 @@ class Chat:
                 self.speak("The supervisor is not responding.")
             return True
 
-        if normalized in {"shutdown yourself", "shut down yourself", "shut yourself down", "turn yourself off"}:
+        if self._COMPUTER_POWER.match(normalized.strip(" .!?")):
+            # "Restart the computer" went to Main, who could play-act it (hunt 2026-12-22); the computer's power is never
+            # BMO's (only his own reload and standby, above and below).
+            return self._say_local(command, "I can't control the computer's power. Use its own menu for that.")
+        # Plain "shut down" went to Main, who could play-act it as it did "reboot" (hunt 2026-12-22). Standby, as with
+        # "shutdown yourself" (Hey BMO starts him again); never the computer's.
+        if normalized.strip(" .!?") in {"shutdown yourself", "shut down yourself", "shut yourself down", "turn yourself off",
+                                        "shut down", "shutdown", "power off", "power down", "go offline", "shut down bmo",
+                                        "shut down bemo", "turn off bmo", "turn off bemo", "turn bmo off", "turn bemo off",
+                                        "shut yourself off"}:
             self.state = State.RESPONDING
             if not self._current_turn_explicit_wake:
                 self.speak("Say Hey Bemo, shutdown yourself.")
@@ -6294,7 +6646,10 @@ class Chat:
             self._archive_local_exchange(command, response)
             return True
 
-        if normalized in {"what games do i have", "what games are installed", "list games", "game library status"}:
+        if normalized in {"what games do i have", "what games are installed", "list games", "game library status",
+                          # "How many games do I have?" (hunt 2026-12-22: Main, which can only guess)
+                          "how many games do i have", "how many games are there", "how many games have i got",
+                          "how many games do you have", "how many video games do i have"}:
             try:
                 result = self.supervisor.list_games()
                 if result.get("ok"):
@@ -6326,6 +6681,10 @@ class Chat:
             self._archive_local_exchange(command, response)
             return True
 
+        # "What game is this?" while one is on (hunt 2026-12-22: "I'll answer that once the game is off").
+        if self._WHAT_GAME.match(normalized.strip(" .!?")) and getattr(self, "_game_title", None) and self._game_running():
+            return self._say_local(command, f"This is {self._game_title}.")
+
         # "play Zelda", "let's play Smash Bros", "fire up Custom Robo" (2026-10-28): with "play" / "launch" a game was
         # meant; with "start", "open", "boot", "load" only if it is one of BMO's games (so "open Firefox" stays an app).
         if re.fullmatch(r"replay (?:it|that|this|the song|that song|this song)", normalized.strip(" .!?")):
@@ -6343,7 +6702,7 @@ class Chat:
             if found is None:
                 game = None
         if game:
-            query = game[0]
+            query = re.sub(r"^me (?=\w)", "", game[0])  # "play me Zelda" (hunt 2026-12-22)
             try:
                 result = self.supervisor.launch_game(query)
                 if result.get("ok"):
@@ -6351,6 +6710,8 @@ class Chat:
                     if getattr(self, "library_view", None) is not None:
                         self._close_screen(self.library_view)
                     title = (result.get("game") or {}).get("title") or query
+                    self._game_title = title  # for "what game is this?"
+                    self._quiet_music_for_watching()
                     response = f"Launching {title}."
                 else:
                     candidates = result.get("candidates") or []
@@ -6440,6 +6801,8 @@ class Chat:
     # videos and pictures need "folder": "open my music" is the music on BMO's screen.
     _HOME_FOLDER = re.compile(r"\b(?:my |the )?(?:(downloads?|documents?|desktop|home)(?: folder| directory)?|"
                               r"(music|videos?|movies|pictures?|photos)(?: folder| directory))\b")
+    _SHOW_FOLDER = re.compile(r"^(?:(?:show|bring up|pull up|let me see|open up)(?: me)?|what(?: s| is) in) (?:my|the) "
+                              r"(downloads?|documents?|desktop)(?: folder)?$")  # "what's in my downloads?" (hunt 2026-12-22)
     _FOLDER_NAMES = {"download": "Downloads", "document": "Documents", "desktop": "Desktop", "music": "Music",
                      "video": "Videos", "movie": "Videos", "picture": "Pictures", "photo": "Pictures"}
 
@@ -6464,6 +6827,9 @@ class Chat:
         """
         if not getattr(config, "ENABLE_APP_LAUNCHER", True):
             return False
+        shown = self._SHOW_FOLDER.match(normalized.strip(" .!?"))
+        if shown:  # "show my downloads" (the owner's own request, 2026-12: it went to Main)
+            return self._open_home_folder(command, shown.group(1))
         found = self._APP_OPEN.match(normalized)
         if not found:
             return False
@@ -7405,7 +7771,11 @@ class Chat:
         r"|what(?:'s| is) (?:inside |in )?(?:this|the|my) (?:computer|pc|machine)(?:'s hardware)?"
         r"|(?:what are )?(?:your|this computer's|the computer's|the system's|system) specs"
         r"|(?:run a |give me a |do a )?hardware (?:report|check)"
-        r"|how much (?:memory|ram) (?:do you have|does this computer have|is there))\b")
+        r"|how much (?:memory|ram) (?:do you have|does this computer have|is there)"
+        # "What computer are you running on?" (hunt 2026-12-22: Main, which can only guess)
+        r"|what (?:kind of |sort of )?(?:computer|pc|machine|hardware) (?:are you(?: running)? on|am i (?:using|on)|is this|do i have)"
+        r"|what (?:kind of |sort of )?(?:processor|cpu|graphics card|gpu) (?:do you have|does this computer have|is this|"
+        r"are you (?:running )?on))\b")
 
     _SETTING_KEEP = re.compile(r"^(?:keep it|keep that|keep|save it|looks good|that's good|good|perfect|"
                                r"done|yes|that's fine|fine|lock it in)$")
@@ -7446,6 +7816,25 @@ class Chat:
         if target is not None and parsed.get("big"):
             target = desktop_settings.step(levels, target, parsed["dir"]) or target
         return target
+
+    def _handle_brightness(self, command):
+        """"Turn down the screen brightness", "dim the screen", "brightness 70 percent" (2026-12-22, systems/brightness.py)."""
+        from systems import brightness
+        asked = brightness.parse(command)
+        if asked is None or (asked.get("vague") and self._project_mode()):
+            return False  # "it's too dark" in project mode may be about the project's own colors
+        screen = brightness.Brightness(config.SCREEN_BRIGHTNESS_PATH)
+        now = screen.saved()
+        if asked["kind"] == "query":
+            return self._say_local(command, brightness.spoken(now))
+        target = asked["level"] if asked["kind"] == "set" else now + asked["delta"]
+        done = screen.apply(target)
+        logger.info("BRIGHTNESS {:.2f} -> {}", now, done)
+        if done is None:
+            return self._say_local(command, "I can't change the screen brightness here.")
+        if asked["kind"] == "change" and done == round(now, 2):
+            return self._say_local(command, "That's as dim as I go." if asked["delta"] < 0 else "That's as bright as it goes.")
+        return self._say_local(command, brightness.spoken(done))
 
     def _handle_desktop_setting(self, command):
         """Settings plan S3: "make the text bigger", "make the pointer bigger", "hide the panel".
@@ -7810,8 +8199,10 @@ class Chat:
     def _handle_captions_command(self, normalized):
         """Captions (2026-11-24): what BMO says, on his screen while he says it. Saved across restarts."""
         phrase = normalized.strip(" .")
-        if re.search(r"\bsub ?titles?\b", phrase) and self._player().running():
-            return None  # with a movie on, "subtitles" means the movie's own, not BMO's captions
+        if re.search(r"\b(?:sub ?titles?|captions?)\b", phrase) and self._player().running():
+            # With a movie on, "subtitles" means the movie's own, not BMO's captions; "captions" too (hunt 2026-12-22:
+            # "turn on captions" over a movie set BMO's, which can't be seen behind it)
+            return None
         if self._CAPTIONS_ON.match(phrase):
             on = True
         elif self._CAPTIONS_OFF.match(phrase):
@@ -7835,6 +8226,8 @@ class Chat:
         if normalized in {
             "text mode", "text only mode", "switch to text mode", "switch to text only mode",
             "show text mode", "show text only",
+            # "Switch to text" asked the app switcher for an app called "text" (hunt 2026-12-22)
+            "switch to text", "switch to the text", "show the text", "text only",
         }:
             self.set_display_mode("text")
             response = "Text mode enabled."
@@ -7845,7 +8238,7 @@ class Chat:
 
         if normalized in {
             "face mode", "switch to face mode", "show face", "show the face",
-            "switch back to face", "switch back to face mode",
+            "switch back to face", "switch back to face mode", "switch to face", "switch to your face", "hide the text",
         }:
             self.set_display_mode("face")
             response = "Face mode enabled."
@@ -8137,6 +8530,9 @@ class Chat:
         # Whisper often ends it with a full stop ("go to sleep." went to Main twice, live 2026-10-20).
         if getattr(self, "_current_turn_explicit_wake", False) and self._is_good_night(normalized):
             normalized = config.CANONICAL_SLEEP_PHRASE  # "Hey BMO, good night" (voice test 2026-12-16)
+        if self._SLEEP_LATER.match(normalized.strip(" .!?")):
+            # "Go to sleep in 10 minutes" went to Main, who could say it would (hunt 2026-12-22); he has no sleep timer.
+            return self._say_local(command, "I can't go to sleep on a timer yet. Say go to sleep when you want me to.")
         if self._is_sleep_command(normalized):
             # 2026-10-20: means back to standby (as "shutdown yourself" does): the
             # Supervisor stops BMO and his brain is unloaded; the next "Hey BMO" starts him again.
@@ -8155,6 +8551,11 @@ class Chat:
                 logger.warning("Supervisor unreachable; staying up with the conversation closed")
                 with self._visual_lock:
                     self._falling_asleep_since = None  # still awake after all: his eyes open again
+            return True
+
+        if self._handle_emergency_call(command):
+            return True
+        if self._handle_repeat(command):
             return True
 
         # Before the timers, which would take "timer commands" for a timer with no time.
@@ -8282,6 +8683,9 @@ class Chat:
         if self._handle_personal_memory(command):
             return True
 
+        if self._weather_follow_up(command):
+            return True
+
         # Live weather/location questions are answered from a real data source
         # or honestly declined here, before any model can invent an answer.
         topic = live_data_topic(command)
@@ -8314,6 +8718,9 @@ class Chat:
 
         # Display resolution/crop previews are local and deterministic. Every
         # change is temporary until a separate approval turn saves it.
+        if self._handle_brightness(command):
+            return True
+
         if self._handle_display_command(command):
             return True
 
@@ -8336,6 +8743,13 @@ class Chat:
         if self._handle_media_command(command):
             return True
 
+        if self._QUIET_PLEASE.match(normalized.strip(" .!?")):
+            # "Be quiet" with no alarm going off and nothing playing (hunt 2026-12-22): it went to Main, which answered
+            # out loud. He stays quiet, as asked.
+            logger.info("QUIET asked with nothing to quiet; nothing said")
+            self.state = State.READY
+            return True
+
         # App lifecycle is local/deterministic: the LLM never gets an arbitrary
         # shell.  A command like "Hey Bemo, boot emulator" remains available
         # even while a large model is loading or after a model failure.
@@ -8349,6 +8763,9 @@ class Chat:
             return True
 
         if self._handle_update_command(command):
+            return True
+
+        if self._handle_coding_tools(command):
             return True
 
         if self._handle_learn_voice(command):
@@ -12418,7 +12835,8 @@ class Chat:
     _TASK_ADD = re.compile(r"^(?:add|put|make)(?: a| the)? (?:task|to do)(?: to (?:the |this |my )?(?:project|list|tasks))?"
                            r"(?:,|:)? (?:to )?(?P<text>.+)$")
     _TASK_LIST = re.compile(r"^(?:list|read|show)(?: me)? (?:my |the |this project s |all )?(?:open )?tasks$|^(?:what|which) "
-                            r"tasks (?:are|do i have|do we have) (?:left|open|still open)$")
+                            r"tasks (?:are|do i have|do we have) (?:left|open|still open)$|^what (?:are|re) (?:my|the|our) "
+                            r"(?:open )?tasks$")  # "what are my tasks" (2026-12-22: it went to Main)
     # "test" for task too: "mark the filament test done" (heard 12-12), only when such a task is there.
     _TASK_TICK = re.compile(r"^(?:mark|check off|tick off|cross off|check)(?: the)? (?P<what>.+?) (?:task|test)(?: as)?(?: done| "
                             r"complete| completed| finished)?$|^(?:mark|check off|tick off|cross off) (?:the )?task (?P<what2>.+?)"

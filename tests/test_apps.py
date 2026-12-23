@@ -121,7 +121,7 @@ class VoiceHandlerTests(unittest.TestCase):
         keep = {"_handle_app_launch", "_app_action", "_say_local", "_APP_OPEN", "_NOT_AN_APP", "_stt_hotwords",
                 "_app_tools", "_handle_app_window_command", "_APP_SWITCH", "_APP_CLOSE",
                 "_match_profile_name", "_normalize_command_text", "_remember_gui_app", "_HOME_FOLDER",
-                "_FOLDER_NAMES", "_open_home_folder"}
+                "_FOLDER_NAMES", "_open_home_folder", "_SHOW_FOLDER"}
         body = [n for n in chat.body if (isinstance(n, ast.FunctionDef) and n.name in keep)
                 or (isinstance(n, ast.Assign) and n.targets[0].id in keep)]
         ns = {"config": config, "re": re, "time": types.SimpleNamespace(sleep=lambda s: None, monotonic=lambda: 0.0),

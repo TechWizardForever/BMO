@@ -62,7 +62,8 @@ _ASKED_SUBJECT = tuple(re.compile(form) for form in (
 ))
 _ON_SCREEN_NAME = re.compile(rf"^(?:the |my )?{_SUBJECT}(?: {_COMMANDS})?$")
 _BACK = re.compile(r"^(?:go )?back(?: to (?:the )?(?:subjects|start|help|help center|menu|main menu|list))?$|"
-                   r"^(?:the )?(?:main )?menu$|^(?:all )?(?:the )?subjects$|^help$|^start over$")
+                   r"^(?:the )?(?:main )?menu$|^(?:all )?(?:the )?subjects$|^help$|^start over$|"
+                   r"^(?:go |back to |go back to |go to )?(?:the )?(?:home|home page|first page)$")  # hunt 2026-12-22
 
 
 def _parse(said: str) -> str | None:

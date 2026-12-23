@@ -458,6 +458,7 @@ _TONIGHT = re.compile(
     r"what can (?:i|we) see (?:in the sky|tonight|up there)|"
     r"(?:what|which) (?:planets|stars)(?: (?:can|could) (?:i|we) see| are (?:out|up|visible|in the sky))|^(?:what|which) planets$|"
     r"planets? (?:tonight|out|up|visible)|stars (?:tonight|out|visible)|"
+    r"^(?:show|bring up|pull up)(?: me)? the planets$|^where are the planets$|"  # "show me the planets" (hunt 2026-12-22)
     r"anything (?:cool |good |interesting )?(?:in the sky|to see tonight)|stargazing|"
     rf"what(?:s| is) (?:up there|overhead|visible){_RIGHT_NOW}$|"
     rf"(?:where(?: is)?|where can (?:i|we) (?:see|find)|can (?:i|we) see|could (?:i|we) see) (?:the planet )?{_PLANET}(?: in the sky)?{_RIGHT_NOW}$|"
@@ -478,6 +479,10 @@ _EVENTS = re.compile(
     r"(?:whats|what is) (?:happening|going on) in (?:the sky|space)|"
     r"anything (?:cool |big |good )?(?:happening|going on|coming up) in (?:the sky|space)|space weather|"
     r"(?:cool|big) (?:things|stuff) in the sky|"
+    # "Show me space news" (live 2026-12-17: it went to Main; the owner calls this screen the space news).
+    r"(?:space|sky|astronomy|stargazing) (?:news|updates?)|news (?:from|in|about) (?:space|the sky)|"
+    r"(?:whats|what is) new in (?:space|the sky)|"
+    rf"did (?:i|we) miss (?:the |that |an? )?(?:last )?{_BIG_EVENT}\b|"
     # Heard live 2026-11-03, a shower off the list on his screen.
     rf"(?:what|how) about (?:the |that |an? )?(?:next )?{_BIG_EVENT}\b|tell me about (?:the |that )?(?:next )?(?:{_SHOWER_NAME}|{_ECLIPSE_SORT} eclipse)\b|"
     rf"when\b.*\b{_BIG_EVENT}\b|next(?: \w+)? {_BIG_EVENT}\b|any(?: \w+){{0,2}} {_BIG_EVENT}\b|"

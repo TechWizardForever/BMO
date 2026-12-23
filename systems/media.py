@@ -294,10 +294,12 @@ class Player:
                          check=False)
 
     def bus_name(self) -> str | None:
+        """BMO's own player (Celluloid), never another one. Live 2026-12-22: with the owner's YouTube video playing in
+        Chrome and music on, "rewind the movie two minutes" moved the YouTube video back and said "Okay."."""
         done = self._gdbus("--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus",
                            "--method", "org.freedesktop.DBus.ListNames")
         names = re.findall(r"'(org\.mpris\.MediaPlayer2\.[^']+)'", done.stdout or "")
-        return next((n for n in names if "celluloid" in n.lower()), names[0] if names else None)
+        return next((n for n in names if "celluloid" in n.lower()), None)
 
     def running(self) -> bool:
         return self.bus_name() is not None
@@ -442,7 +444,8 @@ _CONTROL = (
         r"^(?:stop|close|quit|exit|end|turn off|shut off|kill|stop watching|stop playing)" + _OBJ + r"(?: now| again)?$|"
         r"^(?:stop|close|turn|shut|switch) (?:it|this|that|the " + _THING + r") off$|"
         r"^(?:im|were|i am|we are) done(?: watching)?" + _OBJ + r"$|^(?:thats|that is) enough$|^enough$|"
-        r"^no more (?:movies?|shows?|tv|cartoons?|watching)$|^turn off the tv$|^close the player$")),
+        r"^no more (?:movies?|shows?|tv|cartoons?|watching)$|^turn off the tv$|^close the player$|"
+        r"^(?:stop|turn off|close) everything$|^turn everything off$")),  # hunt 2026-12-22
     ("Next", re.compile(
         r"^(?:next|next (?:episode|one|please)|"
         r"(?:play|start|put on|go to|skip to|move on to|move to|on to) the next(?: (?:episode|one))?|"
@@ -453,9 +456,11 @@ _CONTROL = (
         r"(?:play|go to|start|put on|go back to) the (?:previous|last) (?:episode|one)|the previous (?:episode|one))$")),
     ("Seek+", re.compile(
         r"^(?:skip|skip (?:ahead|forward)|fast forward|forward|jump (?:ahead|forward)|go (?:ahead|forward)|"
-        r"move (?:ahead|forward))(?: a (?:bit|little|little bit))?$")),
+        r"move (?:ahead|forward)|fast forward (?:it|(?:the|this) (?:movie|show|episode|video|film|cartoon)))"
+        r"(?: a (?:bit|little|little bit))?$")),
     ("Seek-", re.compile(
         r"^(?:rewind|go back|back up|skip back(?:wards?)?|jump back|go backwards?|rewind (?:it|that)|"
+        r"rewind (?:the|this) (?:movie|show|episode|video|film|cartoon)|"
         r"what did (?:he|she|they|it) (?:just )?say|say that again|replay that|play that again|i missed that|"
         r"run (?:it|that) back)(?: a (?:bit|little|little bit))?$")),
 )
@@ -470,6 +475,11 @@ SKIP_SECONDS, BACK_SECONDS = 30.0, 10.0
 _POSITION = re.compile(r"^(?:go|jump|skip|seek|fast forward|move|take it|take me|rewind|go back|skip back|jump back)"
                        r"(?: (?:ahead|forward|back|backward|backwards|right))? to(?: the)? (?:(?P<hours>\S+) hours?(?: and)? )?"
                        r"(?:(?P<amount>\S+(?: \S+)?) (?P<unit>seconds?|secs?|minutes?|mins?|hours?))?(?: mark| point| in)?$")
+# Two units in one jump (the owner's "fast forward an hour and eleven minutes", 2026-12): read as a duration.
+_SEEK_LONG = re.compile(r"^(?P<verb>skip|jump|go|fast forward|forward|rewind|go back|back up|move|seek|skip back|jump back)"
+                        r"(?: (?P<dir>ahead|forward|back|backward|backwards))?(?: by)? "
+                        r"(?P<dur>\S+ (?:hours?|minutes?)(?: and| ,)? (?:a half|\S+ (?:minutes?|seconds?)))"
+                        r"(?: (?P<dir2>ahead|forward|back|backward|backwards))?$")
 # A number with no unit is seconds: "jump ahead 10", "forward 30", "back 15" (2026-12-15).
 # Without a unit only as a number written in digits, 5 or more (re-check 2026-12-15: "skip two" jumped 2 seconds).
 _SEEK_BARE = re.compile(r"^(?P<verb>skip|jump|go|fast forward|forward|rewind|go back|back up|back|move|seek|skip back|jump back)"
@@ -533,7 +543,18 @@ def _plain(text: str) -> str:
     said = re.sub(r"^\W*(?:he|hey|hi|hit|a)\s+be\s+my\b[\s,.!]*", "", str(text), flags=re.I)  # "He be my pause."
     said = clean(said)
     said = re.sub(r"^(?:(?:we|you|i)\s+(?:must|need to|should|have to|want to|gotta|got to))\s+", "", said)
-    return " ".join(_VERB_FORMS.get(w, w) for w in said.split())
+    return " ".join(_VERB_FORMS.get(w, w) for w in _with_smaller_unit(said).split())
+
+
+_ONES = r"(?:one|two|three|four|five|six|seven|eight|nine)"
+_NUMBER_WORDS = (rf"(?:\d{{1,2}}|(?:twenty|thirty|forty|fifty) {_ONES}|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|"
+                 rf"seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|{_ONES})")
+
+
+def _with_smaller_unit(said: str) -> str:
+    """"Rewind one minute thirty", "go to one hour twenty" (hunt 2026-12-22): the smaller unit left off the end."""
+    said = re.sub(rf"^(.*\b(?:hours?|hrs?)) ({_NUMBER_WORDS})$", r"\1 \2 minutes", said)
+    return re.sub(rf"^(.*\b(?:minutes?|mins?)) ({_NUMBER_WORDS})$", r"\1 \2 seconds", said)
 
 
 def _amount(text: str) -> float | None:
@@ -560,8 +581,8 @@ def control_command(text: str, titles=()) -> tuple[str, float] | None:
     """('Pause', 0) / ('Seek', -30.0) for a player command, else None (a stray first word is tried without)."""
     from systems.media_phrases import variants
     for said in variants(text):
-        found = _control(" ".join(_VERB_FORMS.get(w, w) for w in re.sub(
-            r"^(?:(?:we|you|i)\s+(?:must|need to|should|have to|want to|gotta|got to))\s+", "", _halves(said)).split()), titles)
+        found = _control(" ".join(_VERB_FORMS.get(w, w) for w in _with_smaller_unit(re.sub(
+            r"^(?:(?:we|you|i)\s+(?:must|need to|should|have to|want to|gotta|got to))\s+", "", _halves(said))).split()), titles)
         if found:
             return found
     return None
@@ -578,6 +599,14 @@ def _control(said: str, titles=()) -> tuple[str, float] | None:
             return method, 0.0
     if _POSITION.match(said) and position_command(said) is not None:
         return None  # a place in the movie: position_command's
+    long_jump = _SEEK_LONG.match(said)
+    if long_jump:
+        from systems.reminders import duration_seconds, plain
+        seconds = duration_seconds(plain(long_jump.group("dur")))
+        if seconds:
+            backwards = (long_jump.group("verb") in ("rewind", "go back", "back up", "skip back", "jump back") or
+                         (long_jump.group("dir") or long_jump.group("dir2") or "").startswith("back"))
+            return "Seek", -float(seconds) if backwards else float(seconds)
     bare = _SEEK_BARE.match(said)
     if bare and bare.group("digits") and int(bare.group("digits")) < 5:
         bare = None
@@ -666,7 +695,7 @@ def sounds_like_control(text: str) -> str | None:
     return None
 
 
-_TIME_LEFT = re.compile(r"^(?:how (?:much time|long)(?: is| s)? (?:left|remaining)(?: (?:in|on) (?:the |this )?"
+_TIME_LEFT = re.compile(r"^(?:how (?:much time|much|long)(?: is| s)? (?:left|remaining)(?: (?:in|on) (?:the |this )?"
                         r"(?:movie|show|episode|film|video))?|how long until (?:the |this |it )?(?:movie|show|episode|film|video|it)?"
                         r" ?(?:is )?(?:over|done|ends?|finishes)|how long (?:is|s) (?:left|it got left)|whens it over|when does it end)$")
 _SUBTITLES = re.compile(r"\b(?:subtitles?|subs|closed captions?|captions?)\b")
@@ -675,6 +704,31 @@ _SUBTITLES = re.compile(r"\b(?:subtitles?|subs|closed captions?|captions?)\b")
 def time_left_request(text: str) -> bool:
     """'How long is left', 'how much time is left in the movie' while a video plays (2026-12-15: timers took it)."""
     return bool(_TIME_LEFT.match(_plain(text)))
+
+
+# "How long is this movie?" (hunt 2026-12-22: "I'll answer that once the movie is off", with its length right there).
+_LENGTH = re.compile(r"^how long is (?:the|this|that) (?:movie|show|episode|film|video|cartoon)(?: in total| altogether)?$|"
+                     r"^how long (?:does|will) (?:it|(?:the|this|that) (?:movie|show|episode|film|video|cartoon)) (?:last|run|go)"
+                     r"(?: for)?$|^whats? (?:is )?the (?:length|running time|run time|runtime) of (?:the|this) (?:movie|show|episode|"
+                     r"film|video)$")
+
+
+def length_request(text: str) -> bool:
+    return bool(_LENGTH.match(_plain(text)))
+
+
+# "Where are we in the movie?", "how far in are we?" (hunt 2026-12-22: "I don't have GPS").
+# "Were we in the movie" / "where we in the movie" for "where are we in the movie" (made up with a voice and BMO's
+# Whisper, 2026-12-22): only asked while one plays.
+_WHERE_IN = re.compile(r"^(?:where are we in|were we in|where we in|where am i in|how far (?:are we|am i) (?:in|into)) (?:the |this )?"
+                       r"(?:movie|show|episode|film|video|cartoon)$|^how far in (?:are we|am i|is it)$|^how far (?:into|in) "
+                       r"(?:the |this )?(?:movie|show|episode|film|video|cartoon) (?:are we|am i)$")
+
+
+def where_in_request(text: str) -> bool:
+    # The words as said: the usual tidying takes "in the movie" off the end ("skip ahead a minute in the song")
+    said = " ".join(re.findall(r"[a-z0-9]+", str(text or "").lower().replace("'", "")))
+    return bool(_WHERE_IN.match(re.sub(r"^(?:hey )?(?:bmo|bemo|beemo) ", "", said)))
 
 
 def subtitles_request(text: str) -> bool:

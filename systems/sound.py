@@ -129,7 +129,7 @@ _NUM = r"(?P<num>\d{1,3})"
 _WORD_LEVELS = {"max": 100, "maximum": 100, "full": 100, "half": 50, "zero": 0, "minimum": 0}
 _SOUND = r"(?:the\s+)?(?:(?:music|song)\s+)?(?:volume|sound|audio)"
 # The music is as loud as the computer, the same as a movie (2026-11-17): "turn down the music", "crank the tunes".
-_MUSIC = r"(?:(?:the|my|this|that|our)\s+)?(?:music|songs?|tunes)"
+_MUSIC = r"(?:(?:the|my|this|that|our)\s+)?(?:music|songs?|tunes|radio)"  # "turn the radio up" too (hunt 2026-12-22)
 _LOUDNESS = rf"(?:it|this|that|{_SOUND}|{_MUSIC})"
 # Not "bring it up" or "put it up" (the screen's), nor "keep it up" (praise).
 _UP_VERBS = r"(?:turn|turned|crank|pump|jack|kick|bump|dial)"
@@ -182,13 +182,16 @@ def parse_sound_command(text: str) -> dict | None:
           rf"(?:raise|increase|boost|crank|blast)\s+{_MUSIC}|{_MUSIC}\s+(?:volume\s+)?up|louder\s+music|"
           rf"{_MORE}louder|{_MUSIC}\s+louder|{too}(?:quiet|soft|low)|"
           rf"i (?:cant|can't|can not|cannot) hear (?:{_MUSIC}|it|you|that|anything)(?: very well| well)?|"
-          rf"i want to hear {_MUSIC} better|speak up|talk louder|say it louder)\b")
+          rf"i want to hear {_MUSIC} better|speak up|talk louder|say it louder|"
+          # More ways (hunt 2026-12-22): "I can barely hear you", "speak louder"
+          rf"i can (?:barely|hardly) hear (?:{_MUSIC}|it|you|that|anything)|speak louder)\b")
     down = (rf"^(?:turn\s+(?:it|{_SOUND})\s+down|turn\s+down\s+{_SOUND}|{_SOUND}\s+down|lower\s+{_SOUND}|"
             rf"decrease\s+{_SOUND}|reduce\s+{_SOUND}|"
             rf"{_DOWN_VERBS}\s+(?:down\s+{_LOUDNESS}|{_LOUDNESS}\s+(?:way\s+|all the way\s+)?down)|"
             rf"(?:lower|reduce|decrease|soften|quiet|quiet down)\s+{_MUSIC}(?:\s+down)?|"
             rf"{_MUSIC}\s+(?:volume\s+)?down|{_MUSIC}\s+(?:quieter|softer|lower)|quieter\s+music|"
-            rf"{too}loud|(?:way\s+)?too loud|{_MORE}(?:quieter|softer))\b")
+            rf"{too}loud|(?:way\s+)?too loud|{_MORE}(?:quieter|softer)|"
+            r"(?:talk|speak) (?:quieter|softer|more quietly|more softly)|lower your voice)\b")  # hunt 2026-12-22
     # Said bare (hunt 2026-12-16: "too quiet" and "I can't hear" went to a brain, or were refused over a movie).
     if re.match(r"^(?:(?:way|much|a bit|a little|kind of|kinda|so|really)\s+)?too (?:quiet|soft|low)$|"
                 r"^i (?:cant|can't|can not|cannot) hear(?: (?:it|you|that|anything|the tv|the movie|the show))?"
@@ -200,8 +203,9 @@ def parse_sound_command(text: str) -> dict | None:
         return {"kind": "change", "delta": size}
     if re.match(down, t):
         return {"kind": "change", "delta": -size}
-    level = re.match(rf"^(?:set\s+|change\s+|put\s+)?{_SOUND}\s+(?:to\s+|at\s+)?(?:{_NUM}(?:\s*(?:percent|%))?|"
-                     r"(?P<word>max|maximum|full|half|zero|minimum))$", t)
+    # "Turn the volume to half", "volume to the max" too (hunt 2026-12-22)
+    level = re.match(rf"^(?:set\s+|change\s+|put\s+|turn\s+)?{_SOUND}\s+(?:to\s+|at\s+)?(?:{_NUM}(?:\s*(?:percent|%))?|"
+                     r"(?:the\s+)?(?P<word>max|maximum|full|half|zero|minimum))$", t)
     if level:
         if level.group("num"):
             number = int(level.group("num"))
@@ -210,7 +214,7 @@ def parse_sound_command(text: str) -> dict | None:
                 number *= 10
             return {"kind": "set", "level": number}
         return {"kind": "set", "level": _WORD_LEVELS[level.group("word")]}
-    things = rf"{_SOUND}|the speakers|the computer|everything|the tv|the television|it|that"
+    things = rf"{_SOUND}|the speakers|the computer|everything|the tv|the television|it|that|{_MUSIC}"  # "mute the music" too
     if re.match(rf"^(?:mute|silence)(?:\s+(?:{things}))?$", t):
         return {"kind": "mute"}
     if re.match(rf"^(?:unmute|un-mute)(?:\s+(?:{things}))?$|"

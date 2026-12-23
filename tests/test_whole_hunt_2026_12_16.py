@@ -368,13 +368,13 @@ class TheService(unittest.TestCase):
 class VersionAndCodingExtras(unittest.TestCase):
     def test_version(self):
         from systems import radio
-        self.assertIn("v1.40.0", config.APP_VERSION)
-        self.assertTrue(radio.AGENT.startswith("BMO/1.40.0 "))
+        self.assertIn("v1.41.0", config.APP_VERSION)
+        self.assertTrue(radio.AGENT.startswith("BMO/1.41.0 "))
 
     def test_the_update_needs_nothing_new(self):
         import subprocess
         for name in ("installer/requirements.lock", "installer/build-tools.lock", "installer/apt-packages.txt"):
-            before = subprocess.run(["git", "show", f"v1.39.1:{name}"], cwd=ROOT, capture_output=True, text=True)
+            before = subprocess.run(["git", "show", f"v1.40.0:{name}"], cwd=ROOT, capture_output=True, text=True)
             if before.returncode == 0:  # tags present (not in a bare copy)
                 self.assertEqual(before.stdout, (ROOT / name).read_text(), name)
         self.assertIn("PySide6==", (ROOT / "installer" / "coding-packages.lock").read_text())

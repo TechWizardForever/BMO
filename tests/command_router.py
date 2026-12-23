@@ -100,6 +100,9 @@ class FakePlayer:
         from pathlib import Path
         return (Path("/videos/Spirited.Away.2001.1080p.mkv"), 600.0, 7500.0) if self.on else None
 
+    def bmo_player_open(self):
+        return self.on  # only in the movie state (it answered True in every state, so music looked like a movie's)
+
     def __getattr__(self, name):
         return lambda *a, **k: True
 

@@ -273,6 +273,7 @@ class InChat(unittest.TestCase):
         self.chat.library_view = lib.LibraryView()
         self.chat.note_user_activity = lambda: None
         self.chat.supervisor = mock.Mock()
+        self.chat._game_or_video_open = lambda: False  # no movie or game on (plain words are the music's only then)
         self.played, self.state = None, {"ok": True, "playing": False, "paused": False, "song": None}
 
         def request(action, **payload):

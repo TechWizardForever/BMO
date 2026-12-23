@@ -558,7 +558,14 @@ def spoken_check(check: Check) -> str:
 
 _CHECK = re.compile(r"^(?:check|look|search)\s+(?:for\s+)?(?:any\s+|new\s+)?(?:updates?|upgrades?)\b|"
                     r"^(?:are there|is there|any)\s+(?:any\s+)?(?:new\s+)?(?:updates?|upgrades?)\b|"
-                    r"^update yourself\b|^(?:do you have|got) (?:an |any )?updates?\b", re.I)
+                    r"^update yourself\b|^(?:do you have|got) (?:an |any )?updates?\b|"
+                    # More ways (2026-12-22: "install updates" went to Main)
+                    r"^(?:install|get|download)(?: the| any| your| new)? (?:latest )?(?:bmo |bemo )?updates?$|"
+                    r"^update (?:bmo|bemo|your software|you)$|"
+                    # "Are you up to date?", "is there a new version?" (hunt 2026-12-22: both went to Main)
+                    r"^(?:are you|is bmo|is bemo|is your software) (?:all )?up to date$|"
+                    r"^(?:are there|is there|any) (?:any )?(?:a )?(?:new|newer) versions?(?: of (?:you|bmo|bemo))?$|"
+                    r"^do you need (?:an |any )?updates?$", re.I)
 
 
 def is_update_request(text: str) -> bool:
