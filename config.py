@@ -72,7 +72,7 @@ PERSONAL_NOTES_PATH = DATA_ROOT / "memory" / "notes.json"
 BMO_CREATOR = "Tech Wizard"  # who made him: every brain is told, and he says it himself when asked
 PROJECTS_ROOT = DATA_ROOT / "projects"
 TASKS_ROOT = DATA_ROOT / "tasks"
-APP_VERSION = "supervisor-v1.44.0-characters-and-the-pet"
+APP_VERSION = "supervisor-v1.45.0-drawing-together"
 
 # Raw messages stay indefinitely on disk. New sessions start with an empty
 # live prompt. Historical summary and archive hits are retrieved on recall.

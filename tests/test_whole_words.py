@@ -25,8 +25,9 @@ from systems import desktop_settings, games, gui_control, library, part_requests
 from systems.chat import Chat
 from systems.grounding import live_data_topic
 
-# These read logs, the brain's code, file names or BMO's own words, never what was said.
-NOT_SPEECH = {"code_blocks.py", "engineering.py", "hardware_report.py", "saver_guard.py", "sort_downloads.py"}
+# These read logs, the brain's code, file names, BMO's own words or other BMOs' messages, never what was said.
+NOT_SPEECH = {"code_blocks.py", "drawing_chat.py", "engineering.py", "hardware_report.py", "saver_guard.py",
+              "sort_downloads.py"}
 ALLOWED = {
     "Right now in": "rewrites BMO's own saved weather answer",
     "That's from Open-Meteo": "rewrites BMO's own saved weather answer",

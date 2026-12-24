@@ -11,6 +11,14 @@ class_name = "Room"
 name = "KEYS"
 class_name = "Keys"
 
+[[durable_objects.bindings]]
+name = "LOBBY"
+class_name = "Lobby"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Room", "Keys"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Lobby"]

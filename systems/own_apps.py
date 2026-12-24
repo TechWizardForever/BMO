@@ -41,7 +41,7 @@ PET = OwnApp("desktop-pet", "desktop_pet.py", "BMO pet", "BMO Desktop Pet",
              "A little BMO who stays on top of your desktop", "Utility;", "bemo-desktop-pet.png")
 # Menu only (the owner, 2026-12-23: "It needs a Menu entry but voice commands make no sense")
 DRAWING_CHAT = OwnApp("drawing-chat", "drawing_chat_app.py", "BMO Drawing Chat", "BMO Drawing Chat",
-                      "Draw pictures and send them to other BMOs", "Network;Chat;", "bemo-drawing-chat.png",
+                      "Draw together with other BMOs on one canvas", "Network;Chat;", "bemo-drawing-chat.png",
                       wm_class="drawing-chat")
 APPS = (EDITOR, PET, DRAWING_CHAT)
 
