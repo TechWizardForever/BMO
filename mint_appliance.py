@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import pwd
 import shutil
 import subprocess
 import sys
@@ -298,6 +297,7 @@ def _configure_sddm(username: str, dropin: Path = SDDM_DROPIN) -> dict:
 
 def _require_known_user(username: str) -> None:
     try:
+        import pwd   # here, not at the top: the text it writes is checked on Windows too (self_test.py)
         entry = pwd.getpwnam(username)
     except KeyError as exc:
         raise SystemExit(f"ERROR: Linux user {username!r} does not exist") from exc

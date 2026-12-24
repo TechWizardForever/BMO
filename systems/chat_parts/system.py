@@ -1,6 +1,7 @@
 """The computer itself: the Supervisor, updates, USB sticks, downloads and sound: methods of BMO's Chat (systems/chat.py), moved here whole on 2026-12-22
 so chat.py is no longer one 16,000-line file. Chat inherits this class; it is imported by chat.py only."""
 import config
+import os
 import re
 import threading
 import time
@@ -156,7 +157,9 @@ class SystemPart:
                 self.update_view.active = False
 
     def _install_approved_update(self, command, updater, update):
-        self.speak("Updating. If I need Linux packages, approve the administrator prompt on screen.")
+        # Windows has no administrator prompt for an update (2026-12-23)
+        self.speak("Updating." if os.name == "nt" else
+                   "Updating. If I need Linux packages, approve the administrator prompt on screen.")
         result = updater.install(update, self.update_view.row)
         logger.info("UPDATE install {}: {}", update.tag, result)
         if not result.get("ok"):
@@ -174,6 +177,16 @@ class SystemPart:
             return self._say_local(command, f"The update didn't work, because {reason}. I'm still on the version I had.")
         self._archive_local_exchange(command, f"Installed {update.tag}; restarting.")
         self.update_view.row("restart", "running", "Restarting BMO")
+        if result.get("finish_at_start"):   # Windows: his packages and the self-test at the restart (2026-12-23)
+            self.speak("I'll finish the update while I restart. It can take a few minutes.")
+            try:
+                if self.supervisor is not None and self.supervisor.restart_for_update().get("ok"):
+                    self._update_restart_requested = True
+                    return True
+            except SupervisorError:
+                pass
+            self.speak("The supervisor is not responding. Say, Hey BMO, reload yourself.")
+            return True
         self.speak("The new version passed its test. I'll restart now.")
         try:
             result = self.supervisor.restart_bemo() if self.supervisor is not None else {}

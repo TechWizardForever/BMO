@@ -116,6 +116,32 @@ for _alias in (SCREENSAVERS, VISION_BRAIN):
 EXTRA_WANTED[HEAVY_CODING] = lambda: _not_lite() and _vision_upgrade().heavy_coding_wanted()
 
 
+# On Windows (2026-12-23) the engine and the game player are systems/windows_install.py's pinned downloads, not a build
+# and Flathub, and Lite's one brain is its file there, not an Ollama pull (download, installed).
+ON_WINDOWS = os.name == "nt"
+
+
+def _windows_piece(name: str):
+    from systems import windows_install
+    return windows_install.pieces()[name]
+
+
+def _windows_installed(*names: str) -> bool:
+    from systems import windows_install
+    return all(windows_install.installed(_windows_piece(name)) for name in names)
+
+
+def _windows_install(*names: str) -> None:
+    from systems import windows_install
+    for name in names:
+        windows_install.install(_windows_piece(name))
+
+
+def _windows_brain(alias: str) -> bool:
+    import config
+    return ON_WINDOWS and alias == config.LITE_MODEL
+
+
 def wanted(alias: str) -> bool:
     return EXTRA_WANTED.get(alias, lambda: True)()
 
@@ -127,6 +153,20 @@ def wanted_extras() -> dict:
 # (up to 99 % until it's really done).
 EXTRA_DISK = {GAME_PLAYER: Path.home() / ".local" / "share" / "flatpak", MEMO_HEARING: Path.home() / ".cache",
               VISION_BRAIN: Path.home(), HEAVY_CODING: Path.home(), ENGINE: Path.home()}
+
+
+def use_windows_downloads() -> None:
+    """The engine and the game player as the pinned downloads, in BMO's tools folder."""
+    from systems.windows_install import TOOLS
+    EXTRA_INSTALLED[ENGINE] = lambda: _windows_installed("engine")
+    EXTRAS[ENGINE] = lambda: _windows_install("engine")
+    EXTRA_INSTALLED[GAME_PLAYER] = lambda: _windows_installed("7zr", "dolphin")
+    EXTRAS[GAME_PLAYER] = lambda: _windows_install("7zr", "dolphin")
+    EXTRA_DISK[GAME_PLAYER] = TOOLS
+
+
+if ON_WINDOWS:
+    use_windows_downloads()
 
 
 def queue(state=None):
@@ -194,7 +234,9 @@ class DownloadState:
 # --- Downloading --------------------------------------------------------------------------------------
 
 def installed(alias: str, client=None) -> bool:
-    """In model_installer's roster as complete, and Ollama knows the name."""
+    """In model_installer's roster as complete, and Ollama knows the name (on Windows: Lite's brain file is in)."""
+    if _windows_brain(alias):
+        return _windows_installed("brain")
     import model_installer
     record = model_installer._load_state().get("models", {}).get(alias, {})
     if not record.get("complete"):
@@ -216,6 +258,8 @@ def _client():
 
 def download(spec, state: DownloadState, client=None, *, clock=time.monotonic) -> None:
     """One brain: Ollama's pull with progress, then BMO's stable name for it. Raises on failure."""
+    if _windows_brain(spec.alias):
+        return _download_file(spec, _windows_piece("brain"), state, clock)
     import model_installer
     client = client or _client()
     parts: dict[str, tuple[int, int]] = {}
@@ -241,6 +285,24 @@ def download(spec, state: DownloadState, client=None, *, clock=time.monotonic) -
     model_installer._save_state(roster_state)
     size = sum(t for t, _ in parts.values()) or int(spec.approx_gb * GB)
     state.set(spec.alias, status=DONE, total=size, completed=size)
+
+
+def _download_file(spec, piece, state: DownloadState, clock) -> None:
+    """A brain that's one file (Lite's on Windows), with progress like a pull's."""
+    from systems import windows_install
+    started, saved, base = clock(), [0.0], []
+    state.set(spec.alias, status=DOWNLOADING, started_at=time.time(), error=None)
+
+    def progress(_piece, have):
+        if not base:   # a download going on from part way: its rate counts from here
+            base.append(have)
+        if clock() - saved[0] >= 2.0:
+            saved[0] = clock()
+            state.set(spec.alias, status=DOWNLOADING, total=piece.size, completed=have,
+                      rate=(have - base[0]) / max(1.0, clock() - started))
+
+    windows_install.install(piece, progress=progress)
+    state.set(spec.alias, status=DONE, total=piece.size, completed=piece.size)
 
 
 NO_INTERNET = "no internet connection"
@@ -515,7 +577,7 @@ def _where(alias: str) -> Path:
     """The folder a download fills: Ollama's for the brains, the engine's for Gemma and its build (BEMO_ENGINE_ROOT can
     move it), Hugging Face's cache for memo hearing."""
     import config
-    if alias in (VISION_BRAIN, HEAVY_CODING, ENGINE):
+    if alias in (VISION_BRAIN, HEAVY_CODING, ENGINE) or _windows_brain(alias):
         return Path(config.ENGINE_ROOT)
     if alias == MEMO_HEARING:
         return Path(os.environ.get("HF_HOME") or Path.home() / ".cache")

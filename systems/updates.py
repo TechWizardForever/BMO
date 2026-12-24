@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 LOG = logging.getLogger("bemo-updates")
+WINDOWS = os.name == "nt"
 KEEP_BACKUPS = 3
 BACKUP_SKIP = {"models", "wine-screensavers", "screensavers", "games", "install-cache", "runtime", "logs",
                "update-backups", "source-upgrade-backups", "cache",
@@ -76,6 +77,12 @@ _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9+._-]*")  # Fedora's names have c
 
 def _ignore_progress(key, status, detail=""):
     pass
+
+
+def _windows_keygen() -> str:
+    """Microsoft's OpenSSH in BMO's tools; on a copy of BMO that wasn't installed, one on the PATH."""
+    from systems.windows_install import SSH_KEYGEN
+    return str(SSH_KEYGEN) if SSH_KEYGEN.is_file() else shutil.which("ssh-keygen") or str(SSH_KEYGEN)
 
 
 def _system_packages():
@@ -130,7 +137,11 @@ class Updater:
 
     def verified(self, tag: str) -> bool:
         signers = self.app / "installer" / "allowed_signers"
-        done = self.git("-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={signers}", "verify-tag", tag)
+        # On Windows (2026-12-23) the check is Microsoft's OpenSSH from BMO's tools: MinGit has no ssh-keygen, and
+        # the one some Windows have is too old to check signatures.
+        keygen = ["-c", f"gpg.ssh.program={_windows_keygen()}"] if WINDOWS else []
+        done = self.git("-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={signers}", *keygen,
+                        "verify-tag", tag)
         return done.returncode == 0
 
     # --- checking ---
@@ -173,11 +184,12 @@ class Updater:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, self.state_path)
-            directory = os.open(self.state_path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            if hasattr(os, "O_DIRECTORY"):   # Windows has no folder to open and sync (2026-12-23: every save failed)
+                directory = os.open(self.state_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
         finally:
             tmp.unlink(missing_ok=True)
 
@@ -237,10 +249,11 @@ class Updater:
 
     def _packages(self, before: str, after: str) -> bool:
         """Install the package list of `after` if it differs from `before`'s. True when fine."""
-        if self.git("diff", "--quiet", before, after, "--", "installer/requirements.lock",
-                    "installer/build-tools.lock").returncode == 0:
+        locks = (("installer/build-tools.lock", []), ("installer/requirements.lock", ["--no-deps"]),
+                 *((("installer/windows.lock", ["--no-deps"]),) if WINDOWS else ()))
+        if self.git("diff", "--quiet", before, after, "--", *(lock for lock, _ in locks)).returncode == 0:
             return True
-        for lock, extra in (("installer/build-tools.lock", []), ("installer/requirements.lock", ["--no-deps"])):
+        for lock, extra in locks:
             done = self._run([self.python, "-m", "pip", "install", "--quiet", *extra, "-r", str(self.app / lock)],
                              capture_output=True, text=True, timeout=3600, check=False)
             if done.returncode != 0:
@@ -288,6 +301,15 @@ class Updater:
                 back = self.roll_back(record, "the release checkout failed")
                 return {"ok": False, "reason": "checkout failed", "rolled_back": back}
             progress(step, "done")
+            if WINDOWS:
+                # Windows keeps a running program's files locked (2026-12-23), so his packages, his downloads and
+                # the self-test wait for the restart, when nothing of his runs (systems/windows_update.py, from
+                # bmo_windows.pyw). Until then the record says "installing": a stop on the way puts the old one back.
+                record["finish_at_start"] = True
+                self.save(record)
+                for row in ("system", "python", "test"):
+                    progress(row, "skipped", "At the restart")
+                return {"ok": True, "tag": update.tag, "finish_at_start": True}
             step = "system"
             error = self._install_system_packages(progress)
             if error:
@@ -419,6 +441,9 @@ class Updater:
 
     def _install_system_packages(self, progress) -> str:
         """One desktop authorization for APT refresh and install. Only package names cross into the fixed command."""
+        if WINDOWS:   # no Linux packages there: his programs are the installer's pinned downloads
+            progress("system", "skipped", "Windows")
+            return ""
         progress("system", "running", "Checking installed packages")
         try:
             missing = self.missing_system_packages()

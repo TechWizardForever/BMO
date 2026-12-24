@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import platform
 import re
 import shlex
@@ -58,6 +59,14 @@ def _sha256_file(path: Path, chunk_size: int = 4 * 1024 * 1024) -> str:
     return digest.hexdigest()
 
 
+def removable_mount(part, windows: bool = os.name == "nt") -> bool:
+    """A USB drive's place: under /media on Linux; on Windows (2026-12-23) a drive letter Windows calls removable."""
+    if windows:
+        return "removable" in str(part.opts).split(",")
+    text = str(part.mountpoint)
+    return text.startswith("/media/") or text.startswith("/run/media/")
+
+
 def discover_removable_drives() -> list[Path]:
     """Return mounted removable-media roots suitable for GameCube import.
 
@@ -76,10 +85,8 @@ def discover_removable_drives() -> list[Path]:
     if psutil is not None and not override:
         try:
             for part in psutil.disk_partitions(all=False):
-                mount = Path(part.mountpoint)
-                text = str(mount)
-                if text.startswith("/media/") or text.startswith("/run/media/"):
-                    candidates.append(mount)
+                if removable_mount(part):
+                    candidates.append(Path(part.mountpoint))
         except Exception:
             noted("games.discover_removable_drives")
             pass
@@ -178,6 +185,9 @@ class GameLibrary:
         self.esde_custom_systems = self.esde_appdata / "custom_systems"
         self.esde_appimage = self.bin_dir / "ES-DE.AppImage"
         self.launcher = self.app_root / "game_launcher.sh"
+        # Windows (2026-12-23): no shell scripts there; ES-DE is the portable one in BMO's tools and starts a game
+        # through BMO's own pythonw (no console window) with game_launcher.py.
+        self.windows = os.name == "nt"
 
     # ------------------------------------------------------------------
     # Files/layout/configuration
@@ -219,8 +229,15 @@ class GameLibrary:
             if "ROMDirectory" not in text:
                 safe_files.write_text(path, settings)
 
+    def _launcher_text(self) -> str:
+        if not self.windows:
+            return str(self.launcher)
+        python = Path(sys.executable)
+        quiet = python.with_name("pythonw.exe")
+        return f'"{quiet if quiet.is_file() else python}" "{self.app_root / "game_launcher.py"}"'
+
     def _write_esde_systems(self) -> None:
-        launcher = xml_escape(str(self.launcher))
+        launcher = xml_escape(self._launcher_text())
         rom_root = xml_escape(str(self.rom_root))
         xml = f'''<?xml version="1.0"?>
 <systemList>
@@ -594,6 +611,11 @@ class GameLibrary:
             found = shutil.which(override)
             if found:
                 return found
+        if self.windows:
+            from systems.windows_install import TOOLS
+            portable = TOOLS / "es-de" / "ES-DE.exe"
+            if portable.is_file():
+                return portable
         if self.esde_appimage.is_file():
             return self.esde_appimage
         return shutil.which("es-de") or shutil.which("emulationstation")
@@ -603,6 +625,8 @@ class GameLibrary:
         binary = self.frontend_binary()
         if not binary:
             raise GameError("ES-DE is not installed; run game_launcher.py setup --fetch-esde")
+        if self.windows:   # the whole screen: the 640x480 window is for the CRT BMO's own PC has
+            return [str(binary), "--home", str(self.esde_home), "--no-splash"]
         return [
             str(binary),
             "--home", str(self.esde_home),

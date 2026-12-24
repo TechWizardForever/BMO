@@ -4,7 +4,7 @@ Read once at startup from the OS, environment and installed tools; everything
 that needs to know asks here instead of probing on its own. The capability
 report says plainly what works, what doesn't and why (with the package to
 install), so BMO never claims or attempts something the computer can't do.
-Linux only (decided 2026-10-19).
+Linux (decided 2026-10-19), and Windows Lite since 2026-12-23 (its own short list).
 """
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ PACKAGES = {
 TOOLS = ("wmctrl", "xdotool", "xrandr", "pactl", "xfconf-query", "gsettings", "nmcli", "xprintidle",
          "gtk-launch", "pkexec", "systemctl", "ollama", "lightdm", "openscad")
 KDE_TOOLS = ("kwriteconfig6", "kwriteconfig5")  # looked for on KDE only, so other desktops don't list them as missing
+WINDOWS_TOOLS = ("powershell", "mpv", "ffplay", "dolphin", "git")  # Windows: Windows' own, and his installer's
 
 
 @dataclass(frozen=True)
@@ -61,11 +62,13 @@ class Host:
     @property
     def desktop_name(self) -> str:
         names = {"xfce": "Xfce", "gnome": "GNOME", "kde": "KDE Plasma", "x-cinnamon": "Cinnamon",
-                 "cinnamon": "Cinnamon", "mate": "MATE", "lxqt": "LXQt", "budgie": "Budgie"}
+                 "cinnamon": "Cinnamon", "mate": "MATE", "lxqt": "LXQt", "budgie": "Budgie", "windows": "Windows"}
         first = self.desktop.split(":")[0].lower()
         return names.get(first, self.desktop.split(":")[0] or "no desktop")
 
     def describe(self) -> str:
+        if self.os_name == "Windows":   # "Windows 11", not "Windows 11 with Windows"
+            return self.distro or self.os_name
         where = f"{self.distro or self.os_name} with {self.desktop_name}"
         return where + (f" on {self.session.upper() if self.session == 'x11' else self.session.capitalize()}"
                         if self.session in ("x11", "wayland") else "")
@@ -95,9 +98,15 @@ def _pyatspi_available(python: str = "/usr/bin/python3") -> bool:
 
 
 def detect_host(env=None, os_release_text=None, which=shutil.which, pyatspi=None, systemd_dir="/run/systemd/system",
-                ram_gib=None, cpu=None) -> Host:
+                ram_gib=None, cpu=None, os_name=os.name, windows_release=None) -> Host:
     """The running computer. Every input can be replaced for tests (fake hosts)."""
     env = os.environ if env is None else env
+    if os_name == "nt":   # Windows Lite (2026-12-23): none of the Linux tools or files
+        import platform
+        ram_gib, cpu = _ram_and_cpu(ram_gib, cpu)
+        release = platform.release() if windows_release is None else windows_release
+        return Host(os_name="Windows", distro=f"Windows {release}".strip(), session="windows", desktop="Windows",
+                    tools={name: bool(which(name)) for name in WINDOWS_TOOLS}, ram_gib=ram_gib, cpu=cpu)
     release = _os_release(os_release_text)
     session = str(env.get("XDG_SESSION_TYPE") or "").lower()
     if not session:
@@ -107,6 +116,16 @@ def detect_host(env=None, os_release_text=None, which=shutil.which, pyatspi=None
         tools.update({name: bool(which(name)) for name in KDE_TOOLS})
     tools["pyatspi"] = _pyatspi_available() if pyatspi is None else bool(pyatspi)
     manager = next((m for m in ("apt-get", "dnf", "pacman", "zypper") if which(m)), "")
+    ram_gib, cpu = _ram_and_cpu(ram_gib, cpu)
+    return Host(
+        os_name="Linux", distro=release.get("PRETTY_NAME", ""),
+        distro_family=" ".join(x for x in (release.get("ID", ""), release.get("ID_LIKE", "")) if x),
+        session=session, desktop=str(env.get("XDG_CURRENT_DESKTOP") or env.get("DESKTOP_SESSION") or ""),
+        init="systemd" if os.path.isdir(systemd_dir) else "", package_manager=manager.replace("-get", ""),
+        tools=tools, ram_gib=float(ram_gib or 0.0), cpu=str(cpu or ""))
+
+
+def _ram_and_cpu(ram_gib, cpu) -> tuple[float, str]:
     if ram_gib is None or cpu is None:
         try:
             from hardware import detect_hardware
@@ -116,12 +135,7 @@ def detect_host(env=None, os_release_text=None, which=shutil.which, pyatspi=None
         except Exception:
             noted("host.detect_host")
             ram_gib, cpu = ram_gib or 0.0, cpu or ""
-    return Host(
-        os_name="Linux", distro=release.get("PRETTY_NAME", ""),
-        distro_family=" ".join(x for x in (release.get("ID", ""), release.get("ID_LIKE", "")) if x),
-        session=session, desktop=str(env.get("XDG_CURRENT_DESKTOP") or env.get("DESKTOP_SESSION") or ""),
-        init="systemd" if os.path.isdir(systemd_dir) else "", package_manager=manager.replace("-get", ""),
-        tools=tools, ram_gib=float(ram_gib or 0.0), cpu=str(cpu or ""))
+    return float(ram_gib or 0.0), str(cpu or "")
 
 
 @dataclass(frozen=True)
@@ -141,8 +155,10 @@ def _install(host: Host, *tools: str) -> str:
     return f"install {packages}" if host.package_manager == "apt" else f"it needs {', '.join(missing)}"
 
 
-def capabilities(host: Host, *, vision_files: bool | None = None) -> list[Capability]:
+def capabilities(host: Host, *, vision_files: bool | None = None, engine_ready: bool | None = None) -> list[Capability]:
     """What BMO can do here, in the order he'd say it."""
+    if host.os_name == "Windows":
+        return _windows_capabilities(host, engine_ready)
     caps = []
 
     def add(key, spoken, ok, why="", partial=""):
@@ -189,6 +205,31 @@ def capabilities(host: Host, *, vision_files: bool | None = None) -> list[Capabi
     add("cad", "make 3D-printable models", host.has("openscad"), _install(host, "openscad"))
     # Only what BMO can really do now: Wi-Fi by voice is planned (first boot), so it isn't listed yet.
     return caps
+
+
+def _windows_capabilities(host: Host, engine_ready: bool | None = None) -> list[Capability]:
+    """Windows Lite (2026-12-23), in the same words as on Linux. Nothing that clicks or types on the screen is listed:
+    BMO doesn't do that on Windows. Nor the screen's resolution (Windows' own Settings change it), nor starting "when
+    the computer turns on" (there he starts when the person signs in)."""
+    if engine_ready is None:
+        import config
+        engine_ready = config.ENGINE_READY
+
+    def cap(key, spoken, ok, why=""):
+        return Capability(key, spoken, bool(ok), "" if ok else why)
+
+    enough_ram = host.ram_gib >= _edition.MIN_RAM_GIB[_edition.LITE]   # Windows is always Lite
+    return [
+        cap("models", "run my brain models", enough_ram and engine_ready,
+            f"this computer has {host.ram_gib:.0f} GB of memory and I need {_edition.SAID_RAM_GB[_edition.LITE]}"
+            if not enough_ram
+            else "it needs llama.cpp"),
+        cap("apps", "open, switch and close apps", host.has("powershell"), "it needs powershell"),
+        cap("sound", "change the volume and sound output", True),   # Windows' own Core Audio
+        cap("readability", "change text and pointer size", False,
+            f"I don't know how to change that on {host.desktop_name} yet"),
+        cap("idle", "start the screensaver when nobody is using the computer", True),
+    ]
 
 
 def spoken_report(host: Host, caps: list[Capability]) -> str:

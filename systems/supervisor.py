@@ -180,5 +180,9 @@ class SupervisorClient:
     def restart_bemo(self) -> dict:
         return self.request("restart_bemo")
 
+    def restart_for_update(self) -> dict:
+        """Windows: all of BMO stops and starts again, an update finishing in between (systems/windows_update.py)."""
+        return self.request("restart_for_update")
+
     def stop_bemo(self) -> dict:
         return self.request("stop_bemo")

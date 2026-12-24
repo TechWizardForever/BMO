@@ -22,7 +22,7 @@ def host(release=MINT, env=None, tools=ALL_TOOLS, pyatspi=True, ram=28.2, system
     env = {"XDG_SESSION_TYPE": "x11", "XDG_CURRENT_DESKTOP": "XFCE", "DISPLAY": ":0"} if env is None else env
     return detect_host(env=env, os_release_text=release, which=lambda t: f"/usr/bin/{t}" if t in tools else None,
                        pyatspi=pyatspi, systemd_dir="/" if systemd else "/nonexistent-systemd", ram_gib=ram,
-                       cpu="Test CPU")
+                       cpu="Test CPU", os_name="posix")   # a Linux PC, whatever runs the tests
 
 
 def by_key(h, vision_files=True):
@@ -114,6 +114,41 @@ class QuestionTests(unittest.TestCase):
         for other in ("what can you do", "what can you do for me today", "what computer should i buy",
                       "tell me a joke"):
             self.assertFalse(q.search(other), other)
+
+
+class WindowsTests(unittest.TestCase):
+    """Windows Lite (2026-12-23): its own short list, in the same words; nothing that clicks or types, and no Linux
+    tools asked about."""
+
+    def windows(self, ram=16.0, tools=("powershell", "mpv", "ffplay", "dolphin", "git")):
+        asked = []
+
+        def which(tool):
+            asked.append(tool)
+            return f"C:/BMO/tools/{tool}.exe" if tool in tools else None
+
+        found = detect_host(env={}, which=which, ram_gib=ram, cpu="Test CPU", os_name="nt", windows_release="11")
+        return found, asked
+
+    def test_what_he_says_he_can_do_there(self):
+        h, asked = self.windows()
+        self.assertEqual(h.describe(), "Windows 11")
+        self.assertNotIn("wmctrl", asked)
+        caps = capabilities(h, engine_ready=True)
+        self.assertEqual([c.key for c in caps], ["models", "apps", "sound", "readability", "idle"])
+        self.assertEqual(spoken_report(h, caps),
+                         "This is Windows 11. Here I can run my brain models, open and close apps, and change sound. "
+                         "I can't change text and pointer size, because I don't know how to change that on Windows "
+                         "yet.")
+
+    def test_no_engine_or_too_little_memory(self):
+        h, _ = self.windows()
+        models = capabilities(h, engine_ready=False)[0]
+        self.assertEqual((models.ok, models.why_not), (False, "it needs llama.cpp"))
+        small, _ = self.windows(ram=8.0)
+        self.assertIn("8 GB of memory", capabilities(small, engine_ready=True)[0].why_not)
+        no_powershell, _ = self.windows(tools=())
+        self.assertFalse(capabilities(no_powershell, engine_ready=True)[1].ok)
 
 
 if __name__ == "__main__":

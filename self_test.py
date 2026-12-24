@@ -236,13 +236,17 @@ def main():
     assert config.MODEL_PROFILES["deep-vision"].get("benchmark_model") == "InternVL3.5-30B-A3B"
     assert config.MODEL_PROFILES["engineering"].get("engineering_tools") is True
     # On ik_llama.cpp the answers have more room: they had been cut off at 1024 and 4096 (2026-12-10).
-    assert config.MODEL_PROFILES["normal"]["num_predict"] == (12288 if config.ENGINE_READY else 1024)
-    assert config.MODEL_PROFILES["coding"]["num_predict"] == (16384 if config.ENGINE_READY else 4096)  # a third of its room (2026-12-15)
-    assert config.MODEL_PROFILES["engineering"]["num_predict"] == (16384 if config.ENGINE_READY else 12288)  # 48k room, 16k answer (2026-12-15)
-    assert config.MODEL_PROFILES["deep-vision"]["num_predict"] == (12288 if config.ENGINE_READY else 4096)  # 24k room, 12k answer (2026-12-14)
-    assert "Route by the action required, not just the topic" in config.MODEL_PROFILES["normal"]["system_prompt"]
-    assert "smart friend in the workshop" in config.MODEL_PROFILES["normal"]["system_prompt"]
-    assert "lightly mischievous" in config.MODEL_PROFILES["normal"]["system_prompt"]
+    # Lite (2026-12-23; Windows always is) has its own small brain and prompt for "normal"
+    if config.LITE:
+        assert config.MODEL_PROFILES["normal"]["model"] == config.LITE_MODEL
+    else:
+        assert config.MODEL_PROFILES["normal"]["num_predict"] == (12288 if config.ENGINE_READY else 1024)
+        assert config.MODEL_PROFILES["coding"]["num_predict"] == (16384 if config.ENGINE_READY else 4096)  # a third of its room (2026-12-15)
+        assert config.MODEL_PROFILES["engineering"]["num_predict"] == (16384 if config.ENGINE_READY else 12288)  # 48k room, 16k answer (2026-12-15)
+        assert config.MODEL_PROFILES["deep-vision"]["num_predict"] == (12288 if config.ENGINE_READY else 4096)  # 24k room, 12k answer (2026-12-14)
+        assert "Route by the action required, not just the topic" in config.MODEL_PROFILES["normal"]["system_prompt"]
+        assert "smart friend in the workshop" in config.MODEL_PROFILES["normal"]["system_prompt"]
+        assert "lightly mischievous" in config.MODEL_PROFILES["normal"]["system_prompt"]
     assert (config.POLICY_DIR / "main_personality.md").exists()
     autostart_manager = AutostartManager(Path.cwd())
     autostart_unit = autostart_manager.render_unit()
@@ -283,16 +287,19 @@ def main():
     assert config.MODEL_ROUTE_TO_PROFILE["FAST_VISION"] == "deep-vision"  # the one vision brain
     assert config.MODEL_ROUTE_TO_PROFILE["DEEP_TECHNICAL_VISION"] == "deep-vision"
     install_aliases = {spec.alias: spec.source for spec in INSTALL_MODEL_ROSTER}
-    assert install_aliases[config.MODEL_PROFILES["normal"]["model"]] == "qwen3:30b-a3b-instruct-2507-q4_K_M"
-    assert install_aliases[config.MODEL_PROFILES["engineering"]["model"]] == "qwen3:30b-a3b-thinking-2507-q4_K_M"
-    assert install_aliases[config.MODEL_PROFILES["coding"]["model"]] == "qwen3-coder:30b-a3b-q4_K_M"
-    assert "qwen3-vl-fast:30b" not in install_aliases
-    # The Vision brain is Gemma 4 on BMO's engine (2026-12-10). InternVL isn't downloaded any more (2026-12-12); a PC
-    # that has it keeps it until Gemma has read the test picture (systems/vision_upgrade.py).
-    assert "internvl3.5-deep:30b" not in install_aliases
-    assert config.MODEL_PROFILES["deep-vision"]["model"] in (["gemma4-vision:26b", "internvl3.5-deep:30b"]
-                                                              if config.ENGINE_READY else ["internvl3.5-deep:30b"])
-    assert install_aliases[config.MODEL_PROFILES["emergency"]["model"]] == "qwen3:4b-instruct-2507-q4_K_M"
+    if config.LITE:   # one brain to download
+        assert set(install_aliases) == {config.LITE_MODEL}
+    else:
+        assert install_aliases[config.MODEL_PROFILES["normal"]["model"]] == "qwen3:30b-a3b-instruct-2507-q4_K_M"
+        assert install_aliases[config.MODEL_PROFILES["engineering"]["model"]] == "qwen3:30b-a3b-thinking-2507-q4_K_M"
+        assert install_aliases[config.MODEL_PROFILES["coding"]["model"]] == "qwen3-coder:30b-a3b-q4_K_M"
+        assert "qwen3-vl-fast:30b" not in install_aliases
+        # The Vision brain is Gemma 4 on BMO's engine (2026-12-10). InternVL isn't downloaded any more (2026-12-12); a PC
+        # that has it keeps it until Gemma has read the test picture (systems/vision_upgrade.py).
+        assert "internvl3.5-deep:30b" not in install_aliases
+        assert config.MODEL_PROFILES["deep-vision"]["model"] in (["gemma4-vision:26b", "internvl3.5-deep:30b"]
+                                                                  if config.ENGINE_READY else ["internvl3.5-deep:30b"])
+        assert install_aliases[config.MODEL_PROFILES["emergency"]["model"]] == "qwen3:4b-instruct-2507-q4_K_M"
     assert parse_route_signal("ROUTE: ENGINEERING") == "ENGINEERING"
     assert parse_route_signal(" route: deep technical vision ") == "DEEP_TECHNICAL_VISION"
     assert parse_route_signal("I think ROUTE: ENGINEERING") is None
@@ -674,7 +681,9 @@ def main():
         assert nested.exists()
         # The system's python3, not BMO's: BMO's own Python lives in the home folder (2026-12-22), and programs there
         # rightly need a yes first
-        run = client.computer_action("run", {"argv": ["python3", "--version"]})
+        # (Windows has no python3: "where cmd" there, 2026-12-23)
+        harmless = ["where", "cmd"] if os.name == "nt" else ["python3", "--version"]
+        run = client.computer_action("run", {"argv": harmless})
         assert run.get("ok") and run.get("returncode") == 0
         privileged = client.computer_action("run", {"argv": ["sudo", "echo", "no"]})
         assert not privileged.get("ok") and privileged.get("admin_required")
@@ -1026,112 +1035,114 @@ def main():
         cad = engineering_json("inspect_cad", {"path": str(mesh_path)})
         assert cad["watertight"] and len(cad["extents_native_units"]) == 3
 
-        # Legacy Windows .scr support is application-owned and falls back to the
-        # built-in CRT saver if Wine/files are unavailable. Test process lifecycle
-        # with /bin/sh standing in for Wine so CI does not require Wine itself.
-        saver_dir = root / "legacy-savers"
-        saver_dir.mkdir(parents=True, exist_ok=True)
-        fake_scr = saver_dir / "Pipes.scr"
-        fake_scr.write_text("sleep 30\n", encoding="utf-8")
-        saver_manager = WindowsScreensaverManager(
-            saver_dir,
-            removable_provider=lambda: [],
-            wine_binary="/bin/sh",
-            wine_prefix=root / "wine-prefix",
-            rotate_seconds=60,
-            startup_grace_seconds=0.25,
-            search_removable=False,
-            max_discovered=10,
-            enabled=True,
-        )
-        discovered = saver_manager.discover()
-        assert discovered and discovered[0].name == "Pipes.scr"
-        started = saver_manager.tick()
-        assert started.get("running")
-        assert saver_manager.status().get("running")
-        saver_manager.stop()
-        assert not saver_manager.status().get("running")
-        quick_scr = saver_dir / "Quick.scr"
-        quick_scr.write_text("exit 0\n", encoding="utf-8")
-        assert saver_manager.run_path(quick_scr)
-        import time as _time
-        _time.sleep(0.05)
-        exit_state = saver_manager.tick()
-        # Quick.scr is manually invoked after a healthy manager lifecycle; a
-        # near-instant exit is now treated as startup failure, not fake activity.
-        assert not exit_state.get("user_exit")
+        # Not on Windows (2026-12-23): there's no Wine there, and Windows Lite has no Wine savers.
+        if os.name != "nt":
+            # Legacy Windows .scr support is application-owned and falls back to the
+            # built-in CRT saver if Wine/files are unavailable. Test process lifecycle
+            # with /bin/sh standing in for Wine so CI does not require Wine itself.
+            saver_dir = root / "legacy-savers"
+            saver_dir.mkdir(parents=True, exist_ok=True)
+            fake_scr = saver_dir / "Pipes.scr"
+            fake_scr.write_text("sleep 30\n", encoding="utf-8")
+            saver_manager = WindowsScreensaverManager(
+                saver_dir,
+                removable_provider=lambda: [],
+                wine_binary="/bin/sh",
+                wine_prefix=root / "wine-prefix",
+                rotate_seconds=60,
+                startup_grace_seconds=0.25,
+                search_removable=False,
+                max_discovered=10,
+                enabled=True,
+            )
+            discovered = saver_manager.discover()
+            assert discovered and discovered[0].name == "Pipes.scr"
+            started = saver_manager.tick()
+            assert started.get("running")
+            assert saver_manager.status().get("running")
+            saver_manager.stop()
+            assert not saver_manager.status().get("running")
+            quick_scr = saver_dir / "Quick.scr"
+            quick_scr.write_text("exit 0\n", encoding="utf-8")
+            assert saver_manager.run_path(quick_scr)
+            import time as _time
+            _time.sleep(0.05)
+            exit_state = saver_manager.tick()
+            # Quick.scr is manually invoked after a healthy manager lifecycle; a
+            # near-instant exit is now treated as startup failure, not fake activity.
+            assert not exit_state.get("user_exit")
 
-        # If desktop input has reset the X idle timer, an equally-fast exit is
-        # a real user wake and must never quarantine a healthy saver.
-        active_dir = root / "active-savers"
-        active_dir.mkdir(parents=True, exist_ok=True)
-        active_scr = active_dir / "ActiveWake.scr"
-        active_scr.write_text("exit 0\n", encoding="utf-8")
-        active_manager = WindowsScreensaverManager(
-            active_dir,
-            removable_provider=lambda: [],
-            wine_binary="/bin/sh",
-            wine_prefix=root / "active-wine-prefix",
-            rotate_seconds=60,
-            startup_grace_seconds=0.25,
-            search_removable=False,
-            max_discovered=10,
-            enabled=True,
-            desktop_idle_provider=lambda: 0.0,
-            idle_threshold_seconds=180.0,
-        )
-        assert active_manager.tick().get("running")
-        _time.sleep(0.05)
-        active_state = active_manager.tick()
-        assert active_state.get("user_exit")
-        assert active_manager.status().get("quarantined_count") == 0
+            # If desktop input has reset the X idle timer, an equally-fast exit is
+            # a real user wake and must never quarantine a healthy saver.
+            active_dir = root / "active-savers"
+            active_dir.mkdir(parents=True, exist_ok=True)
+            active_scr = active_dir / "ActiveWake.scr"
+            active_scr.write_text("exit 0\n", encoding="utf-8")
+            active_manager = WindowsScreensaverManager(
+                active_dir,
+                removable_provider=lambda: [],
+                wine_binary="/bin/sh",
+                wine_prefix=root / "active-wine-prefix",
+                rotate_seconds=60,
+                startup_grace_seconds=0.25,
+                search_removable=False,
+                max_discovered=10,
+                enabled=True,
+                desktop_idle_provider=lambda: 0.0,
+                idle_threshold_seconds=180.0,
+            )
+            assert active_manager.tick().get("running")
+            _time.sleep(0.05)
+            active_state = active_manager.tick()
+            assert active_state.get("user_exit")
+            assert active_manager.status().get("quarantined_count") == 0
 
-        crash_dir = root / "crash-savers"
-        crash_dir.mkdir(parents=True, exist_ok=True)
-        crash_scr = crash_dir / "Crash.scr"
-        # Verify the launcher runs from the SCR directory: the script creates a
-        # relative marker, then exits immediately and should be quarantined.
-        crash_scr.write_text("pwd > cwd.txt\nexit 7\n", encoding="utf-8")
-        crash_manager = WindowsScreensaverManager(
-            crash_dir,
-            removable_provider=lambda: [],
-            wine_binary="/bin/sh",
-            wine_prefix=root / "crash-wine-prefix",
-            rotate_seconds=60,
-            startup_grace_seconds=0.25,
-            search_removable=False,
-            max_discovered=10,
-            enabled=True,
-        )
-        assert crash_manager.tick().get("running")
-        _time.sleep(0.05)
-        crash_state = crash_manager.tick()
-        assert not crash_state.get("user_exit")
-        assert crash_state.get("reason") == "no-healthy-scr-files"
-        assert crash_manager.status().get("quarantined_count") == 1
-        assert (crash_dir / "cwd.txt").is_file()
+            crash_dir = root / "crash-savers"
+            crash_dir.mkdir(parents=True, exist_ok=True)
+            crash_scr = crash_dir / "Crash.scr"
+            # Verify the launcher runs from the SCR directory: the script creates a
+            # relative marker, then exits immediately and should be quarantined.
+            crash_scr.write_text("pwd > cwd.txt\nexit 7\n", encoding="utf-8")
+            crash_manager = WindowsScreensaverManager(
+                crash_dir,
+                removable_provider=lambda: [],
+                wine_binary="/bin/sh",
+                wine_prefix=root / "crash-wine-prefix",
+                rotate_seconds=60,
+                startup_grace_seconds=0.25,
+                search_removable=False,
+                max_discovered=10,
+                enabled=True,
+            )
+            assert crash_manager.tick().get("running")
+            _time.sleep(0.05)
+            crash_state = crash_manager.tick()
+            assert not crash_state.get("user_exit")
+            assert crash_state.get("reason") == "no-healthy-scr-files"
+            assert crash_manager.status().get("quarantined_count") == 1
+            assert (crash_dir / "cwd.txt").is_file()
 
-        # A saver that survives the startup grace and then exits on its own is
-        # treated as the normal classic-SCR wake signal.
-        wake_dir = root / "wake-savers"
-        wake_dir.mkdir(parents=True, exist_ok=True)
-        wake_scr = wake_dir / "Wake.scr"
-        wake_scr.write_text("sleep 0.35\nexit 0\n", encoding="utf-8")
-        wake_manager = WindowsScreensaverManager(
-            wake_dir,
-            removable_provider=lambda: [],
-            wine_binary="/bin/sh",
-            wine_prefix=root / "wake-wine-prefix",
-            rotate_seconds=60,
-            startup_grace_seconds=0.20,
-            search_removable=False,
-            max_discovered=10,
-            enabled=True,
-        )
-        assert wake_manager.tick().get("running")
-        _time.sleep(0.40)
-        wake_state = wake_manager.tick()
-        assert wake_state.get("user_exit")
+            # A saver that survives the startup grace and then exits on its own is
+            # treated as the normal classic-SCR wake signal.
+            wake_dir = root / "wake-savers"
+            wake_dir.mkdir(parents=True, exist_ok=True)
+            wake_scr = wake_dir / "Wake.scr"
+            wake_scr.write_text("sleep 0.35\nexit 0\n", encoding="utf-8")
+            wake_manager = WindowsScreensaverManager(
+                wake_dir,
+                removable_provider=lambda: [],
+                wine_binary="/bin/sh",
+                wine_prefix=root / "wake-wine-prefix",
+                rotate_seconds=60,
+                startup_grace_seconds=0.20,
+                search_removable=False,
+                max_discovered=10,
+                enabled=True,
+            )
+            assert wake_manager.tick().get("running")
+            _time.sleep(0.40)
+            wake_state = wake_manager.tick()
+            assert wake_state.get("user_exit")
 
         # The published-pack installer preserves the whole source subtree so
         # companion assets stay beside the .scr files, and it is idempotent.
@@ -1151,7 +1162,7 @@ def main():
         # CRT/model-loader configuration is intentionally application-owned so
         # it remains independent of the desktop environment and LLM availability.
         assert config.ENABLE_CRT_SCREENSAVER
-        assert config.ENABLE_WINDOWS_SCR_SCREENSAVERS
+        assert config.ENABLE_WINDOWS_SCR_SCREENSAVERS != config.LITE   # Lite has no Wine savers (2026-12-23)
         assert float(config.WINDOWS_SCREENSAVER_ROTATE_SECONDS) == 180.0
         assert float(config.CRT_SCREENSAVER_IDLE_SECONDS) == 240.0  # updated 2026-10-19: this value was already so in the v1.28.7 baseline
         assert float(config.WINDOWS_SCREENSAVER_STARTUP_GRACE_SECONDS) >= 0.25

@@ -1,0 +1,2 @@
+# Windows reads its .cmd files best with Windows line endings: kept as they are, never converted.
+*.cmd -text

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -36,6 +37,7 @@ class Output:
         desc = self.description
         if "hdmi" in desc.lower() or "displayport" in desc.lower():
             return "the HDMI output (TV or monitor)"
+        desc = re.sub(r"\((?:R|TM)\)", "", desc, flags=re.I)   # Windows: "Speakers (Realtek(R) Audio)" (2026-12-23)
         desc = re.sub(r"\s*\([^)]*\)", "", desc)
         desc = re.sub(r"\b(?:analog|digital|stereo|mono|surround [\d.]+|output|audio|controller)\b", "", desc, flags=re.I)
         return re.sub(r"\s+", " ", desc).strip() or self.description
@@ -47,11 +49,13 @@ class Output:
         desc = self.description.lower()
         aliases = set(re.findall(r"[a-z0-9]+", desc))
         port = self.port.lower()
+        # Windows gives no port but names each output for what it is ("Headphones (USB Audio)", 2026-12-23)
+        kind = port or desc
         if "hdmi" in desc or "displayport" in desc or "hdmi" in port:
             aliases |= {"tv", "television", "hdmi", "monitor", "screen", "crt", "displayport"}
-        elif "headphone" in port or "headset" in port:  # the port says what it is: no guessing
+        elif "headphone" in kind or "headset" in kind:  # the port says what it is: no guessing
             aliases |= {"headphones", "headphone", "headset"}
-        elif "speaker" in port or "lineout" in port:
+        elif "speaker" in kind or "lineout" in kind:
             aliases |= {"speakers", "speaker"}
         else:  # USB interfaces etc. report a plain "analog-output": either word fits
             aliases |= {"speakers", "speaker", "headphones", "headphone", "headset", "analog"}
@@ -252,4 +256,7 @@ def needs_ok(current: int, target: int) -> bool:
 
 
 def host_sound():
+    if os.name == "nt":   # Windows' own Core Audio (2026-12-23)
+        from systems.adapters.windows_sound import WindowsSound
+        return WindowsSound() if WindowsSound.available() else None
     return PactlSound() if PactlSound.available() else None

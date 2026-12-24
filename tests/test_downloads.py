@@ -289,6 +289,8 @@ class FakeInternet:
         return fb.StepResult(fb.DONE, {"online": True})
 
 
+@unittest.skipIf(os.name == "nt", "first boot's downloads step isn't on Windows: "
+                                   "its installer fetches everything first")
 class DownloadsStepTests(Temp):
     def step(self, io=None):
         step = fb.DownloadsStep()

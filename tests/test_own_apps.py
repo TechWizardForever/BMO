@@ -445,6 +445,8 @@ class Routing(unittest.TestCase):
             self.assertNotEqual(self.route(said), "_handle_own_app", said)
 
 
+@unittest.skipIf(os.name == "nt", "the app menu's entries are Linux's; "
+                                   "on Windows the installer makes Start menu shortcuts")
 class MenuEntries(unittest.TestCase):
     def test_entries_read_back_to_the_same_command(self):
         odd = Path(tempfile.mkdtemp()) / 'My "BMO" $HOME 100% \\ copy'

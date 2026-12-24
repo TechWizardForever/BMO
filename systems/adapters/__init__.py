@@ -27,11 +27,15 @@ _DESKTOP = None
 
 
 def desktop():
-    """Windows, input and screen capture for the running session (cached)."""
+    """Windows, input and screen capture for the running session (cached); Windows' own on Windows (2026-12-23)."""
     global _DESKTOP
     if _DESKTOP is None:
-        from systems.adapters.x11 import X11Desktop
-        _DESKTOP = X11Desktop()
+        if os.name == "nt":
+            from systems.adapters.windows_desktop import WindowsDesktop
+            _DESKTOP = WindowsDesktop()
+        else:
+            from systems.adapters.x11 import X11Desktop
+            _DESKTOP = X11Desktop()
     return _DESKTOP
 
 

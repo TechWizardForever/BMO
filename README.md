@@ -2,16 +2,17 @@
 
 BMO from Adventure Time, living on your computer. You say "Hey BMO" and he talks back. Everything runs on your
 own machine: no cloud, no account, and nothing you say ever leaves the PC, except a town name when you ask for its
-weather, or the kind of radio station you ask for.
+weather, or the kind of radio station you ask for. In the drawing chat, what you draw and the name you give go to the
+other BMOs in your room.
 
 This is a fan project. It's free and non-commercial, and it has nothing to do with Cartoon Network or anyone
 behind Adventure Time. BMO's name and look belong to them.
 
 ## What he does
 
-Mostly he talks. His main brain is a 30B model running through [Ollama](https://ollama.com), and when something
-needs more than chat he can switch to a coding brain, an engineering brain, or a vision brain that can look at
-pictures and your screen. He asks before he switches.
+Mostly he talks. His main brain is a 30B model that runs on his own engine (ik_llama.cpp, built on your PC, with
+[Ollama](https://ollama.com) fetching the brains), and when something needs more than chat he can switch to a coding
+brain, an engineering brain, or a vision brain that can look at pictures and your screen. He asks before he switches.
 
 He can also:
 
@@ -46,8 +47,17 @@ He can also:
 While he swaps brains you can play BMO Jump, a little running game where you jump boulders and duck birds. It
 remembers the level you got to.
 
+When you minimize his face or switch to another app in front of it, a little BMO comes out on your desktop, and goes
+away when the face is back. Drag him anywhere you like; his mouth moves when BMO talks, and a double-click brings the
+face back. Say "hide the desktop pet" to put him away, or "show the desktop pet" to bring him out.
+
 A pixel-art editor for his face and his desktop pet: draw your own characters, or start from a copy of BMO. Open it
 from your app menu (BMO Frame Editor), by saying "open the frame editor", or with `.venv/bin/python frame_editor.py`.
+
+A drawing chat for BMOs at home: everyone in a room draws on one canvas and sees each other's lines as they're drawn.
+Open it from your app menu (BMO Drawing Chat), give your name, then join a room from the list or open your own. A room
+is named after whoever has been in it longest, and it's deleted when everyone has left. Friends farther away can join
+through a small relay you put on Cloudflare ([chat_relay/README.md](chat_relay/README.md)).
 
 He was built with an old CRT in mind, so he has a moving face, a bit of static now and then, and the old Windows
 screensavers when nobody's using him. He also updates himself from this repo, but only from releases I've signed.
@@ -91,6 +101,17 @@ His voice is a fan-made Piper voice (63.5 MB). It comes from the
 installed.
 
 A ready-made USB installer is on the way.
+
+### On Windows
+
+BMO Lite also runs on Windows 10 and 11 (64-bit), on the CPU, for a PC with 16 GB of RAM and about 12 GB of free
+space. Download [install-windows.cmd](https://github.com/TechWizardForever/BMO/raw/main/install-windows.cmd) and
+double-click it. If Windows says it protected your PC, click "More info", then "Run anyway". It installs BMO for you
+only, in your AppData folder, with no administrator password, puts him and his apps in the Start menu, and starts him
+when you sign in. If it gets interrupted, run it again and it carries on. To uninstall him, use Settings > Apps.
+
+How sure I am: a guess. Every step was tried with Windows' own Python, but inside Wine on Linux, not on a real
+Windows PC yet. On Windows he doesn't click or type for you, and he doesn't change the screen's resolution.
 
 ## Things to try first
 

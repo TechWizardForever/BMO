@@ -127,6 +127,16 @@ def show_folder(show: str, shows_root: Path) -> Path:
     return shows_root / re.sub(r'[\\/:*?"<>|]+', " ", show).strip()
 
 
+def seven_zip(windows: bool = os.name == "nt") -> str | None:
+    """7-Zip's program: 7z where it's installed; on Windows (2026-12-23) the 7zr.exe BMO's installer put in his
+    tools (it reads .7z, the one kind besides .zip sorted here)."""
+    found = shutil.which("7z")
+    if found or not windows:
+        return found
+    from systems.windows_install import SEVEN_ZIP
+    return str(SEVEN_ZIP) if SEVEN_ZIP.is_file() else None
+
+
 def _archive_games(path: Path) -> list[tuple[str, int]]:
     """(name inside, size) of the GameCube games in a .zip or .7z; [] when it holds none or can't be read."""
     try:
@@ -134,8 +144,9 @@ def _archive_games(path: Path) -> list[tuple[str, int]]:
             with zipfile.ZipFile(path) as archive:
                 return [(info.filename, info.file_size) for info in archive.infolist()
                         if not info.is_dir() and Path(info.filename).suffix.lower() in GAMECUBE_EXTENSIONS]
-        if shutil.which("7z"):
-            done = subprocess.run(["7z", "l", "-ba", "-slt", str(path)], capture_output=True, text=True, timeout=60,
+        program = seven_zip()
+        if program:
+            done = subprocess.run([program, "l", "-ba", "-slt", str(path)], capture_output=True, text=True, timeout=60,
                                   check=False)
             found, name = [], None
             for line in done.stdout.splitlines():
@@ -256,9 +267,17 @@ def _unique(target: Path) -> Path:
     raise FileExistsError(target)
 
 
-def _trash(path: Path, run=subprocess.run) -> bool:
+def _trash(path: Path, run=subprocess.run, windows: bool = os.name == "nt") -> bool:
+    if windows:   # the Recycle Bin, through BMO's own system adapter (2026-12-23): Windows has no gio
+        from systems.adapters import system
+        command = system().trash_command()
+        if not command:
+            return False
+        argv = [*command, str(path)]
+    else:
+        argv = ["gio", "trash", str(path)]
     try:
-        return run(["gio", "trash", str(path)], capture_output=True, timeout=60, check=False).returncode == 0
+        return run(argv, capture_output=True, timeout=60, check=False).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -274,7 +293,7 @@ def _unpack(move: Move, run=subprocess.run) -> list[Path]:
                 for member in move.members:
                     archive.extract(member, temp)
         else:
-            run(["7z", "x", "-y", f"-o{temp}", str(move.source), *move.members], capture_output=True,
+            run([seven_zip() or "7z", "x", "-y", f"-o{temp}", str(move.source), *move.members], capture_output=True,
                 timeout=3600, check=True)
         for member in move.members:
             unpacked = temp / member

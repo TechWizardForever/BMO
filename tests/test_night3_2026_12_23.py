@@ -255,13 +255,15 @@ class LiteEdition(unittest.TestCase):
     def test_which_bmo(self):
         from systems import edition
         data = Path(tempfile.mkdtemp())
-        self.assertEqual(edition.edition(data, env={}), "full")
+        self.assertEqual(edition.edition(data, env={}, os_name="posix"), "full")
         (data / "edition").write_text("lite\n")
-        self.assertEqual(edition.edition(data, env={}), "lite")
-        self.assertEqual(edition.edition(data, env={"BEMO_EDITION": "full"}), "full")  # one run as the full BMO
+        self.assertEqual(edition.edition(data, env={}, os_name="posix"), "lite")
+        self.assertEqual(edition.edition(data, env={"BEMO_EDITION": "full"}, os_name="posix"), "full")  # one run as full
         (data / "edition").write_text("something else")
-        self.assertEqual(edition.edition(data, env={}), "full")
-        self.assertEqual(edition.edition(data, env={"BEMO_EDITION": "LITE"}), "lite")
+        self.assertEqual(edition.edition(data, env={}, os_name="posix"), "full")
+        self.assertEqual(edition.edition(data, env={"BEMO_EDITION": "LITE"}, os_name="posix"), "lite")
+        # Windows is Lite only (2026-12-23), whatever's said or written
+        self.assertEqual(edition.edition(data, env={"BEMO_EDITION": "full"}, os_name="nt"), "lite")
 
     def test_lite_has_one_small_brain_in_8192_of_room(self):
         out = in_edition(
@@ -680,11 +682,13 @@ class SecondMoviePlayer(unittest.TestCase):
     def test_celluloid_first_then_mpv(self):
         from systems import media
         have = lambda *names: (lambda name: f"/usr/bin/{name}" if name in names else None)
-        self.assertIs(type(media.make_player(which=have("celluloid", "mpv"), env={})), media.Player)  # Mint: as before
-        self.assertIs(type(media.make_player(which=have("mpv"), env={})), media.MpvPlayer)
-        self.assertIs(type(media.make_player(which=have(), env={})), media.Player)  # neither: BMO says so
-        self.assertIs(type(media.make_player(which=have("celluloid", "mpv"), env={"BEMO_MOVIE_PLAYER": "mpv"})),
+        linux = {"os_name": "posix"}
+        self.assertIs(type(media.make_player(which=have("celluloid", "mpv"), env={}, **linux)), media.Player)  # Mint
+        self.assertIs(type(media.make_player(which=have("mpv"), env={}, **linux)), media.MpvPlayer)
+        self.assertIs(type(media.make_player(which=have(), env={}, **linux)), media.Player)  # neither: BMO says so
+        self.assertIs(type(media.make_player(which=have("celluloid", "mpv"), env={"BEMO_MOVIE_PLAYER": "mpv"}, **linux)),
                       media.MpvPlayer)
+        self.assertIs(type(media.make_player(which=have(), env={}, os_name="nt")), media.MpvPlayer)  # Windows: mpv
         self.assertTrue(media.player_installed(which=have("mpv")))
         self.assertFalse(media.player_installed(which=have()))
 

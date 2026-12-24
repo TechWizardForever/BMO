@@ -13,6 +13,7 @@ import socket
 import subprocess
 import time
 from dataclasses import dataclass
+from systems import programs
 
 HOSTS = (("github.com", 443), ("registry.ollama.ai", 443), ("huggingface.co", 443))
 _ENV = dict(os.environ, LC_ALL="C")
@@ -42,7 +43,7 @@ class Network:
 
 
 class Wifi:
-    def __init__(self, run=subprocess.run, which=shutil.which, popen=subprocess.Popen):
+    def __init__(self, run=programs.run, which=shutil.which, popen=programs.popen):
         self._run, self._which, self._popen = run, which, popen
 
     def _nmcli(self, *args: str, timeout: float = 30):

@@ -12,12 +12,14 @@ from __future__ import annotations
 import configparser
 from dataclasses import dataclass, field
 import difflib
+import json
 import os
 from pathlib import Path
 import platform
 import re
 import shlex
 import shutil
+import subprocess
 import time
 
 _FIELD_CODE = re.compile(r"%[fFuUdDnNickvm%]")
@@ -276,17 +278,50 @@ class X11WindowProbe:
         return f"0x{active:08x}" if active is not None else ""
 
 
+_UNINSTALLER = re.compile(r"\b(?:uninstall|uninstaller)\b", re.I)
+# PowerShell writes to a pipe in the old code page unless told otherwise: "Café" would come out garbled.
+_START_APPS = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+               "Get-StartApps | Select-Object Name, AppID | ConvertTo-Json -Compress")
+
+
+class StartMenuCatalog(XdgAppCatalog):
+    """Windows' Start menu apps, the Store's (Calculator, Settings) too (2026-12-23): Windows' own list of them
+    (Get-StartApps), each started the way the Start menu starts it (shell:AppsFolder). Uninstallers are left out,
+    so "open" never finds one by a close name."""
+
+    def __init__(self, run=subprocess.run):
+        super().__init__(data_dirs=[], desktop="")
+        self._run = run
+
+    def _load(self) -> list[AppEntry]:
+        try:
+            done = self._run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _START_APPS],
+                             capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False)
+            found = json.loads(done.stdout or "[]")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return []
+        entries = []
+        for app in [found] if isinstance(found, dict) else found:   # one app comes on its own, not in a list
+            name, app_id = str(app.get("Name") or "").strip(), str(app.get("AppID") or "").strip()
+            if name and app_id and not _UNINSTALLER.search(name):
+                entries.append(AppEntry(app_id, name, exec_argv=("explorer.exe", f"shell:AppsFolder\\{app_id}")))
+        return entries
+
+
 def host_app_catalog():
     if platform.system() == "Linux":
         return XdgAppCatalog()
-    return None  # Windows Start Menu / macOS /Applications adapters not implemented yet
+    if platform.system() == "Windows":
+        return StartMenuCatalog()
+    return None  # macOS /Applications adapter not implemented yet
 
 
 def host_window_probe():
-    if platform.system() == "Linux" and not os.environ.get("WAYLAND_DISPLAY"):
+    # Windows (2026-12-23): its user32 adapter lists windows the same way (systems/adapters/windows_desktop.py)
+    if platform.system() == "Windows" or (platform.system() == "Linux" and not os.environ.get("WAYLAND_DISPLAY")):
         probe = X11WindowProbe()
         return probe if probe.available() else None
-    return None  # native Wayland, Windows, macOS: not implemented yet
+    return None  # native Wayland, macOS: not implemented yet
 
 
 def spoken_app_name(entry: AppEntry) -> str:

@@ -5,6 +5,9 @@ from systems.quiet_failures import noted
 # SDL keeps the PC "awake" by resetting X's idle timer when the window opens and every 30 s after, so with
 # BMO awake the 4-minute screensaver could never start (seen on the CRT, 2026-10-22). BMO runs his own saver.
 os.environ.setdefault("SDL_VIDEO_ALLOW_SCREENSAVER", "1")
+# On Windows his face asks for real pixels (2026-12-23): one sized for a screen at 150% would be scaled up, blurry and
+# bigger than the screen (systems/adapters/windows_display.py reads the screen in real pixels).
+os.environ.setdefault("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2")
 
 import pygame
 from pygame import K_ESCAPE, K_F11

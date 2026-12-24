@@ -205,7 +205,9 @@ def route(sentence, state="idle"):
             mock.patch("subprocess.run", side_effect=OSError("no programs in the probe")), \
             mock.patch("subprocess.Popen", side_effect=OSError("no programs in the probe")), \
             mock.patch("systems.own_apps.running", return_value=[]), \
-            mock.patch("systems.own_apps.stop", return_value=1):  # never this PC's own pet or editor
+            mock.patch("systems.own_apps.start", side_effect=OSError("no programs in the probe")), \
+            mock.patch("systems.own_apps.stop", return_value=1):  # never this PC's own pet or editor (2026-12-23: a
+        # full run had put a real editor and pet on the owner's screen, through own_apps.start's own Popen)
         try:
             handled = c._handle_local_command(sentence)
         except Exception as exc:  # after BMO answered, a crash is the probe's fakes running out; before, a finding

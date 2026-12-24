@@ -59,12 +59,24 @@ EDITION = _edition.edition(DATA_ROOT)
 LITE = EDITION == _edition.LITE
 # Which engine runs the brains (2026-12-10, the owner's call after ~/BMO-dev-notes/ENGINE_BENCHMARK_2026-12-10.md):
 # "ik" is ik_llama.cpp, run by BMO's own engine layer (systems/engine.py); "ollama" is Ollama, as before. ik needs the
-# engine built in ENGINE_ROOT; without it, BMO uses Ollama.
-ENGINE_ROOT = Path(os.environ.get("BEMO_ENGINE_ROOT", str(Path.home() / "BMO-engines"))).expanduser()
+# engine built in ENGINE_ROOT; without it, BMO uses Ollama. On Windows (BMO Lite there, 2026-12-23) it's upstream
+# llama.cpp's own Windows build, which the installer unpacks beside BMO's folder: ik_llama.cpp has no Windows build,
+# and there's no Ollama there (Lite's brain file is listed in ENGINE_MODELS).
+ON_WINDOWS = os.name == "nt"
+if ON_WINDOWS:  # BMO runs without a console there: the programs he starts don't open one either; and the tools his
+    # installer unpacked beside him (systems/windows_install.py: ffmpeg, mpv, Dolphin, git) come first on his PATH
+    from systems import no_console as _no_console, windows_install as _windows_install
+    _no_console.install()
+    os.environ["PATH"] = _windows_install.tool_path(os.environ.get("PATH", ""))
+ENGINE_ROOT = Path(os.environ.get("BEMO_ENGINE_ROOT", str(APP_ROOT.parent / "engines" if ON_WINDOWS else
+                                                          Path.home() / "BMO-engines"))).expanduser()
 ENGINE_SERVERS = {"ik": ENGINE_ROOT / "ik_llama.cpp" / "build" / "bin" / "llama-server",
-                  "llama.cpp": ENGINE_ROOT / "llama.cpp" / "build" / "bin" / "llama-server"}
-ENGINE = os.environ.get("BEMO_ENGINE", "ik").strip().lower()
-ENGINE_READY = ENGINE == "ik" and ENGINE_SERVERS["ik"].exists()
+                  "llama.cpp": ENGINE_ROOT / "llama.cpp" / "llama-server.exe" if ON_WINDOWS else
+                  ENGINE_ROOT / "llama.cpp" / "build" / "bin" / "llama-server"}
+ENGINE = os.environ.get("BEMO_ENGINE", "llama.cpp" if ON_WINDOWS else "ik").strip().lower()
+if os.environ.get("BEMO_ENGINE_SERVER") and ENGINE in ENGINE_SERVERS:  # another build of the same server, for one run
+    ENGINE_SERVERS[ENGINE] = Path(os.environ["BEMO_ENGINE_SERVER"]).expanduser()
+ENGINE_READY = ENGINE in ENGINE_SERVERS and ENGINE_SERVERS[ENGINE].exists()
 MEMORY_DB_PATH = DATA_ROOT / "memory" / "conversation.sqlite3"
 MEMORY_BACKUP_DIR = DATA_ROOT / "memory" / "backups"
 # "Remember that ..." outside projects (systems/personal_memory.py): the owner's own words, private, in backups.
@@ -72,7 +84,7 @@ PERSONAL_NOTES_PATH = DATA_ROOT / "memory" / "notes.json"
 BMO_CREATOR = "Tech Wizard"  # who made him: every brain is told, and he says it himself when asked
 PROJECTS_ROOT = DATA_ROOT / "projects"
 TASKS_ROOT = DATA_ROOT / "tasks"
-APP_VERSION = "supervisor-v1.45.0-drawing-together"
+APP_VERSION = "supervisor-v1.46.0-windows-lite"
 
 # Raw messages stay indefinitely on disk. New sessions start with an empty
 # live prompt. Historical summary and archive hits are retrieved on recall.
@@ -431,9 +443,18 @@ SUPERVISOR_UNLOAD_MODEL_ON_EXIT = True
 # never shell strings.  Adjust these paths/names after the Linux install. Add a
 # separate entry for another allowlisted application if desired. GameCube title
 # launches are handled by the dedicated Dolphin game subsystem.
+def _quiet_python() -> str:
+    """BMO's pythonw beside his python on Windows (no console window), for the programs he starts there."""
+    import sys
+    quiet = Path(sys.executable).with_name("pythonw.exe")
+    return str(quiet if quiet.is_file() else sys.executable)
+
+
 SUPERVISOR_APPS = {
     "games": {
-        "command": [str(APP_ROOT / "game_launcher.sh"), "frontend"],
+        # On Windows (2026-12-23) no shell scripts: game_launcher.py itself, on BMO's pythonw
+        "command": ([_quiet_python(), str(APP_ROOT / "game_launcher.py"), "frontend"] if ON_WINDOWS else
+                    [str(APP_ROOT / "game_launcher.sh"), "frontend"]),
         "aliases": ("games", "game library", "gamecube", "game cube", "dolphin", "emulator", "game emulator"),
     },
     "media": {
@@ -1278,6 +1299,8 @@ if ENGINE_READY:
 # hand-offs to them), plus LITE_PLAY (it wouldn't sing, and kept offering the weather): with them 16 of 16 BMO requests
 # were clean. LITE_PLAY's wording waits for the owner's OK. The other brains aren't in Lite: switching to one says so.
 LITE_MODEL = os.environ.get("BEMO_LITE_MODEL", "nemotron-lite:4b")
+# Its own file, where there's no Ollama to keep it (Windows): the installer downloads it here
+LITE_FILE = ENGINE_ROOT / "models" / "nemotron-3.5-bolt-e4b" / "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf"
 LITE_CONTEXT = 8192
 LITE_MIN_FREE_GIB = 8.0
 LITE_PLAY = ("You love games, songs and make-believe: when asked, sing a short made-up song or play along. "
@@ -1313,6 +1336,8 @@ if LITE:
     ENGINE_MODELS[LITE_MODEL] = {"ctx": LITE_CONTEXT, "pictures": False, "min_available_gib": LITE_MIN_FREE_GIB,
                                  "label": "Lite's brain",
                                  "request": {"chat_template_kwargs": {"enable_thinking": False}}}
+    if ON_WINDOWS:
+        ENGINE_MODELS[LITE_MODEL]["files"] = [LITE_FILE]
     OLLAMA_NUM_CTX = LITE_CONTEXT
 
 # Every brain keeps room in its context for its whole answer (2026-12-13, the owner's rule: an answer is never cut

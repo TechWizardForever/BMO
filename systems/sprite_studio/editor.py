@@ -10,6 +10,7 @@ Ctrl+E export them side by side. The frames themselves are systems/pixel_frames.
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import time
@@ -30,8 +31,16 @@ TOGGLES = (("mirror", "mirror", "Mirror  M"), ("grid", "grid", "Grid  G"), ("oni
            ("face", "face", "On the face's color  V"))
 
 
+def boxes_available() -> bool:
+    """A save or open box can be shown: zenity's on Linux, Windows' own there."""
+    return os.name == "nt" or bool(shutil.which("zenity"))
+
+
 def _zenity(*args: str) -> str | None:
-    """What zenity's dialog gave back, or None when it was cancelled or zenity isn't here."""
+    """What zenity's dialog gave back, or None when it was cancelled or zenity isn't here. On Windows (2026-12-23) the
+    same box is Windows' own (zenity is Linux only)."""
+    if os.name == "nt":
+        return windows_box(args)
     if not shutil.which("zenity"):
         return None
     try:
@@ -39,6 +48,33 @@ def _zenity(*args: str) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else None
+
+
+def windows_box(args, tk=None, boxes=None) -> str | None:
+    """zenity's file boxes (--file-selection, --save, --confirm-overwrite, --filename=, --title=, --file-filter=) as
+    Windows' own, through tkinter; the path chosen, or None when cancelled."""
+    options = dict(arg.split("=", 1) if "=" in arg else (arg, "") for arg in args)
+    if "--file-selection" not in options:
+        return None
+    if tk is None:
+        import tkinter as tk
+        from tkinter import filedialog as boxes
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)   # over the editor's window, not behind it
+    try:
+        kind = {"parent": root, "title": options.get("--title", "")}
+        if options.get("--file-filter"):
+            kind["filetypes"] = [(options["--file-filter"], options["--file-filter"]), ("*", "*")]
+        if "--save" in options:
+            default = Path(options.get("--filename") or Path.home())
+            chosen = boxes.asksaveasfilename(initialdir=str(default.parent), initialfile=default.name,
+                                             confirmoverwrite="--confirm-overwrite" in options, **kind)
+        else:
+            chosen = boxes.askopenfilename(**kind)
+    finally:
+        root.destroy()
+    return str(chosen) if chosen else None
 
 
 def parse_size(text: str) -> tuple[int, int]:
@@ -191,7 +227,7 @@ class FrameEditor:
         chosen = me._zenity("--file-selection", "--save", "--confirm-overwrite", f"--filename={default}",
                             "--title=Save the frames side by side")
         if not chosen:
-            self.say("Export needs zenity's save box." if not shutil.which("zenity") else "Not exported.")
+            self.say("Export needs zenity's save box." if not boxes_available() else "Not exported.")
             return
         path = Path(chosen if chosen.lower().endswith(".png") else chosen + ".png")
         try:

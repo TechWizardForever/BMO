@@ -91,6 +91,9 @@ class DisplayManager:
         self.xrandr_binary = xrandr_binary
         from systems.adapters.xrandr import XrandrBackend
         self._backend = XrandrBackend(self._runner, xrandr_binary)
+        if os.name == "nt" and runner is None:   # no xrandr there: the main screen's size from Windows (2026-12-23)
+            from systems.adapters.windows_display import WindowsDisplayBackend
+            self._backend = WindowsDisplayBackend()
         self._lock = threading.RLock()
         self._generation = 0
         self._pending_baseline: DisplayState | None = None

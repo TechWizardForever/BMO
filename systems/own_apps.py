@@ -114,10 +114,11 @@ _SCOPES: dict[str, bool] = {}  # per systemd run of BMO (INVOCATION_ID): whether
 _UNITS = itertools.count(1)
 
 
-def scopes_work(env=None, run=subprocess.run) -> bool:
+def scopes_work(env=None, run=None) -> bool:
     """Whether a program can start in a systemd scope of its own here: BMO runs inside a systemd unit (INVOCATION_ID
     is systemd's) and his user manager makes one. Tried once per run of BMO, with `true`."""
     env = os.environ if env is None else env
+    run = run or subprocess.run   # looked up now, not when this loaded, so a test that blocks programs blocks these
     marker = env.get("INVOCATION_ID")
     if WINDOWS or not marker or not env.get("XDG_RUNTIME_DIR") or shutil.which("systemd-run") is None:
         return False
@@ -131,7 +132,7 @@ def scopes_work(env=None, run=subprocess.run) -> bool:
     return _SCOPES[marker]
 
 
-def outside_bmo(command: list[str], name: str, env=None, run=subprocess.run) -> list[str]:
+def outside_bmo(command: list[str], name: str, env=None, run=None) -> list[str]:
     """`command` in a systemd scope of its own where systemd runs BMO, so stopping or restarting his service doesn't
     close it: a service's stop ends every process in it (2026-12-23: an app opened by voice closed with him). As it is
     elsewhere, and on Windows."""
@@ -142,9 +143,12 @@ def outside_bmo(command: list[str], name: str, env=None, run=subprocess.run) -> 
     return ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--", *command]
 
 
-def start(app: OwnApp, root: Path = ROOT, *, env=None, popen=subprocess.Popen, log_dir: Path | None = None,
-          executable: str | None = None, run=subprocess.run):
-    """Start the app on its own; the process. In a scope of its own when BMO runs as a systemd service (outside_bmo)."""
+def start(app: OwnApp, root: Path = ROOT, *, env=None, popen=None, log_dir: Path | None = None,
+          executable: str | None = None, run=None):
+    """Start the app on its own; the process. In a scope of its own when BMO runs as a systemd service (outside_bmo).
+    Popen is looked up when it's called (2026-12-23): bound when this loaded, a test's block on programs didn't reach
+    it, and a full test run put a real editor and pet on the owner's screen."""
+    popen = popen or subprocess.Popen
     env = dict(os.environ if env is None else env)
     command = outside_bmo(argv(app, root, executable), app.key, env, run)
     log = None
@@ -246,7 +250,7 @@ def face_covered(pid: int | None = None, desktop=None) -> bool:
     """While BMO's face isn't the window in use: whether it's out of sight. Another window on top of it on its screen
     (not one minimized, on another workspace, or on another monitor), or his face's workspace not shown. Without the
     stacking order (no xprop), whether the window in use shares his face's screen; True when nothing can be told (no
-    window list: Wayland, and Windows for now)."""
+    window list: Wayland). On Windows the same through user32 (systems/adapters/windows_desktop.py, 2026-12-23)."""
     from systems import adapters
     from systems.quiet_failures import noted
     try:

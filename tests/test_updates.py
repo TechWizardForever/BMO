@@ -32,6 +32,10 @@ def sh(*argv, cwd=None):
 @unittest.skipUnless(shutil.which("git") and shutil.which("ssh-keygen"), "git and ssh-keygen needed")
 class UpdateTests(unittest.TestCase):
     def setUp(self):
+        # Linux's way of updating wherever the tests run; the Windows tests switch to Windows' (windows_updater)
+        linux = unittest.mock.patch.object(up, "WINDOWS", False)
+        linux.start()
+        self.addCleanup(linux.stop)
         self.dir = Path(tempfile.mkdtemp())
         self.release_key, self.other_key = self.key("release"), self.key("other")
         self.origin, self.pub, self.app = self.dir / "origin.git", self.dir / "published", self.dir / "app"
@@ -216,6 +220,7 @@ class UpdateTests(unittest.TestCase):
         progress.assert_any_call("downloads", "failed", "Could not start")
         self.assertEqual(updater.state()["status"], up.OK)
 
+    @unittest.skipIf(os.name == "nt", "Linux packages: apt and its administrator prompt")
     def test_legacy_updater_installs_missing_packages_before_announcing_ready(self):
         updater = self.updater()
         (self.app / "installer").mkdir(exist_ok=True)
@@ -234,6 +239,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(argv[:2], ["/usr/bin/pkexec", "--disable-internal-agent"])
         self.assertEqual(argv[-2:], ["cmake", "build-essential"])
 
+    @unittest.skipIf(os.name == "nt", "Linux packages: apt and its administrator prompt")
     def test_declined_linux_package_authorization_rolls_back(self):
         self.release("1.1.0", apt="bmo-test-not-a-real-package\n")
         before = self.head()
@@ -364,6 +370,63 @@ class UpdateTests(unittest.TestCase):
         for n in range(5):
             updater.backup(f"b{n}")
         self.assertEqual(len(list((self.data / "update-backups").iterdir())), up.KEEP_BACKUPS)
+
+    def windows_updater(self, calls):
+        keygen = shutil.which("ssh-keygen")
+
+        def run(argv, **kwargs):
+            calls.append(list(argv))
+            return self.run_fake_pip(argv, **kwargs)
+
+        patches = [unittest.mock.patch.object(up, "WINDOWS", True),
+                   unittest.mock.patch.object(up, "_windows_keygen", return_value=keygen)]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return up.Updater(self.app, self.data, run=run, python=sys.executable), keygen
+
+    def test_on_windows_the_signature_is_checked_and_the_rest_waits_for_the_restart(self):
+        """2026-12-23: MinGit has no ssh-keygen (BMO's own OpenSSH checks it), and Windows keeps a running program's
+        files locked, so the packages, the downloads and the self-test come at the restart (systems/windows_update.py)."""
+        self.release("1.1.0", lock="numpy==2.0.0\n")
+        calls, steps = [], []
+        updater, keygen = self.windows_updater(calls)
+        found = updater.check()
+        result = updater.install(found.update, lambda *step: steps.append(step))
+        self.assertEqual((result["ok"], result["finish_at_start"]), (True, True))
+        checks = [argv for argv in calls if "verify-tag" in argv]
+        self.assertTrue(checks and all(f"gpg.ssh.program={keygen}" in argv for argv in checks))
+        self.assertEqual(self.pip_calls, [])   # nothing replaced while he runs
+        for row in ("system", "python", "test"):
+            self.assertIn((row, "skipped", "At the restart"), steps)
+        record = updater.state()
+        self.assertEqual((record["status"], record["finish_at_start"]), (up.INSTALLING, True))
+        self.assertIn("1.1.0", (self.app / "config.py").read_text())   # checked out
+
+        from systems import windows_update
+        self.assertTrue(windows_update.due(updater))
+        fetched = []
+        self.assertTrue(windows_update.finish(updater, install_missing=lambda log: fetched.append(True))["ok"])
+        self.assertEqual([Path(argv[-1]).name for argv in self.pip_calls],
+                         ["build-tools.lock", "requirements.lock", "windows.lock"])
+        self.assertEqual(fetched, [True])
+        record = updater.state()
+        self.assertEqual(record["status"], up.VERIFYING)   # checked at his first start, as on Linux
+        self.assertNotIn("finish_at_start", record)
+        self.assertFalse(windows_update.due(updater))
+
+    def test_on_windows_a_self_test_that_fails_at_the_restart_puts_the_old_version_back(self):
+        old_head = self.head()
+        self.release("1.1.0", self_test_ok=False)
+        updater, _ = self.windows_updater([])
+        self.assertTrue(updater.install(updater.check().update)["ok"])
+        from systems import windows_update
+        result = windows_update.finish(updater, install_missing=lambda log: None)
+        self.assertEqual((result["ok"], result["reason"], result["rolled_back"]), (False, "self-test", True))
+        self.assertEqual(self.head(), old_head)
+        record = updater.state()
+        self.assertEqual((record["status"], record["reason"]), (up.ROLLED_BACK, "the new version failed its self-test"))
+        self.assertIn("so I went back to the version before", updater.mark_ready())   # said at his next start
 
 
 class WordsTests(unittest.TestCase):

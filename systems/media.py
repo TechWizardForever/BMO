@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from systems import safe_files
 from systems.quiet_failures import noted
+from systems import programs
 
 try:
     import numpy as np
@@ -55,11 +56,13 @@ def player_installed(which=shutil.which) -> bool:
     return bool(which(PLAYER[0]) or which(MPV[0]))
 
 
-def make_player(watch_later: Path | None = None, socket_path: Path | None = None, which=shutil.which, env=None):
+def make_player(watch_later: Path | None = None, socket_path: Path | None = None, which=shutil.which, env=None,
+                os_name: str = os.name):
     """BMO's movie player: Celluloid where it's installed (Mint has it, and nothing changes there), else plain mpv.
-    BEMO_MOVIE_PLAYER=mpv or celluloid picks one."""
+    BEMO_MOVIE_PLAYER=mpv or celluloid picks one. On Windows always mpv (2026-12-23): its installer puts mpv beside BMO,
+    and there's no Celluloid there."""
     wanted = str((os.environ if env is None else env).get("BEMO_MOVIE_PLAYER", "")).strip().lower()
-    if wanted != "mpv" and (wanted == "celluloid" or which(PLAYER[0]) or not which(MPV[0])):
+    if os_name != "nt" and wanted != "mpv" and (wanted == "celluloid" or which(PLAYER[0]) or not which(MPV[0])):
         return Player(watch_later=watch_later)
     return MpvPlayer(watch_later=watch_later, socket_path=socket_path)
 _EPISODE = re.compile(r"\bS(\d{1,2})E(\d{1,3})(?:-?E(\d{1,3}))?\b", re.I)
@@ -312,7 +315,7 @@ def queue_for(video: Video, videos: list[Video]) -> list[Path]:
 class Player:
     """Celluloid through MPRIS (gdbus). watch_later: the folder where the player saves its place on closing."""
 
-    def __init__(self, run=subprocess.run, popen=subprocess.Popen, watch_later: Path | None = None):
+    def __init__(self, run=programs.run, popen=programs.popen, watch_later: Path | None = None):
         self._run, self._popen = run, popen
         self.watch_later = Path(watch_later) if watch_later else None
 
@@ -455,7 +458,7 @@ class MpvPlayer(Player):
     Windows Lite steers it, where the socket is a named pipe. Whatever answers on BMO's own socket is the player he
     started, never a browser's video or another mpv."""
 
-    def __init__(self, run=subprocess.run, popen=subprocess.Popen, watch_later: Path | None = None,
+    def __init__(self, run=programs.run, popen=programs.popen, watch_later: Path | None = None,
                  socket_path: Path | str | None = None, timeout: float = 1.0):
         super().__init__(run, popen, watch_later)
         if os.name == "nt":  # a pipe's name is for the whole PC, so his has the user's name in it

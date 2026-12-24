@@ -306,6 +306,8 @@ class Engine:
                  server_flags: list | None = None, default_keep_alive=None, start_timeout: float = 600.0):
         self.models = dict(config.ENGINE_MODELS if models is None else models)
         self.servers = dict(config.ENGINE_SERVERS if servers is None else servers)
+        # the server a brain runs on when its spec doesn't say: ik_llama.cpp here, upstream llama.cpp on Windows
+        self.default_server = config.ENGINE if config.ENGINE in self.servers else next(iter(self.servers), "ik")
         self.ollama = urlparse(ollama_url or config.OLLAMA_URL)
         self.saved_dir = Path(saved_dir or config.ENGINE_SAVED_CHATS_DIR)
         self.saved_per_brain = int(config.ENGINE_SAVED_CHATS_PER_BRAIN if saved_per_brain is None else saved_per_brain)
@@ -327,7 +329,7 @@ class Engine:
     def managed(self, model) -> dict | None:
         name = str(model or "")
         spec = self.models.get(name) or self.models.get(name.removesuffix(":latest"))
-        if spec is None or not Path(self.servers.get(spec.get("server", "ik"), "")).exists():
+        if spec is None or not Path(self.servers.get(spec.get("server", self.default_server), "")).exists():
             return None
         return spec
 
@@ -508,7 +510,7 @@ class Engine:
         files = self._files(model, spec)
         port = _free_port()  # a new port each time: ik_llama.cpp can't reuse one for a minute after closing it
         self.saved_dir.mkdir(parents=True, exist_ok=True)
-        command = [str(self.servers[spec.get("server", "ik")]), "--host", "127.0.0.1", "--port", str(port),
+        command = [str(self.servers[spec.get("server", self.default_server)]), "--host", "127.0.0.1", "--port", str(port),
                    "-m", str(files["model"]), "-c", str(ctx), "-t", str(self.threads), *self.server_flags,
                    "--slot-save-path", str(self.saved_dir)]
         if files["mmproj"] is not None and spec.get("pictures", True):  # Lite's brain leaves its own out (1 GB)

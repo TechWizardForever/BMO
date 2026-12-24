@@ -7,7 +7,9 @@ in standby too, except while:
     while a video plays: org.freedesktop.PowerManagement.Inhibit, served by xfce4-power-manager on Mint).
     Other programs that ask (seen 2026-10-20: a desktop chat app) don't count;
   - one of BMO's games is running (Dolphin, ES-DE, RetroArch).
-Linux/X11 (xprop, D-Bus, pgrep). Each answer is kept for a few seconds; the renderer asks every frame.
+Linux/X11 (xprop, D-Bus, pgrep). On Windows (2026-12-23) the full-screen window comes from user32, and the programs
+are BMO's games and his movie player while it's open (Windows has no list of who asked to keep the screen on that
+a program without an administrator can read). Each answer is kept for a few seconds; the renderer asks every frame.
 """
 from __future__ import annotations
 
@@ -16,10 +18,13 @@ import re
 import subprocess
 import time
 
+from systems.quiet_failures import noted
+
 MEDIA_AND_GAMES = ("chrome", "chromium", "firefox", "brave", "vivaldi", "opera", "msedge", "vlc", "mpv",
                    "totem", "celluloid", "smplayer", "mplayer", "kodi", "haruna", "parole", "xplayer",
                    "hypnotix", "dragon", "steam", "lutris", "dolphin", "retroarch", "es-de", "emulationstation")
 GAME_PROCESSES = ("dolphin-emu", "es-de", "retroarch", "emulationstation")
+WINDOWS_PROGRAMS = ("dolphin.exe", "es-de.exe", "retroarch.exe", "mpv.exe")  # mpv: his movies play in it there
 CACHE_SECONDS = 5.0
 
 
@@ -62,6 +67,61 @@ def game_running(run=subprocess.run) -> str | None:
     return None
 
 
+def windows_fullscreen(user32=None, own_pid: int | None = None, name_of=None) -> str | None:
+    """Windows' window in front, when it covers its whole screen and isn't BMO's own face or the desktop itself."""
+    import ctypes
+    from ctypes import wintypes
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                    ("dwFlags", wintypes.DWORD)]
+
+    user32 = user32 or ctypes.windll.user32
+    window = user32.GetForegroundWindow()
+    if not window:
+        return None
+    kind = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(window, kind, 64)
+    if kind.value in ("Progman", "WorkerW"):   # the desktop, which always fills the screen
+        return None
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+    if pid.value == (own_pid if own_pid is not None else os.getpid()):
+        return None
+    rect, info = wintypes.RECT(), MONITORINFO()
+    info.cbSize = ctypes.sizeof(MONITORINFO)
+    if not user32.GetWindowRect(window, ctypes.byref(rect)) or not user32.GetMonitorInfoW(
+            user32.MonitorFromWindow(window, 2), ctypes.byref(info)):   # 2: the nearest screen
+        return None
+    screen = info.rcMonitor
+    if rect.left > screen.left or rect.top > screen.top or rect.right < screen.right or rect.bottom < screen.bottom:
+        return None
+    return (name_of or _program_name)(pid.value) or "a full-screen window"
+
+
+def _program_name(pid: int) -> str:
+    try:
+        import psutil
+        return psutil.Process(pid).name()
+    except Exception:   # it ended, or Windows won't say
+        noted("saver_guard._program_name")
+        return ""
+
+
+def windows_program_running(processes=None) -> str | None:
+    """One of BMO's games, or his movie player, running on Windows."""
+    try:
+        import psutil
+        for process in (psutil.process_iter(["name"]) if processes is None else processes):
+            name = str(process.info.get("name") or "").lower()
+            if name in WINDOWS_PROGRAMS:
+                return name
+    except Exception:   # psutil failing must never stop the saver's checks
+        noted("saver_guard.windows_program_running")
+        return None
+    return None
+
+
 class SaverGuard:
     def __init__(self, run=subprocess.run, clock=time.monotonic, own_pid: int | None = None):
         self._run, self._clock, self._own_pid = run, clock, own_pid
@@ -73,9 +133,12 @@ class SaverGuard:
         if now - self._checked_at < CACHE_SECONDS:
             return self._reason
         self._checked_at = now
-        window = fullscreen_window(self._run, self._own_pid)
-        media = media_inhibitors(self._run)
-        game = game_running(self._run)
+        if os.name == "nt" and self._run is subprocess.run:   # a made-up desktop (tests) gets the Linux checks
+            window, media, game = windows_fullscreen(own_pid=self._own_pid), [], windows_program_running()
+        else:
+            window = fullscreen_window(self._run, self._own_pid)
+            media = media_inhibitors(self._run)
+            game = game_running(self._run)
         self._reason = (f"full screen: {window}" if window else f"playing: {os.path.basename(media[0])}" if media
                         else f"game: {game}" if game else None)
         return self._reason

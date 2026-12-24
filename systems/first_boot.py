@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+from systems import programs
 
 RATE = 16000
 RECORD_SECONDS = 5.0
@@ -869,7 +870,34 @@ class Setup:
 
 # --- BMO's side: speaking, listening, recording -------------------------------------------------------
 
-def record_sources(names: list[str], seconds: float, popen=subprocess.Popen) -> dict[str, bytes]:
+PA_INT16 = 8   # PortAudio's 16-bit samples (pyaudio.paInt16)
+
+
+def record_default(seconds: float, audio=None) -> bytes:
+    """The microphone BMO listens on (16 kHz mono), opened through PortAudio the way his own listening opens it: for
+    Windows (2026-12-23), which has no parec. Kept in memory only."""
+    import config
+    made = audio is None
+    if made:
+        import pyaudio
+        audio = pyaudio.PyAudio()
+    try:
+        stream = audio.open(format=PA_INT16, channels=1, rate=RATE, input=True, frames_per_buffer=1024,
+                            input_device_index=getattr(config, "DEVICE_INDEX", None))
+        try:
+            wanted, data = int(RATE * seconds), bytearray()
+            while len(data) < wanted * 2:
+                data.extend(stream.read(min(1024, wanted - len(data) // 2), exception_on_overflow=False))
+            return bytes(data)
+        finally:
+            stream.stop_stream()
+            stream.close()
+    finally:
+        if made:
+            audio.terminate()
+
+
+def record_sources(names: list[str], seconds: float, popen=programs.popen) -> dict[str, bytes]:
     """Record every input at once (16 kHz mono), so one "Hey BMO, hello" tests them all."""
     wanted = int(RATE * seconds) * 2
     results: dict[str, bytes] = {}
@@ -904,11 +932,14 @@ def record_sources(names: list[str], seconds: float, popen=subprocess.Popen) -> 
 class ChatIO:
     """The first-boot steps' view of a running BMO (systems/chat.py)."""
 
-    def __init__(self, chat, sound=None, wifi=None):
-        from systems.sound import PactlSound
+    def __init__(self, chat, sound=None, wifi=None, windows: bool = os.name == "nt"):
+        from systems.sound import PactlSound, host_sound
         from systems.wifi import Wifi
         self.chat = chat
-        self.sound = sound or PactlSound()
+        self.sound = sound or host_sound() or PactlSound()
+        # Windows (2026-12-23): its own sound settings, and only the default microphone is recorded (PortAudio's
+        # devices aren't named the way Windows' sound settings name them), with no parec there
+        self.windows = windows
         self.wifi = wifi or Wifi()
         self.view = getattr(chat, "setup_view", None) or SetupView()
 
@@ -999,9 +1030,10 @@ class ChatIO:
 
     def list_inputs(self):
         try:
-            return self.sound.inputs() if self.sound.available() else []
+            found = self.sound.inputs() if self.sound.available() else []
         except RuntimeError:
             return []
+        return [i for i in found if i.default][:1] if self.windows else found
 
     def set_default_input(self, name: str) -> None:
         self.sound.use_input(name)
@@ -1010,6 +1042,8 @@ class ChatIO:
         from systems.chat import State
         self.chat.state = State.LISTENING
         try:
+            if self.windows:
+                return {name: record_default(seconds) for name in list(names)[:1]}
             return record_sources(names, seconds)
         finally:
             self.chat.state = State.THINKING
@@ -1019,7 +1053,8 @@ class ChatIO:
         from systems.chat import State
         self.chat.state = State.LISTENING
         try:
-            pcm = record_sources(["@DEFAULT_SOURCE@"], seconds).get("@DEFAULT_SOURCE@", b"")
+            pcm = (record_default(seconds) if self.windows else
+                   record_sources(["@DEFAULT_SOURCE@"], seconds).get("@DEFAULT_SOURCE@", b""))
         finally:
             self.chat.state = State.THINKING
         return pcm

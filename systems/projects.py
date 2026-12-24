@@ -2089,6 +2089,22 @@ class ProjectManager:
         return count
 
     @staticmethod
+    def _stop_tree(pid: int) -> None:
+        """A command that's still running and what it started (Windows: found through their parents while it runs)."""
+        import psutil
+        try:
+            parent = psutil.Process(pid)
+            tree = [*parent.children(recursive=True), parent]
+        except psutil.Error:
+            return
+        for process in tree:
+            try:
+                process.kill()
+            except psutil.Error:
+                continue
+        psutil.wait_procs(tree, timeout=2)
+
+    @staticmethod
     def _run_in_group(command, cwd, env, timeout_seconds, cancel=None):
         """(output, exit code, timed out). The command and whatever it starts run in their own process group, stopped as
         a whole when the command ends or on a timeout. The output goes to a file, not a pipe (2026-12-16): a server a
@@ -2111,15 +2127,19 @@ class ProjectManager:
                     if time.monotonic() >= deadline:
                         timed_out = True
                         break
-            left = 0 if timed_out else ProjectManager._group_members(process.pid)
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                try:
-                    os.killpg(process.pid, sig)
-                except ProcessLookupError:
-                    break
-                deadline = time.monotonic() + 2
-                while time.monotonic() < deadline and ProjectManager._group_members(process.pid):
-                    time.sleep(0.05)
+            if os.name == "nt":   # no process groups or SIGKILL on Windows (2026-12-23): the command's own tree
+                ProjectManager._stop_tree(process.pid)
+                left = 0
+            else:
+                left = 0 if timed_out else ProjectManager._group_members(process.pid)
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(process.pid, sig)
+                    except ProcessLookupError:
+                        break
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline and ProjectManager._group_members(process.pid):
+                        time.sleep(0.05)
             process.wait()
             out.seek(0)
             output = out.read().decode("utf-8", "replace")

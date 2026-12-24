@@ -96,6 +96,7 @@ class SupervisorService:
         self.started_at = time.time()
         self.last_error = ""
         self.restart_requested = threading.Event()
+        self.exit_requested = threading.Event()   # Windows: all of BMO stops, his launcher finishing an update
         self.stop_bemo_requested = threading.Event()
         self.start_bemo_requested = threading.Event()
         self.stop_requested = threading.Event()
@@ -997,6 +998,15 @@ class SupervisorService:
         if action == "restart_bemo":
             self.restart_requested.set()
             return {"ok": True, "restart_requested": True}
+        if action == "restart_for_update":   # Windows (2026-12-23): see systems/windows_update.py
+            if os.name != "nt":
+                return {"ok": False, "error": "an update finishes at the restart on Windows only"}
+            try:
+                _start_launcher_after(os.getpid())
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
+            self.exit_requested.set()
+            return {"ok": True, "restart_requested": True}
         if action == "stop_bemo":
             self.stop_bemo_requested.set()
             return {"ok": True, "stop_requested": True}
@@ -1096,6 +1106,22 @@ def _terminate_child(child: subprocess.Popen) -> None:
         child.wait(timeout=2)
 
 
+def _start_launcher_after(pid: int, popen=None) -> None:
+    """bmo_windows.pyw, to wait for this Supervisor to be gone, finish the update with nothing of BMO's running, then
+    start him again with his face up. Out of any job this Supervisor runs in, so it isn't ended along with it."""
+    popen = popen or subprocess.Popen
+    root = Path(__file__).resolve().parent
+    python = Path(sys.executable)
+    quiet = python.with_name("pythonw.exe")
+    argv = [str(quiet if quiet.is_file() else python), str(root / "bmo_windows.pyw"), "--awake", "--after", str(int(pid))]
+    quiet_io = dict(cwd=str(root), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    detached = 0x00000008 | 0x00000200   # DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP
+    try:
+        popen(argv, creationflags=detached | 0x01000000, **quiet_io)   # CREATE_BREAKAWAY_FROM_JOB
+    except OSError:   # a job that doesn't allow it lets this outlive the Supervisor anyway
+        popen(argv, creationflags=detached, **quiet_io)
+
+
 def _launch_bemo_child(command: list[str], *, woke_from_standby: bool = False) -> subprocess.Popen:
     env = os.environ.copy()
     if woke_from_standby:
@@ -1103,7 +1129,18 @@ def _launch_bemo_child(command: list[str], *, woke_from_standby: bool = False) -
     else:
         env.pop("BEMO_STANDBY_WAKE", None)
     LOG.info("Starting Bemo child%s: %s", " from standby wake" if woke_from_standby else "", command)
-    return subprocess.Popen(command, cwd=str(Path(__file__).resolve().parent), env=env)
+    return subprocess.Popen(command, cwd=str(Path(__file__).resolve().parent), env=env, **_child_output())
+
+
+def _child_output(name: str = os.name) -> dict:
+    """On Windows (2026-12-23) BMO's face prints where the Supervisor does (his log), as it does on Linux: a program
+    started with no console window gets a hidden console of its own, where what it printed, a crash too, was lost."""
+    if name != "nt":
+        return {}
+    try:
+        return {"stdout": sys.stdout.fileno(), "stderr": sys.stderr.fileno()}
+    except (AttributeError, OSError, ValueError):   # nowhere to print: as before
+        return {}
 
 
 def _available_gb() -> float:
@@ -1139,10 +1176,21 @@ def _watching_something(service: SupervisorService) -> bool:
     """A game or movie on: no sky alert talks over it. Movies are BMO's own player, so the Supervisor looks for it."""
     if {"games", "game-session", "media"} & {key for key, proc in service.apps.items() if proc.poll() is None}:
         return True
+    if os.name == "nt":   # no pgrep on Windows (2026-12-23): his movies play in mpv.exe there
+        return _running_on_windows("mpv.exe")
     try:
         # Celluloid, or plain mpv where there's no Celluloid (2026-12-23)
         return subprocess.run(["pgrep", "-x", "celluloid|mpv"], capture_output=True, check=False, timeout=5).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _running_on_windows(name: str, processes=None) -> bool:
+    import psutil
+    try:
+        return any(str(process.info.get("name") or "").lower() == name
+                   for process in (psutil.process_iter(["name"]) if processes is None else processes))
+    except (psutil.Error, OSError):
         return False
 
 
@@ -1388,7 +1436,7 @@ def run_supervised(command: list[str], *, standby: bool = False) -> int:
     exit_code = 0
 
     try:
-        while not shutdown.is_set():
+        while not shutdown.is_set() and not service.exit_requested.is_set():
             if child is None:
                 # A restart request while already in standby is equivalent to a
                 # start request internally, but there is intentionally no user-
@@ -1514,7 +1562,8 @@ def _start_engine() -> None:
     try:
         from systems import engine
         if engine.ensure_running():
-            LOG.info("Brains run on ik_llama.cpp through BMO's engine layer at %s", config.ENGINE_HOST)
+            LOG.info("Brains run on %s through BMO's engine layer at %s",
+                     "ik_llama.cpp" if config.ENGINE == "ik" else config.ENGINE, config.ENGINE_HOST)
     except Exception:
         LOG.exception("Could not start BMO's engine layer")
 

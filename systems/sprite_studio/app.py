@@ -514,5 +514,5 @@ class Studio:
 
 
 def _zenity_missing() -> bool:
-    import shutil
-    return not shutil.which("zenity")
+    from systems.sprite_studio.editor import boxes_available
+    return not boxes_available()
