@@ -45,6 +45,7 @@ class SafeFiles(unittest.TestCase):
         self.assertEqual(path.read_text(), "old and whole")
         self.assertEqual(self.leftovers(), [])
 
+    @unittest.skipIf(os.name == "nt", "a Windows file's mode is only read-only or not")
     def test_a_file_keeps_its_permissions(self):
         private = self.folder / "private.json"
         private.write_text("{}")
@@ -55,11 +56,35 @@ class SafeFiles(unittest.TestCase):
         safe_files.write_text(made, "x", mode=0o640)
         self.assertEqual(mode_of(made), 0o640)
 
+    def test_on_windows_no_modes_and_a_busy_file_is_tried_again(self):
+        path = self.folder / "settings.json"
+        path.write_text("old")
+        real_replace, tries = os.replace, []
+
+        def busy_twice(src, dst):
+            tries.append(dst)
+            if len(tries) < 3:
+                raise PermissionError("another program has it open")
+            real_replace(src, dst)
+        with mock.patch.object(safe_files, "WINDOWS", True), mock.patch.object(safe_files.os, "replace", busy_twice), \
+                mock.patch.object(safe_files.os, "fchmod", side_effect=AssertionError("no fchmod on Windows"), create=True), \
+                mock.patch.object(safe_files.time, "sleep"):
+            safe_files.write_text(path, "new", mode=0o600)
+        self.assertEqual((path.read_text(), len(tries)), ("new", 3))
+        self.assertEqual(self.leftovers(), [])
+        with mock.patch.object(safe_files, "WINDOWS", True), \
+                mock.patch.object(safe_files.os, "replace", side_effect=PermissionError("held open")), \
+                mock.patch.object(safe_files.time, "sleep"):
+            with self.assertRaises(PermissionError):
+                safe_files.write_text(path, "newer")
+        self.assertEqual((path.read_text(), self.leftovers()), ("new", []))
+
     def test_odd_bytes_in_a_name_survive_for_the_backup(self):
         odd = "caf\udce9"  # a file name that wasn't valid UTF-8, as os.listdir gives it
         safe_files.write_text(self.folder / "list.txt", odd, errors="surrogateescape")
         self.assertEqual((self.folder / "list.txt").read_bytes(), b"caf\xe9")
 
+    @unittest.skipIf(os.name == "nt", "a Windows file's mode is only read-only or not")
     def test_the_supervisor_files_are_the_owners_only_and_read_the_same(self):
         os.environ.setdefault("BEMO_DATA_DIR", tempfile.mkdtemp())
         import supervisor

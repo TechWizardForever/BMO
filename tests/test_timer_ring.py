@@ -131,6 +131,43 @@ class TheRing(unittest.TestCase):
         self.assertEqual(len(players), 2)
 
 
+class OnWindows(unittest.TestCase):
+    """No paplay, pw-play or aplay there: Windows' own winsound plays the ring (2026-12-23). A stand-in here."""
+
+    class FakeWinsound:
+        SND_FILENAME, SND_ASYNC = 0x20000, 0x1
+
+        def __init__(self):
+            self.calls = []
+
+        def PlaySound(self, sound, flags):
+            self.calls.append((sound, flags))
+
+    def test_it_plays_the_ring_file_until_its_end_or_a_stop(self):
+        from systems import timer_chime
+        path = make_ring(Path(tempfile.mkdtemp()) / "ring.wav", seconds=2.0)
+        clock, sound = [100.0], self.FakeWinsound()
+        playing = timer_chime.WindowsSound(path, sound=sound, clock=lambda: clock[0])
+        self.assertEqual(sound.calls, [(str(path), sound.SND_FILENAME | sound.SND_ASYNC)])  # async: never waits
+        self.assertIsNone(playing.poll())
+        clock[0] += 2.1
+        self.assertEqual(playing.poll(), 0)  # over by itself after its two seconds
+        playing = timer_chime.WindowsSound(path, sound=sound, clock=lambda: clock[0])
+        playing.terminate()
+        playing.terminate()
+        self.assertEqual(sound.calls[-1], (None, 0))  # stopped, once
+        self.assertEqual(sum(1 for call in sound.calls if call == (None, 0)), 1)
+        self.assertEqual(playing.poll(), 0)
+
+    def test_windows_uses_it(self):
+        from unittest import mock
+        from systems import timer_chime
+        path = make_ring(Path(tempfile.mkdtemp()) / "ring.wav", seconds=1.0)
+        with mock.patch.object(timer_chime.os, "name", "nt"), \
+                mock.patch.object(timer_chime, "WindowsSound", side_effect=lambda p: ("winsound", p)):
+            self.assertEqual(Chime._play_once(path), ("winsound", path))
+
+
 class ADoneTimer(unittest.TestCase):
     def setUp(self):
         self.clock, self.said = [1_800_000_000.0], []

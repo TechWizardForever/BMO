@@ -167,6 +167,8 @@ class FullBackupManager:
             with tempfile.TemporaryDirectory(prefix=".bemo-restore-", dir=destination.parent) as temp:
                 staged = Path(temp) / tree
                 shutil.copytree(folder / tree, staged, symlinks=False)
+                if destination.is_dir():  # empty (checked above); Windows can't put a folder over one, even empty
+                    destination.rmdir()
                 os.replace(staged, destination)
         except OSError as exc:
             return {"ok": False, "reason": "restore-failed", "error": str(exc)}

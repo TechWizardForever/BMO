@@ -1,0 +1,10 @@
+# What BMO's packages need only on Windows, on top of requirements.lock (Windows Lite, 2026-12-23), at the versions
+# tested with Windows Python 3.12.10. requirements.lock is made on Linux, where pip leaves these out (without
+# win32-setctime, loguru and everything that logs fails to start). The Windows installer (still to come) installs
+# both lists with --no-deps; tests/test_install_lock.py checks this one is complete. tzdata is for Python itself:
+# Windows has no time zones for zoneinfo without it (weather alerts, the sky, the time in a town).
+colorama==0.4.6
+pefile==2024.8.26
+pywin32-ctypes==0.2.3
+tzdata==2026.6
+win32-setctime==1.2.1

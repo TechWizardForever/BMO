@@ -205,6 +205,7 @@ class BrainsPart:
             "stream": False,
             "options": options,
             "keep_alive": self._keep_alive(),
+            **self._think_switch(),
         }
         if tools:
             kwargs["tools"] = _tools_as_sent(tools)  # as a turn sends them: the reading is reused (2026-12-13)
@@ -1199,6 +1200,12 @@ class BrainsPart:
     def _keep_alive(self):
         return self.active_profile.get("keep_alive", config.OLLAMA_KEEP_ALIVE)
 
+    def _think_switch(self, profile=None):
+        """{"think": False} for a brain told not to think in any request (Lite's Bolt), else {}. The same in every
+        request, so each one's reading is reused."""
+        think = (self.active_profile if profile is None else profile).get("think")
+        return {} if think is None else {"think": bool(think)}
+
     def _answer_budget(self, user_input):
         """Main's answer room for this request. On ik_llama.cpp, and in project mode, Main's whole room unless the
         owner asked for it brief: how long is the brain's call, as its instructions say, and the room only stops a
@@ -1984,6 +1991,7 @@ class BrainsPart:
             "messages": self._for_brain(messages),
             "options": self._ollama_options(),
             "keep_alive": self._keep_alive(),
+            **self._think_switch(),
         }
         if tools:
             kwargs["tools"] = tools
@@ -3348,7 +3356,7 @@ class BrainsPart:
         options = dict(self._ollama_options(summary=True))
         options["num_predict"] = int(num_predict or config.COMPACT_NUM_PREDICT)
         body = {"model": self.active_model, "messages": self._for_brain(messages), "stream": True, "options": options,
-                "keep_alive": self._keep_alive()}
+                "keep_alive": self._keep_alive(), **self._think_switch()}
         if self.active_profile.get("tidy_without_thinking"):
             body["think"] = False  # Heavy Coding: its thinking alone would fill the summary's room
         if tools:

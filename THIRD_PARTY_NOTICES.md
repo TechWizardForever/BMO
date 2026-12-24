@@ -26,6 +26,7 @@ name and look belong to them.
 | Part | Where it comes from | Licence |
 |---|---|---|
 | Silkscreen pixel font (`assets/fonts/Silkscreen-Regular.ttf`, `assets/fonts/Silkscreen-Bold.ttf`), on BMO's screens | The Silkscreen Project Authors, via Google Fonts | SIL Open Font License 1.1 (`assets/fonts/Silkscreen-OFL.txt`) |
+| Jersey 10 pixel font (`assets/fonts/Jersey10-Regular.ttf`), in the frame editor | The Soft Type Project Authors (Sarah Cadigan-Fried), via Google Fonts | SIL Open Font License 1.1 (`assets/fonts/Jersey10-OFL.txt`) |
 
 ## Weather, sky and radio information (fetched when asked, or while alerts are on)
 
@@ -41,7 +42,7 @@ name and look belong to them.
 
 The moon, planets, space station passes, eclipses and meteor showers are worked out on your own computer.
 
-## Python packages (exact versions from installer/requirements.lock and, for coding jobs, installer/coding-packages.lock)
+## Python packages (exact versions from installer/requirements.lock, for coding jobs installer/coding-packages.lock, and on Windows installer/windows.lock)
 
 | Package | Version | Licence (from the package's metadata) |
 |---|---|---|
@@ -123,6 +124,7 @@ The moon, planets, space station passes, eclipses and meteor showers are worked 
 | path | 17.0.0 | MIT License |
 | pathspec | 1.1.1 | Mozilla Public License 2.0 (MPL 2.0) |
 | pathvalidate | 3.3.1 | MIT License |
+| pefile | 2024.8.26 | MIT |
 | pillow | 11.3.0 | MIT-CMU |
 | pip | 26.2.1 | MIT |
 | piper-tts | 1.8.0 | GPL-3.0-or-later |
@@ -157,6 +159,7 @@ The moon, planets, space station passes, eclipses and meteor showers are worked 
 | pytz | 2026.6 | MIT License |
 | PyVISA-py | 0.8.1 | MIT License |
 | PyVISA | 1.16.2 | MIT License |
+| pywin32-ctypes | 0.2.3 | BSD-3-Clause |
 | PyYAML | 6.0.3 | MIT License |
 | referencing | 0.37.0 | MIT |
 | requests | 2.34.2 | Apache Software License |
@@ -189,5 +192,6 @@ The moon, planets, space station passes, eclipses and meteor showers are worked 
 | websocket-client | 1.9.2 | Apache-2.0 |
 | websockets | 17.4 | BSD-3-Clause |
 | Werkzeug | 3.1.9 | BSD-3-Clause |
+| win32-setctime | 1.2.1 | MIT |
 | wsproto | 1.3.2 | MIT |
 | yarl | 1.25.1 | Apache-2.0 |

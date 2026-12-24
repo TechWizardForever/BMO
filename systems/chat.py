@@ -62,8 +62,11 @@ def _abort_ollama_request(client) -> int:
     Closing the httpx client does not interrupt a blocked read; shutting the
     socket down does, and Ollama then stops generating (measured 2026-10-18:
     abort in <0.1 s, next request served in 0.6 s). Uses httpx/httpcore
-    internals defensively; returns how many sockets were shut down.
+    internals defensively; returns how many sockets were shut down. On Windows
+    a shutdown doesn't end a read that's waiting, so the socket is closed too
+    (found running the tests on Windows Python, 2026-12-23).
     """
+    import os
     import socket
     pool = getattr(getattr(getattr(client, "_client", None), "_transport", None), "_pool", None)
     count = 0
@@ -73,6 +76,8 @@ def _abort_ollama_request(client) -> int:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
                 count += 1
+                if os.name == "nt":
+                    sock.close()
             except OSError:
                 pass
     return count
@@ -83,6 +88,8 @@ def _shutdown_http_request(request):
     if sock is not None:
         try:
             sock.shutdown(socket.SHUT_RDWR)
+            if os.name == "nt":  # a shutdown doesn't end a waiting read there (as _abort_ollama_request)
+                sock.close()
         except OSError:
             pass
 
@@ -2269,6 +2276,10 @@ class Chat(CadPart, SpeakingPart, MemoryPart, TimeWeatherPart, HearingPart, Medi
         if self._handle_voice_command(command):
             return True
 
+        # His own frame editor and desktop pet (2026-12-23): before the movies, where "show ..." could be a title.
+        if self._handle_own_app(command, normalized):
+            return True
+
         # Movies and shows (2026-10-20): before the games, which also answer "play <name>".
         if self._handle_music_command(command):
             return True
@@ -3072,7 +3083,7 @@ class Chat(CadPart, SpeakingPart, MemoryPart, TimeWeatherPart, HearingPart, Medi
             try:
                 response = ollama.chat(
                     model=self.active_model, messages=self._for_brain(completion_messages),
-                    stream=False, options=opts, keep_alive=self._keep_alive(),
+                    stream=False, options=opts, keep_alive=self._keep_alive(), **self._think_switch(),
                 )
                 extra = strip_emoji(str(self._response_content(response) or "")).strip()  # never any (2026-12-16)
             except Exception:
@@ -3084,7 +3095,8 @@ class Chat(CadPart, SpeakingPart, MemoryPart, TimeWeatherPart, HearingPart, Medi
             last = current.split()[-1].strip(" ,") if current.split() else ""
             if last and extra.lower().startswith(last.lower() + " "):
                 extra = extra[len(last):].lstrip()
-            current += ("" if extra.startswith((".", "!", "?", ",", ";", ":")) else " ") + extra
+            # no second space where the answer already ended in one (2026-12-23: an emoji taken off its end left one)
+            current += ("" if extra.startswith((".", "!", "?", ",", ";", ":")) or current.endswith(" ") else " ") + extra
             if ends_in_sentence(current):
                 logger.info("GENERATION completed Main sentence after {} continuation(s)", attempt + 1)
                 return current

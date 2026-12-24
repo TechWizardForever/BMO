@@ -94,7 +94,7 @@ def folder_for(said: str | None, home: Path) -> Path | None:
     said = said.strip()
     if said in FOLDERS:
         return home / FOLDERS[said] if FOLDERS[said] else home
-    if said.startswith(("~", "/")):
+    if said.startswith("~") or Path(said).is_absolute():  # "/home/..." here, "C:\Users\..." on Windows
         path = Path(said).expanduser()
         return path if path.is_dir() else None
     wanted = said.replace(" ", "")

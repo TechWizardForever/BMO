@@ -65,8 +65,10 @@ _APT_INSTALL_EACH = (
     '-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install -- "$@"; }; '
     'install "$@" || for p in "$@"; do install "$p" || case "$p" in rustc-*|cargo-*) install "${p%%-*}" || true;; esac; done'
 )  # the plain rustc and cargo where there's no versioned Rust (Debian, 2026-12-23)
-# Fedora and Arch (2026-12-23): the same, with their own tools and their own names (installer/system_packages.py)
-_OTHER_INSTALL = {"dnf": '/usr/bin/dnf install -y "$@"', "pacman": '/usr/bin/pacman -S --needed --noconfirm "$@"'}
+# Fedora, Arch and openSUSE (2026-12-23): the same, with their own tools and their own names
+# (installer/system_packages.py)
+_OTHER_INSTALL = {"dnf": '/usr/bin/dnf install -y "$@"', "pacman": '/usr/bin/pacman -S --needed --noconfirm "$@"',
+                  "zypper": '/usr/bin/zypper --non-interactive install "$@"'}
 _OTHER_INSTALL_EACH = {kind: f'install() {{ {line}; }}; install "$@" || for p in "$@"; do install "$p" || true; done'
                        for kind, line in _OTHER_INSTALL.items()}
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9+._-]*")  # Fedora's names have capitals (Xvfb) and _ (lm_sensors)
@@ -110,7 +112,7 @@ class Updater:
                  python: str = sys.executable, clock=time.time):
         self.app, self.data, self.remote = Path(app_root), Path(data_root), remote
         self._run, self.python, self.clock = run, python, clock
-        self.package_manager = None  # apt, dnf or pacman; found on first use (tests set it)
+        self.package_manager = None  # apt, dnf, pacman or zypper; found on first use (tests set it)
         self.state_path = self.data / "install" / "update.json"
 
     # --- git ---

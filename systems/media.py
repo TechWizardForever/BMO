@@ -17,6 +17,7 @@ after the player moved on to the next one by itself: that episode again if it wa
 from __future__ import annotations
 
 import difflib
+import getpass
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from urllib.parse import unquote
 from dataclasses import dataclass, field
@@ -450,14 +452,17 @@ class Player:
 
 class MpvPlayer(Player):
     """Plain mpv, steered through its JSON control socket (2026-12-23): for a PC without Celluloid, and the way
-    Windows Lite would steer it (there the socket is a named pipe, not built yet). Whatever answers on BMO's own
-    socket is the player he started, never a browser's video or another mpv."""
+    Windows Lite steers it, where the socket is a named pipe. Whatever answers on BMO's own socket is the player he
+    started, never a browser's video or another mpv."""
 
     def __init__(self, run=subprocess.run, popen=subprocess.Popen, watch_later: Path | None = None,
-                 socket_path: Path | None = None, timeout: float = 1.0):
+                 socket_path: Path | str | None = None, timeout: float = 1.0):
         super().__init__(run, popen, watch_later)
-        runtime = os.environ.get("XDG_RUNTIME_DIR") or str(Path.home() / ".cache")
-        self.socket_path = Path(socket_path or Path(runtime) / "bemo-mpv.sock")
+        if os.name == "nt":  # a pipe's name is for the whole PC, so his has the user's name in it
+            self.socket_path = str(socket_path or rf"\\.\pipe\bemo-mpv-{getpass.getuser()}")
+        else:
+            runtime = os.environ.get("XDG_RUNTIME_DIR") or str(Path.home() / ".cache")
+            self.socket_path = Path(socket_path or Path(runtime) / "bemo-mpv.sock")
         self.timeout = timeout
         self._request = 0
 
@@ -465,26 +470,56 @@ class MpvPlayer(Player):
         """mpv's answer to one command; OSError when no mpv answers or it refuses the command."""
         self._request += 1
         wanted = self._request
+        line = json.dumps({"command": list(command), "request_id": wanted}).encode() + b"\n"
+        if os.name == "nt":
+            return self._ask_pipe(line, wanted)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as link:
             link.settimeout(self.timeout)
             link.connect(str(self.socket_path))
-            link.sendall(json.dumps({"command": list(command), "request_id": wanted}).encode() + b"\n")
-            buffer = b""
-            while True:
-                chunk = link.recv(65536)
-                if not chunk:
-                    raise OSError("mpv closed its socket")
-                buffer += chunk
-                while b"\n" in buffer:  # its own events (pause, seek) come on the same socket
-                    line, buffer = buffer.split(b"\n", 1)
-                    try:
-                        reply = json.loads(line or b"{}")
-                    except ValueError:
-                        continue
-                    if reply.get("request_id") == wanted:
-                        if reply.get("error") != "success":
-                            raise OSError(f"mpv: {reply.get('error')}")
-                        return reply.get("data")
+            link.sendall(line)
+            return self._answer(lambda: link.recv(65536), wanted)
+
+    @staticmethod
+    def _answer(read, wanted: int):
+        buffer = b""
+        while True:
+            chunk = read()
+            if not chunk:
+                raise OSError("mpv closed its socket")
+            buffer += chunk
+            while b"\n" in buffer:  # its own events (pause, seek) come on the same socket
+                line, buffer = buffer.split(b"\n", 1)
+                try:
+                    reply = json.loads(line or b"{}")
+                except ValueError:
+                    continue
+                if reply.get("request_id") == wanted:
+                    if reply.get("error") != "success":
+                        raise OSError(f"mpv: {reply.get('error')}")
+                    return reply.get("data")
+
+    def _ask_pipe(self, line: bytes, wanted: int):
+        """Windows: mpv listens on a named pipe, opened like a file. A pipe can't be read with a time limit, so it's
+        read on a thread that's let go when mpv hasn't answered in time (the read ends when mpv does)."""
+        pipe = open(self.socket_path, "r+b", buffering=0)  # OSError when there's no mpv with it open
+        result = {}
+
+        def talk():
+            try:
+                pipe.write(line)
+                result["data"] = self._answer(lambda: pipe.read(65536), wanted)
+            except OSError as error:
+                result["error"] = error
+
+        worker = threading.Thread(target=talk, daemon=True)
+        worker.start()
+        worker.join(self.timeout)
+        if worker.is_alive():
+            raise OSError("mpv didn't answer")
+        pipe.close()
+        if "error" in result:
+            raise result["error"]
+        return result.get("data")
 
     def _get(self, name: str):
         try:
@@ -511,8 +546,9 @@ class MpvPlayer(Player):
     def play_files(self, paths: list[Path], from_start: bool = False) -> None:
         if self.running():
             self._did("quit")  # one player: the new movie takes its place, as Celluloid's does
-        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
-        self.socket_path.unlink(missing_ok=True)
+        if os.name != "nt":  # a socket file; on Windows a pipe, which mpv makes itself
+            self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+            self.socket_path.unlink(missing_ok=True)
         command = [*MPV, f"--input-ipc-server={self.socket_path}"]
         if self.watch_later:
             self.watch_later.mkdir(parents=True, exist_ok=True)

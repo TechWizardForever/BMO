@@ -4,6 +4,7 @@ a ring that doesn't stop until 15 seconds after it went off, or until it's stopp
 The sound is made here the first time (a short wave file), so there's nothing to download."""
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import threading
@@ -81,6 +82,28 @@ def make_ring(path: Path, style: str = STYLE, seconds: float = 16.0) -> Path:
         out.writeframes(pcm)
     tmp.replace(path)
     return path
+
+
+class WindowsSound:
+    """The ring on Windows (2026-12-23): none of paplay, pw-play or aplay there, but Windows' own Python has winsound,
+    which plays the wave file itself. Like a player's process: poll() is None until it's over, terminate() stops it."""
+
+    def __init__(self, path: Path, *, sound=None, clock=time.monotonic):
+        if sound is None:
+            import winsound as sound
+        with wave.open(str(path), "rb") as ring:
+            seconds = ring.getnframes() / float(ring.getframerate())
+        self._sound, self._clock, self._over = sound, clock, False
+        self._ends = clock() + seconds
+        sound.PlaySound(str(path), sound.SND_FILENAME | sound.SND_ASYNC)
+
+    def poll(self):
+        return 0 if self._over or self._clock() >= self._ends else None
+
+    def terminate(self) -> None:
+        if not self._over:
+            self._over = True
+            self._sound.PlaySound(None, 0)  # None stops what's playing
 
 
 def _player() -> list[str] | None:
@@ -163,6 +186,8 @@ class Chime:
 
     @staticmethod
     def _play_once(path: Path):
+        if os.name == "nt":
+            return WindowsSound(path)
         player = _player()
         if not player:
             return None

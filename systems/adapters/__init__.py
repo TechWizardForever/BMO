@@ -7,6 +7,7 @@ wmctrl, xdotool, xrandr and friends itself. Linux only (decided
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 
@@ -50,11 +51,15 @@ _SYSTEM = None
 
 
 def system():
-    """Trash, open-with-default-app, administrator authorization (cached)."""
+    """Trash, open-with-default-app, administrator authorization (cached); Windows' own on Windows (2026-12-23)."""
     global _SYSTEM
     if _SYSTEM is None:
-        from systems.adapters.linux_system import LinuxSystem
-        _SYSTEM = LinuxSystem()
+        if os.name == "nt":
+            from systems.adapters.windows_system import WindowsSystem
+            _SYSTEM = WindowsSystem()
+        else:
+            from systems.adapters.linux_system import LinuxSystem
+            _SYSTEM = LinuxSystem()
     return _SYSTEM
 
 

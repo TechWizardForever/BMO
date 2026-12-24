@@ -359,6 +359,23 @@ def request(text: str, *, playing: bool = False) -> str | None:
 
 # --- The player, in the Supervisor ------------------------------------------------------------------------
 
+# A song is paused by stopping its player where it is. Windows has no stop and go-on signals (found running the tests
+# on Windows Python, 2026-12-23), so there psutil suspends and resumes the player instead.
+STOP, GO_ON = getattr(signal, "SIGSTOP", "stop"), getattr(signal, "SIGCONT", "go on")
+
+
+def _send(pid: int, what) -> None:
+    if os.name != "nt":
+        os.kill(pid, what)
+        return
+    import psutil
+    try:
+        process = psutil.Process(pid)
+        process.suspend() if what == STOP else process.resume()
+    except psutil.Error as error:
+        raise OSError(str(error)) from error
+
+
 class MusicPlayer:
     """One song at a time through ffplay, then the next. Thread-safe; tick() moves it on."""
 
@@ -367,7 +384,7 @@ class MusicPlayer:
     RADIO_DOWN = "The radio stations aren't answering, so I turned the radio off. Is the internet on?"
     STATION_DOWN = "That station stopped answering, so I turned the radio off."
 
-    def __init__(self, *, start=None, signal_to=os.kill, clock=time.monotonic, say=None):
+    def __init__(self, *, start=None, signal_to=_send, clock=time.monotonic, say=None):
         self._start = start or (lambda path, offset=0.0: subprocess.Popen(
             ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", *(["-ss", f"{offset:.1f}"] if offset else []),
              *(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
@@ -392,7 +409,7 @@ class MusicPlayer:
     def _kill(self):
         if self._proc is not None and self._proc.poll() is None:
             try:
-                self._signal(self._proc.pid, signal.SIGCONT)
+                self._signal(self._proc.pid, GO_ON)
                 self._proc.terminate()
                 self._proc.wait(timeout=2)  # gone, not left behind as a stopped process
             except subprocess.TimeoutExpired:
@@ -420,7 +437,7 @@ class MusicPlayer:
             if self._run_from is not None:
                 self._played, self._run_from = self.position(), None
             try:
-                self._signal(self._proc.pid, signal.SIGSTOP)
+                self._signal(self._proc.pid, STOP)
             except OSError:
                 pass
 
@@ -429,7 +446,7 @@ class MusicPlayer:
             if self._run_from is None:
                 self._run_from = self._clock()
             try:
-                self._signal(self._proc.pid, signal.SIGCONT)
+                self._signal(self._proc.pid, GO_ON)
             except OSError:
                 pass
 

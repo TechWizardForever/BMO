@@ -450,10 +450,14 @@ class ComputerController:
                     "summary": f"{what} a file that runs at login, holds keys, or is part of BMO: {path}"}
         return None
 
+    # What makes an argument look like a path: "/", and on Windows its own backslash too (2026-12-23: a Windows path to
+    # a key, C:\Users\...\.ssh\id_ed25519, had no "/" and went unchecked)
+    _SEPARATORS = tuple({"/", os.sep, os.altsep or "/"})
+
     def _secret_args(self, argv: list[str], cwd: str | None = None) -> bool:
         for arg in argv[1:]:
             for part in str(arg).split("="):
-                if not part or not ("/" in part or part.startswith(("~", "."))):
+                if not part or not (any(sep in part for sep in self._SEPARATORS) or part.startswith(("~", "."))):
                     continue
                 candidate = Path(part).expanduser()
                 if not candidate.is_absolute():
@@ -966,8 +970,11 @@ class ComputerController:
         assessment = self._command_assessment(argv, cwd=payload.get("cwd"))
         if assessment.get("blocked"):
             raise ComputerControlError(assessment.get("summary", "Command is blocked."))
+        from systems.own_apps import outside_bmo
         proc = subprocess.Popen(
-            argv,
+            # checked as asked; started in a scope of its own where systemd runs BMO, so restarting his service doesn't
+            # close it (2026-12-23: it did, with whatever was opened by voice)
+            outside_bmo(argv, Path(argv[0]).name),
             cwd=self._cwd(payload),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,

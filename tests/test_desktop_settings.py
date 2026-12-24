@@ -12,7 +12,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 import config
 from systems import desktop_settings
-from systems.desktop_settings import GnomeSettings, RevertJournal, XfceSettings, parse_setting, step
+from systems.desktop_settings import GnomeSettings, KdeSettings, RevertJournal, XfceSettings, parse_setting, step
 from chat_source import chat_class, chat_source  # noqa: E402
 
 
@@ -43,6 +43,22 @@ class FakeGsettings:
             self.values[argv[3]] = argv[4]
             return types.SimpleNamespace(returncode=0, stdout="", stderr="")
         return types.SimpleNamespace(returncode=0, stdout=self.values[argv[3]], stderr="")
+
+
+class FakeKconfig:
+    """kreadconfig6 / kwriteconfig6 (or the 5s): KDE's config files as (file, group, key) -> value."""
+
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+        self.tools = []
+
+    def __call__(self, argv, **kw):
+        self.tools.append(argv[0])
+        key = (argv[argv.index("--file") + 1], argv[argv.index("--group") + 1], argv[argv.index("--key") + 1])
+        if argv[0].startswith("kwriteconfig"):
+            self.values[key] = argv[-1]
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout=self.values.get(key, ""), stderr="")
 
 
 class ParseTests(unittest.TestCase):
@@ -88,7 +104,52 @@ class BackendTests(unittest.TestCase):
         self.assertFalse(gnome.supports("panel"))
 
     def test_desktop_detection(self):
-        self.assertIsNone(desktop_settings.host_desktop_settings({"XDG_CURRENT_DESKTOP": "KDE"}))
+        from unittest import mock
+        with mock.patch.object(desktop_settings.shutil, "which", return_value=None):
+            self.assertIsNone(desktop_settings.host_desktop_settings({"XDG_CURRENT_DESKTOP": "KDE"}))
+        with mock.patch.object(desktop_settings.shutil, "which", lambda tool: "/usr/bin/" + tool
+                               if tool in ("kwriteconfig6", "kreadconfig6") else None):
+            kde = desktop_settings.host_desktop_settings({"XDG_CURRENT_DESKTOP": "KDE"})
+        self.assertIsInstance(kde, KdeSettings)
+        self.assertTrue(kde.at_next_login and kde.supports("text") and kde.supports("pointer"))
+        self.assertFalse(kde.supports("panel"))
+
+    def test_kde_text_is_its_six_fonts_sizes(self):
+        # 2026-12-23: Plasma 6 has no font DPI any more; its Fonts page sizes six fonts, KDE's defaults at 100%
+        fake = FakeKconfig()
+        kde = KdeSettings(runner=fake, which=lambda tool: "/usr/bin/" + tool)
+        self.assertEqual(kde.text_percent(), 100)  # nothing set: KDE's own sizes
+        kde.set_text_percent(125)
+        self.assertEqual(fake.values[("kdeglobals", "General", "font")], "Noto Sans,12.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1")
+        self.assertEqual(fake.values[("kdeglobals", "General", "fixed")], "Hack,12.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1")
+        self.assertEqual(fake.values[("kdeglobals", "General", "smallestReadableFont")].split(",")[1], "10")
+        self.assertEqual(fake.values[("kdeglobals", "WM", "activeFont")].split(",")[:2], ["Noto Sans", "12.5"])
+        self.assertEqual(len(fake.values), 6)
+        self.assertEqual(kde.text_percent(), 125)
+        kde.set_text_percent(100)
+        self.assertEqual(fake.values[("kdeglobals", "General", "font")].split(",")[1], "10")
+        self.assertEqual(set(fake.tools), {"kreadconfig6", "kwriteconfig6"})
+
+    def test_kde_keeps_each_fonts_own_family_and_style(self):
+        fake = FakeKconfig({("kdeglobals", "General", "font"): "Ubuntu,11,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,Regular",
+                            ("kdeglobals", "General", "menuFont"): "Noto Sans,-1,14,5,400,0,0,0,0,0,0,0,0,0,0,1"})
+        kde = KdeSettings(runner=fake, which=lambda tool: "/usr/bin/" + tool)
+        self.assertEqual(kde.text_percent(), 110)  # between the levels: "bigger" goes to 112
+        kde.set_text_percent(150)
+        self.assertEqual(fake.values[("kdeglobals", "General", "font")],
+                         "Ubuntu,15,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,Regular")
+        self.assertEqual(fake.values[("kdeglobals", "General", "menuFont")],
+                         "Noto Sans,15,-1,5,400,0,0,0,0,0,0,0,0,0,0,1")  # a pixel size made a point size
+
+    def test_kde_5_and_the_pointer(self):
+        fake = FakeKconfig()
+        kde = KdeSettings(runner=fake, which=lambda tool: None if tool.endswith("6") else "/usr/bin/" + tool)
+        kde.set_text_percent(150)
+        self.assertEqual(fake.values[("kdeglobals", "General", "font")], "Noto Sans,15,-1,5,50,0,0,0,0,0")  # Qt 5's
+        self.assertEqual(kde.pointer(), 24)
+        kde.set_pointer(48)
+        self.assertEqual((fake.values[("kcminputrc", "Mouse", "cursorSize")], kde.pointer()), ("48", 48))
+        self.assertEqual(set(fake.tools), {"kreadconfig5", "kwriteconfig5"})
 
     def test_unconfirmed_change_is_undone_at_start(self):
         journal = RevertJournal(Path(tempfile.mkdtemp()) / "pending.json")
@@ -124,7 +185,10 @@ class SessionTests(unittest.TestCase):
     def session(self, said, heard, fake=None):
         c = self.Mini()
         c.fake = fake or FakeXfconf()
-        c._desktop_settings_backend = XfceSettings(runner=c.fake)
+        c._desktop_settings_backend = (KdeSettings(runner=c.fake, which=lambda tool: "/usr/bin/" + tool)
+                                       if isinstance(c.fake, FakeKconfig) else
+                                       desktop_settings.CinnamonSettings(runner=c.fake)
+                                       if isinstance(c.fake, FakeGsettings) else XfceSettings(runner=c.fake))
         c.voice_gate = self.Gate(wake_aliases=config.VOICE_WAKE_ALIASES)
         c._active_microphone, c.stop_event = object(), types.SimpleNamespace(is_set=lambda: False)
         c.spoken, heard = [], list(heard)
@@ -139,6 +203,25 @@ class SessionTests(unittest.TestCase):
 
     def dpi(self, c):
         return c.fake.props.get(("xsettings", "/Xft/DPI"))
+
+    def test_on_kde_kept_at_once_for_the_next_login(self):
+        # Nothing to try on screen there (KDE reads them when you log in): no "keep it", no journal, no listening
+        c = self.session("make the text bigger", ["cancel"], fake=FakeKconfig())
+        self.assertEqual(c.spoken, ["Done: the text will be 112 percent from your next login."])
+        self.assertEqual(c.fake.values[("kdeglobals", "General", "font")].split(",")[1], "11.2")
+        self.assertFalse(self.journal_path.exists())
+        c = self.session("make the mouse pointer bigger", [], fake=FakeKconfig())
+        self.assertEqual(c.spoken, ["Done: the mouse pointer will be 32 pixels from your next login."])
+        c = self.session("make the text normal", [], fake=FakeKconfig())
+        self.assertEqual(c.spoken, ["Text is 100 percent already."])
+        c = self.session("hide the panel", [], fake=FakeKconfig())
+        self.assertEqual(c.spoken, ["I can't change that on this desktop yet."])
+
+    def test_on_cinnamon_too(self):
+        # 2026-12-23: the panel's setting was looked up with the text's, and gsettings desktops have none: it failed
+        c = self.session("make the text bigger", ["keep it"], fake=FakeGsettings())
+        self.assertEqual(c.fake.values["text-scaling-factor"], "1.12")
+        self.assertEqual(c.spoken[-1], "Kept.")
 
     def test_keep(self):
         c = self.session("make the text bigger", ["keep it"])

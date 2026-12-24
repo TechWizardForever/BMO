@@ -53,13 +53,14 @@ def _gib(meminfo: str) -> float:
 
 
 def check_os(target: dict, machine: str, has_apt: bool) -> Check:
-    """has_apt: a package manager the installer knows is here (apt, and since 2026-12-23 dnf and pacman)."""
+    """has_apt: a package manager the installer knows is here (apt, and since 2026-12-23 dnf, pacman and zypper)."""
     problems = list(target.get("problems") or [])
     if machine not in ("x86_64", "amd64"):
         return Check("System", FAIL, f"a 64-bit Intel/AMD processor is needed (this is {machine})")
     if not has_apt:
         return Check("System", FAIL, "; ".join(problems + [
-            "no apt, dnf or pacman: the installer only knows Mint, Ubuntu, Debian, Fedora and Arch so far"]))
+            "no apt, dnf, pacman or zypper: the installer only knows Mint, Ubuntu, Debian, Fedora, Arch and openSUSE "
+            "so far"]))
     if not problems:
         return Check("System", OK, f"Linux Mint {target.get('version_id', '')} Xfce, 64-bit")
     # Another apt-based Linux or Mint edition (2026-12-22, the other-Linux audit): it should work; nobody has tried it
@@ -105,14 +106,17 @@ def _mount(path: Path) -> Path:
     return path
 
 
-def check_disk(model_dir: Path, home: Path, models_gb: float, test_override: bool, *, statvfs=os.statvfs,
+def _free_gb(path: Path) -> float:
+    """What can be written there, in GB (statvfs's blocks for anyone on Linux; on Windows too, where there's no statvfs)."""
+    return shutil.disk_usage(path).free / 1e9
+
+
+def check_disk(model_dir: Path, home: Path, models_gb: float, test_override: bool, *, free=_free_gb,
                stat=os.stat, mount=_mount) -> Check:
     places = {}
     for path, need in ((_existing(model_dir), models_gb), (_existing(home), EXTRA_DISK_GB)):
         device = stat(path).st_dev
-        free = statvfs(path)
-        entry = places.setdefault(device, {"path": mount(path), "need": 0.0,
-                                           "free": free.f_bavail * free.f_frsize / 1e9})
+        entry = places.setdefault(device, {"path": mount(path), "need": 0.0, "free": free(path)})
         entry["need"] += need
     short = [p for p in places.values() if p["free"] < p["need"]]
     what = "the brains still to download" if models_gb else "the brains are already downloaded"

@@ -352,6 +352,9 @@ VOICE_COMMANDS: tuple[VoiceCommand, ...] = (
     VoiceCommand("Apps", "Hey Bemo, what can I press in <app>?", "The buttons and settings he can see in it."),
     VoiceCommand("Apps", "Hey Bemo, <task> in <app>", "A job with several steps, like \"show hidden files in Thunar\". He tells you the plan first, and always asks before deleting or closing without saving."),
     VoiceCommand("Apps", "Hey Bemo, list apps", "The apps BMO runs himself: the games and the movie player."),
+    VoiceCommand("Apps", "Hey Bemo, open the frame editor", "His pixel-art editor: draw his face and his desktop pet, or your own characters. \"Open the face editor\", \"open the pixel editor\", \"edit your face\" and \"make a new character\" work too, and it's in your desktop's app menu as BMO Frame Editor. Close it from its own window, which asks first if a drawing isn't saved."),
+    VoiceCommand("Apps", "Hey Bemo, show the desktop pet", "A little BMO who stays on top of your desktop. He also comes out by himself while BMO's face is minimized or behind another app, and goes away when it's back or when BMO goes to sleep. \"Open the desktop pet\", \"bring out the pet\" and \"pet mode\" work too, and it's in your desktop's app menu as BMO Desktop Pet."),
+    VoiceCommand("Apps", "Hey Bemo, hide the desktop pet", "Puts the desktop pet away. \"Put the pet away\", \"close the desktop pet\" and \"pet mode off\" work too."),
 
     VoiceCommand("Computer control", "Hey Bemo, disable computer control / enable computer control", "Stops, or lets again, BMO's brains using the computer on their own."),
     VoiceCommand("Computer control", "Hey Bemo, computer control status", "Whether it's on, and if anything is waiting for your OK."),

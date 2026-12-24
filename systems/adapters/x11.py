@@ -6,6 +6,7 @@ plan P2, step 1). Works in X11 sessions and for XWayland windows.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 
@@ -59,6 +60,57 @@ class X11Desktop:
                 if w > 50 and h > 50:
                     found.append((parts[0], (x, y, w, h), parts[7] if len(parts) > 7 else ""))
         return found
+
+    def window_rect(self, window_id: str) -> tuple[int, int, int, int] | None:
+        """(x, y, w, h) of one window, by wmctrl's id ("0x04c00003"), or None."""
+        if not self._which("wmctrl"):
+            return None
+        out = self._run(["wmctrl", "-lG"], capture_output=True, text=True, timeout=5, check=False).stdout
+        for line in out.splitlines():
+            parts = line.split(None, 6)
+            if len(parts) >= 6 and parts[0] == window_id:
+                try:
+                    return tuple(int(v) for v in parts[2:6])
+                except ValueError:
+                    return None
+        return None
+
+    def stacking(self) -> list[str]:
+        """Every window the window manager keeps, bottom to top (_NET_CLIENT_LIST_STACKING), in wmctrl's form of id;
+        [] without xprop."""
+        if not self._which("xprop"):
+            return []
+        out = self._run(["xprop", "-root", "_NET_CLIENT_LIST_STACKING"], capture_output=True, text=True, timeout=3,
+                        check=False).stdout
+        return [f"0x{int(found, 16):08x}" for found in re.findall(r"0x[0-9a-fA-F]+", out.split("#", 1)[-1])]
+
+    def places(self) -> dict[str, tuple[int, int, int, int, int]]:
+        """id -> (workspace, x, y, w, h) for every window (wmctrl -lG); -1 is every workspace (panels, the desktop)."""
+        out = self._run(["wmctrl", "-lG"], capture_output=True, text=True, timeout=3, check=False).stdout
+        found = {}
+        for line in out.splitlines():
+            parts = line.split(None, 6)
+            try:
+                found[parts[0]] = tuple(int(v) for v in parts[1:6])
+            except (IndexError, ValueError):
+                continue
+        return found
+
+    def current_workspace(self) -> int | None:
+        out = self._run(["wmctrl", "-d"], capture_output=True, text=True, timeout=3, check=False).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) > 1 and parts[1] == "*":
+                return int(parts[0])
+        return None
+
+    def hidden(self, window_id: str) -> bool:
+        """Minimized (_NET_WM_STATE_HIDDEN)."""
+        if not self._which("xprop"):
+            return False
+        out = self._run(["xprop", "-id", window_id, "_NET_WM_STATE"], capture_output=True, text=True, timeout=3,
+                        check=False).stdout
+        return "_NET_WM_STATE_HIDDEN" in out
 
     def window_ids(self, pid: int) -> list[str]:
         out = self._run(["wmctrl", "-lp"], capture_output=True, text=True, timeout=5, check=False).stdout

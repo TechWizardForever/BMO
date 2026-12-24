@@ -131,6 +131,7 @@ class ProjectsPart:
                     options=dict(self._ollama_options(),
                                  num_predict=int(config.PROJECT_CLASSIFIER_NUM_PREDICT), temperature=0.0),
                     keep_alive=config.MODEL_PROFILES[config.MAIN_MODEL_PROFILE].get("keep_alive", -1),
+                    **self._think_switch(config.MODEL_PROFILES[config.MAIN_MODEL_PROFILE]),
                 )
                 text = self._response_content(response).strip()
                 match = re.fullmatch(r"PROJECT:\s*([A-Za-z0-9_-]+)", text, flags=re.I)
@@ -3206,7 +3207,8 @@ class ProjectsPart:
             response = ollama.chat(model=self.active_model, stream=False,
                                    messages=[{"role": "system", "content": self.PLAN_DRAFT_SYSTEM},
                                              {"role": "user", "content": ask}],
-                                   options=self._ollama_options(summary=True), keep_alive=self._keep_alive())
+                                   options=self._ollama_options(summary=True), keep_alive=self._keep_alive(),
+                                   **self._think_switch())
             steps = plan.parse_draft(strip_emoji(str(self._response_content(response) or "")))  # no emoji (2026-12-16)
         except Exception:
             logger.exception("Could not draft a plan")

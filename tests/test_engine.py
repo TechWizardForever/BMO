@@ -139,12 +139,35 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
         return self._json({})
 
 
+# On Windows the stand-in is started by a .cmd (Windows runs no #! scripts), so it ends itself once that has ended
+WATCH_PARENT = textwrap.dedent('''
+    import os, threading, time, psutil
+    def _parent_gone(parent=psutil.Process().ppid()):
+        while psutil.pid_exists(parent):
+            time.sleep(0.2)
+        os._exit(0)
+    threading.Thread(target=_parent_gone, daemon=True).start()
+''')
+
+
+def runnable(folder: Path, name: str, script: str) -> Path:
+    """A stand-in program the engine can start: a #! script on Linux, a .cmd running it with this Python on Windows."""
+    if os.name != "nt":
+        path = folder / name
+        path.write_text(f"#!{sys.executable}\n" + script)
+        path.chmod(0o755)
+        return path
+    body = folder / f"{name}.py"
+    body.write_text(WATCH_PARENT + script)
+    path = folder / f"{name}.cmd"
+    path.write_text(f'@"{sys.executable}" "{body}" %*\r\n')
+    return path
+
+
 class Harness(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
-        fake = self.dir / "llama-server"
-        fake.write_text(f"#!{sys.executable}\n" + FAKE_SERVER)
-        fake.chmod(0o755)
+        fake = runnable(self.dir, "llama-server", FAKE_SERVER)
         blob = self.dir / "brain.gguf"
         blob.write_bytes(b"GGUF")
         FakeOllama.blob, FakeOllama.loaded, FakeOllama.seen = str(blob), [], []
@@ -376,7 +399,8 @@ class AsOllama(Harness):
             self.client.chat(model="qwen3-main:30b", messages=[], keep_alive=0)
         self.assertEqual(len(list(self.saved.glob("qwen3-main-30b-*.bin"))), 2)
         self.assertEqual(len(list(self.saved.glob("qwen3-main-30b-*"))), 2 * 4)  # each with all its own files, no more
-        self.assertTrue(all(oct(p.stat().st_mode)[-3:] == "600" for p in self.saved.glob("qwen3-main-30b-*")))
+        self.assertTrue(os.name == "nt" or  # a Windows file's mode is only read-only or not
+                        all(oct(p.stat().st_mode)[-3:] == "600" for p in self.saved.glob("qwen3-main-30b-*")))
 
     def test_a_brain_can_keep_fewer_saved_chats(self):
         self.engine.models["qwen3-main:30b"] = {"ctx": 4096, "saved_per_brain": 1}  # Heavy Coding keeps 3 (big files)
@@ -428,6 +452,25 @@ class AsOllama(Harness):
             time.sleep(0.02)
         self.assertEqual(self.engine.busy, 0)
 
+    def test_the_wait_for_the_first_byte_ends_three_ways(self):
+        """Its first byte, the client hanging up, or the socket's time limit (a shutdown doesn't wake a waiting read on
+        Windows, 2026-12-23)."""
+        wait = engine._Handler._wait_for_first_byte
+        brain, ours = socket.socketpair()
+        with brain, ours:
+            hung_up = threading.Event()
+            brain.sendall(b"H")
+            wait(ours, hung_up)                                  # it answered: no wait
+            ours.recv(1)
+            hung_up.set()
+            started = time.monotonic()
+            with self.assertRaises(ConnectionAbortedError):
+                wait(ours, hung_up)
+            self.assertLess(time.monotonic() - started, 1.0)
+            ours.settimeout(0.3)
+            with self.assertRaises(TimeoutError):
+                wait(ours, threading.Event())
+
     def test_error_body_does_not_finish_or_save_a_nonstreaming_reading(self):
         model = "qwen3-main:30b"
         with self.assertRaises(ollama.ResponseError):
@@ -443,9 +486,7 @@ class AsOllama(Harness):
         self.assertFalse(any("4471" in line or "secret" in line for line in logs.output), logs.output)
 
     def test_a_brain_that_wont_start_is_answered_by_ollama(self):
-        broken = self.dir / "broken-server"
-        broken.write_text("#!/bin/sh\nexit 3\n")
-        broken.chmod(0o755)
+        broken = runnable(self.dir, "broken-server", "import sys\nsys.exit(3)\n")
         self.engine.servers = {"ik": broken}
         reply = self.client.chat(model="qwen3-main:30b", stream=False, messages=[{"role": "user", "content": "hi"}])
         self.assertEqual(reply.message.content, "from Ollama")

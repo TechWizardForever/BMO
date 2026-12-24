@@ -423,6 +423,10 @@ class PlayVideoTests(unittest.TestCase):
             patcher = mock.patch.object(config, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # a player as on this PC, whichever PC runs the tests (on Windows Python there's none: found 2026-12-23)
+        patcher = mock.patch.object(m, "player_installed", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     save = ResumeTests.save
 

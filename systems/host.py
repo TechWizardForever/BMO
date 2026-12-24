@@ -31,6 +31,7 @@ PACKAGES = {
 }
 TOOLS = ("wmctrl", "xdotool", "xrandr", "pactl", "xfconf-query", "gsettings", "nmcli", "xprintidle",
          "gtk-launch", "pkexec", "systemctl", "ollama", "lightdm", "openscad")
+KDE_TOOLS = ("kwriteconfig6", "kwriteconfig5")  # looked for on KDE only, so other desktops don't list them as missing
 
 
 @dataclass(frozen=True)
@@ -102,6 +103,8 @@ def detect_host(env=None, os_release_text=None, which=shutil.which, pyatspi=None
     if not session:
         session = "wayland" if env.get("WAYLAND_DISPLAY") else "x11" if env.get("DISPLAY") else ""
     tools = {name: bool(which(name)) for name in TOOLS}
+    if "kde" in str(env.get("XDG_CURRENT_DESKTOP") or "").lower().split(":"):
+        tools.update({name: bool(which(name)) for name in KDE_TOOLS})
     tools["pyatspi"] = _pyatspi_available() if pyatspi is None else bool(pyatspi)
     manager = next((m for m in ("apt-get", "dnf", "pacman", "zypper") if which(m)), "")
     if ram_gib is None or cpu is None:
@@ -170,9 +173,11 @@ def capabilities(host: Host, *, vision_files: bool | None = None) -> list[Capabi
     desktop = host.desktop.lower()
     xfce = "xfce" in desktop and host.has("xfconf-query")
     gnome = bool(gsettings_desktop(desktop)) and host.has("gsettings")  # GNOME-style, Cinnamon, MATE
-    add("readability", "change text and pointer size", xfce or gnome,
+    kde = "kde" in desktop.split(":") and (host.has("kwriteconfig6") or host.has("kwriteconfig5"))
+    add("readability", "change text and pointer size", xfce or gnome or kde,
         f"I don't know how to change that on {host.desktop_name} yet",
-        partial="" if xfce else "but not hide the panel")
+        partial="" if xfce else "but only from your next login, and not hide the panel" if kde and not gnome
+        else "but not hide the panel")
     # Without xprintidle the screensaver still works, timed from BMO's own window only.
     whole_desktop_idle = host.x11 and host.has("xprintidle")
     add("idle", "start the screensaver when nobody is using the computer", True,

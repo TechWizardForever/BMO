@@ -70,6 +70,10 @@ class CapabilityTests(unittest.TestCase):
         kde = by_key(host(env={"XDG_SESSION_TYPE": "x11", "XDG_CURRENT_DESKTOP": "KDE", "DISPLAY": ":0"},
                           tools=ALL_TOOLS - {"xfconf-query", "gsettings"}))
         self.assertEqual(kde["readability"].why_not, "I don't know how to change that on KDE Plasma yet")
+        plasma = by_key(host(env={"XDG_SESSION_TYPE": "wayland", "XDG_CURRENT_DESKTOP": "KDE", "WAYLAND_DISPLAY": "w"},
+                             tools=(ALL_TOOLS - {"xfconf-query", "gsettings"}) | {"kwriteconfig6"}))
+        self.assertTrue(plasma["readability"].ok)  # 2026-12-23: KDE's own config tool, from the next login
+        self.assertEqual(plasma["readability"].partial, "but only from your next login, and not hide the panel")
         headless = by_key(host(env={}, tools={"pactl", "ollama", "apt-get"}, pyatspi=False))
         self.assertFalse(any(headless[k].ok for k in ("apps", "app_controls", "click_by_sight", "screen")))
         self.assertTrue(headless["sound"].ok)

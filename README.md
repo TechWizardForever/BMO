@@ -46,6 +46,9 @@ He can also:
 While he swaps brains you can play BMO Jump, a little running game where you jump boulders and duck birds. It
 remembers the level you got to.
 
+A pixel-art editor for his face and his desktop pet: draw your own characters, or start from a copy of BMO. Open it
+from your app menu (BMO Frame Editor), by saying "open the frame editor", or with `.venv/bin/python frame_editor.py`.
+
 He was built with an old CRT in mind, so he has a moving face, a bit of static now and then, and the old Windows
 screensavers when nobody's using him. He also updates himself from this repo, but only from releases I've signed.
 
@@ -56,7 +59,7 @@ screensavers when nobody's using him. He also updates himself from this repo, bu
   | Linux | How sure |
   |---|---|
   | Linux Mint 22.3 Xfce | Works. It's what BMO runs on every day. |
-  | Linux Mint 27 Xfce, Ubuntu 26.04, Debian 12 and 13, Fedora 44, Arch | Should work. In a test copy of each one his installer's steps worked and his self-test passed, but nobody has used him on them yet. |
+  | Linux Mint 27 Xfce, Ubuntu 26.04, Debian 12 and 13, Fedora 44, Arch, openSUSE Tumbleweed | Should work. In a test copy of each one his installer's steps worked and his self-test passed, but nobody has used him on them yet. |
   | Linux Mint 22.3 Cinnamon or MATE, Ubuntu 24.04 and its flavors | A guess. They're close relatives of the ones above. |
   | Anything else | A guess. On Wayland desktops (the default on Ubuntu, KDE and Fedora) he can't switch windows, click for you or dim the screen. |
 
@@ -79,6 +82,9 @@ cd BMO
 `--check` only looks at your computer and tells you what's missing. It doesn't change anything. The real install
 asks for your password for the system packages, then downloads the brains, Dolphin and the screensavers. It takes
 a while. If it gets interrupted, just run it again and it carries on.
+
+On Fedora and openSUSE it also adds RPM Fusion's or Packman's full ffmpeg, because their own can't play H.265 (HEVC)
+movies and shows. To leave it out, run `BEMO_SKIP_MOVIE_CODECS=1 ./install.sh`.
 
 His voice is a fan-made Piper voice (63.5 MB). It comes from the
 [voice-1 release](https://github.com/TechWizardForever/BMO/releases/tag/voice-1) and gets checked before it's

@@ -105,6 +105,7 @@ class BackupContentsTests(unittest.TestCase):
             self.assertFalse((saved / "app" / name).exists(), name)
         self.assertTrue((saved / "app" / "config.py").is_file())
 
+    @unittest.skipIf(os.name == "nt", "a name with a line break in it can't be made on Windows")
     def test_in_workspace_reserved_names_are_preserved_and_verified(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

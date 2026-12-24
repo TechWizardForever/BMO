@@ -28,8 +28,8 @@ class FakeDisk:
     def stat(self, path):
         return types.SimpleNamespace(st_dev=self.devices[str(path)][0])
 
-    def statvfs(self, path):
-        return types.SimpleNamespace(f_bavail=int(self.devices[str(path)][1] * 1e9 / 4096), f_frsize=4096)
+    def free(self, path):
+        return float(self.devices[str(path)][1])
 
 
 class PrecheckTests(unittest.TestCase):
@@ -48,7 +48,7 @@ class PrecheckTests(unittest.TestCase):
         # Another apt-based Linux is a note (2026-12-22): it should work, nobody has tried it
         self.assertEqual(pc.check_os(ubuntu, "x86_64", True).status, NOTE)
         self.assertIn("isn't yet", pc.check_os(ubuntu, "x86_64", True).detail)
-        self.assertEqual(pc.check_os(ubuntu, "x86_64", False).status, FAIL)  # no apt, dnf or pacman: it can't install there
+        self.assertEqual(pc.check_os(ubuntu, "x86_64", False).status, FAIL)  # no package manager it knows: it can't install there
         self.assertEqual(pc.check_os(MINT, "aarch64", True).status, FAIL)
         self.assertEqual(pc.check_python((3, 12, 3)).status, OK)
         self.assertEqual(pc.check_python((3, 14, 3)).status, NOTE)  # Mint 27: BMO brings his own (2026-12-22)
@@ -57,7 +57,7 @@ class PrecheckTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as models, tempfile.TemporaryDirectory() as home:
             def check(devices, override=False):
                 disk = FakeDisk({models: devices[0], home: devices[1]})
-                return pc.check_disk(Path(models), Path(home), 94.5, override, statvfs=disk.statvfs,
+                return pc.check_disk(Path(models), Path(home), 94.5, override, free=disk.free,
                                      stat=disk.stat, mount=lambda p: p)
             same = ((1, 110), (1, 110))
             self.assertEqual(check(same).status, FAIL)  # 94.5 + 25 > 110 on the one drive

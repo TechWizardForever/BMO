@@ -8,11 +8,10 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import sys
 import time
 
-from systems import downloads
+from systems import downloads, file_lock
 
 
 def main(argv=None) -> int:
@@ -28,9 +27,7 @@ def main(argv=None) -> int:
     path = downloads.lock_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        if not file_lock.try_lock(lock):
             print("Another downloader is already running.")
             return 0
         from systems.wifi import online

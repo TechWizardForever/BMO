@@ -26,7 +26,7 @@ class Sorting(unittest.TestCase):
 
     def test_found_with_their_albums(self):
         plan = self.plan(music_dir=self.music)
-        targets = sorted(str(m.target.relative_to(self.music)) for m in plan.moves)
+        targets = sorted(m.target.relative_to(self.music).as_posix() for m in plan.moves)
         self.assertEqual(targets, ["Band - Album/01 First.mp3", "Band - Album/02 Second.flac", "loose.mp3"])
         self.assertIn("3 songs", plan.summary())
         covers = [e for m in plan.moves for e in m.extras]

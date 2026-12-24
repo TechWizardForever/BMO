@@ -198,7 +198,7 @@ class Copying(unittest.TestCase):
         self.assertIn("- bracket.stl (6 bytes; not text, so not shown here)", told)
         self.assertIn("given to you with this message", pf.brief(paths, workspace, sees_pictures=True))
         # Live 2026-12-12: a text file with no ending, and a PDF, were "not text" and Main couldn't answer.
-        (workspace / "Pickles").write_text("We love pickles.\n")
+        (workspace / "Pickles").write_bytes(b"We love pickles.\n")  # bytes: Windows would write \r\n
         (workspace / "spec.pdf").write_bytes(b"%PDF-1.4 \x00 binary")
         page = mock.Mock(extract_text=lambda: "Fan spec: 23.8 V")
         with mock.patch("pypdf.PdfReader", return_value=mock.Mock(pages=[page])):
@@ -345,7 +345,7 @@ class InProjectMode(unittest.TestCase):
         probe.assert_called_once()  # checked once
         command = c._run_dialog.call_args.args[0]
         self.assertEqual(command[0], "/usr/bin/python3")
-        self.assertTrue(command[2].endswith("tools/pick_files.py"))
+        self.assertTrue(Path(command[2]).as_posix().endswith("tools/pick_files.py"))
         self.assertEqual(command[3:], [str(self.home / "Downloads"), "Attach files"])
         c._project_dialog.assert_not_called()
         with mock.patch("subprocess.run", return_value=mock.Mock(returncode=1)):

@@ -193,6 +193,9 @@ These are the set phrases BMO always handles the same way. The movie, game and l
 | **what can I press in [app]?** | The buttons and settings he can see in it. |
 | **[task] in [app]** | A job with several steps, like "show hidden files in Thunar". He tells you the plan first, and always asks before deleting or closing without saving. |
 | **list apps** | The apps BMO runs himself: the games and the movie player. |
+| **open the frame editor** | His pixel-art editor: draw his face and his desktop pet, or your own characters. "Open the face editor", "open the pixel editor", "edit your face" and "make a new character" work too, and it's in your desktop's app menu as BMO Frame Editor. Close it from its own window, which asks first if a drawing isn't saved. |
+| **show the desktop pet** | A little BMO who stays on top of your desktop. He also comes out by himself while BMO's face is minimized or behind another app, and goes away when it's back or when BMO goes to sleep. "Open the desktop pet", "bring out the pet" and "pet mode" work too, and it's in your desktop's app menu as BMO Desktop Pet. |
+| **hide the desktop pet** | Puts the desktop pet away. "Put the pet away", "close the desktop pet" and "pet mode off" work too. |
 
 ## Computer control
 

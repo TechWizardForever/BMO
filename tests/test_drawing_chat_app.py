@@ -79,6 +79,21 @@ class TheWindow(unittest.TestCase):
         self.chat.take_in()
         self.assertIn("No relay", self.chat.status)
 
+    def test_from_its_menu_entry_the_internet_chat_joined_before_or_one_at_home(self):
+        # 2026-12-23: with neither --serve nor --relay (its app menu entry) it used to stop with "Say where"
+        folder = Path(tempfile.mkdtemp())
+        settings = folder / "drawing-chat.json"
+        self.assertIsNone(app.saved_internet_relay(settings))  # never joined one: a chat on this PC, as --serve
+        settings.write_text('{"relay": "wss://bmo-chat.example.workers.dev", "key": "k1"}')
+        self.assertEqual(app.saved_internet_relay(settings), "wss://bmo-chat.example.workers.dev")
+        settings.write_text('{"relay": "wss://bmo-chat.example.workers.dev"}')
+        self.assertIsNone(app.saved_internet_relay(settings))  # no key kept: not joined after all
+        settings.write_text("not json")
+        self.assertIsNone(app.saved_internet_relay(settings))
+        source = (ROOT / "drawing_chat_app.py").read_text()
+        self.assertNotIn("Say where", source)
+        self.assertIn("own_apps.one_copy(own_apps.DRAWING_CHAT)", source.split('if __name__ == "__main__":')[1])
+
     def test_a_home_relay_needs_no_key(self):
         self.assertEqual(app.relay_url("ws://192.168.1.5:8765/", "C", Path(tempfile.mkdtemp()) / "s.json"),
                          "ws://192.168.1.5:8765/room/C")

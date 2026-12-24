@@ -336,6 +336,7 @@ class MemoryPart:
                 ],
                 options=self._ollama_options(summary=True),
                 keep_alive=self._keep_alive(),
+                **self._think_switch(),
             )
             summary = self._response_content(response).strip()
             if summary:
@@ -386,6 +387,7 @@ class MemoryPart:
                 ],
                 options=self._ollama_options(summary=True),
                 keep_alive=self._keep_alive(),
+                **self._think_switch(),
             )
             memory = self._response_content(response).strip()
             if memory:

@@ -119,6 +119,7 @@ class TestTurns(unittest.TestCase):
         obj._effective_context=lambda:8192
         obj._reply_reserve_tokens=lambda: config.ANSWER_RESERVE_TOKENS
         obj._keep_alive=lambda:-1
+        obj._think_switch=lambda profile=None:{}  # Main sends no think switch (only Lite's Bolt does, 2026-12-23)
         obj._ollama_options=lambda:{'num_predict':384}
         obj._for_brain=lambda messages: messages  # Main's prompt goes as it is (2026-12-09)
         obj._voice_on=lambda: tts  # the face: his speech setting alone (2026-12-09)

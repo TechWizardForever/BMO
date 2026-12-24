@@ -115,7 +115,8 @@ def in_edition(code, lite=True, extra_env=None):
 
 
 class FedoraAndArch(unittest.TestCase):
-    """Roadmap #2 (2026-12-23): BMO's Linux packages by Fedora's and Arch's names, checked against their real lists."""
+    """Roadmap #2 (2026-12-23): BMO's Linux packages by Fedora's, Arch's and openSUSE's names, checked against their
+    real lists."""
 
     def test_each_linux_gets_its_own_names(self):
         sys.path.insert(0, str(ROOT / "installer"))
@@ -140,6 +141,28 @@ class FedoraAndArch(unittest.TestCase):
         self.assertEqual(sp.installed_from("dnf", "polkit installed\npackage gtk3 is not installed\n"), {"polkit"})
         self.assertEqual(sp.installed_from("pacman", "polkit 127-1\n"), {"polkit"})
 
+    def test_opensuse_by_its_own_names_checked_by_what_provides_them(self):
+        sys.path.insert(0, str(ROOT / "installer"))
+        import system_packages as sp
+        debian = sp.read_list(ROOT / "installer" / "apt-packages.txt")
+        suse = sp.names(debian, "zypper")
+        for wanted in ("python3-atspi", "python3-gobject", "typelib-1_0-Gtk-3_0", "sensors", "polkit", "xrandr",
+                       "dbus-1-daemon", "tesseract-ocr-traineddata-eng", "xorg-x11-server-Xvfb", "gcc-c++", "python3-tk"):
+            self.assertIn(wanted, suse)
+        for gone in ("python3-venv", "pkexec", "polkitd", "build-essential", "x11-xserver-utils", "dbus-x11", "lm-sensors"):
+            self.assertNotIn(gone, suse)
+        self.assertEqual(len(suse), len(set(suse)))
+        have = lambda *tools: (lambda tool: f"/usr/bin/{tool}" if tool in tools else None)
+        self.assertEqual(sp.manager(have("zypper")), "zypper")
+        self.assertEqual(sp.manager(have("dnf", "zypper")), "dnf")
+        # python3-atspi is what python313-atspi provides: rpm asked what provides each, by a stand-in rpm here
+        tools = Path(tempfile.mkdtemp())
+        (tools / "rpm").write_text('#!/bin/sh\n[ "$1 $2 $3" = "-q --whatprovides python3-atspi" ]\n')
+        (tools / "rpm").chmod(0o755)
+        check = sp.installed_check("zypper", ["python3-atspi", "sensors"])
+        done = subprocess.run(check, capture_output=True, text=True, env=dict(os.environ, PATH=f"{tools}:/usr/bin:/bin"))
+        self.assertEqual(sp.installed_from("zypper", done.stdout), {"python3-atspi"})
+
     def updater(self, kind, installed):
         app = Path(tempfile.mkdtemp())
         (app / "installer").mkdir()
@@ -152,6 +175,9 @@ class FedoraAndArch(unittest.TestCase):
                 names = [a for a in argv[1:] if not a.startswith("-") and "%" not in a]
                 out = "".join(f"{n} installed\n" if argv[0] == "rpm" else f"{n} 1-1\n" for n in names if n in installed)
                 return mock.Mock(returncode=0, stdout=out, stderr="")
+            if argv[:2] == ["sh", "-c"] and "--whatprovides" in argv[2]:  # openSUSE's check
+                return mock.Mock(returncode=0, stdout="".join(f"{n} installed\n" for n in argv[4:] if n in installed),
+                                 stderr="")
             return mock.Mock(returncode=0, stdout="", stderr="")
         updater = Updater(app, app / "data", run=run)
         updater.package_manager = kind
@@ -168,16 +194,59 @@ class FedoraAndArch(unittest.TestCase):
         updater, calls = self.updater("pacman", installed={"polkit", "lm_sensors", "xorg-server-xvfb"})
         self.assertEqual(updater.missing_system_packages(), [])
         self.assertEqual(calls[0][:2], ["pacman", "-Q"])
+        updater, calls = self.updater("zypper", installed={"polkit"})
+        self.assertEqual(updater.missing_system_packages(), ["lm-sensors", "xvfb"])  # by openSUSE's names
+        updater._install_system_packages(lambda *a: None)
+        install = next(argv for argv in calls if argv[0] == "/usr/bin/pkexec")
+        self.assertIn("/usr/bin/zypper --non-interactive install", install[4])
+        self.assertEqual(install[-2:], ["sensors", "xorg-x11-server-Xvfb"])
+
+    def test_rpm_fusions_ffmpeg_stands_in_for_fedoras(self):
+        # 2026-12-23: the two conflict; with RPM Fusion's in, asking dnf for ffmpeg-free failed the whole install
+        sys.path.insert(0, str(ROOT / "installer"))
+        import system_packages as sp
+        self.assertEqual(sp.installed_check("dnf", ["ffmpeg-free", "gcc"])[-3:], ["ffmpeg-free", "gcc", "ffmpeg"])
+        self.assertEqual(sp.installed_from("dnf", "ffmpeg installed\n"), {"ffmpeg", "ffmpeg-free"})
+        self.assertEqual(sp.installed_from("dnf", "package ffmpeg is not installed\n"), set())
+        fake = lambda have: lambda argv, **k: mock.Mock(  # noqa: E731
+            stdout="".join(f"{n} installed\n" for n in argv[4:] if n in have))
+        self.assertEqual(sp.missing(["ffmpeg-free", "gcc"], "dnf", run=fake({"ffmpeg"})), ["gcc"])
+        self.assertEqual(sp.missing(["ffmpeg-free", "gcc"], "dnf", run=fake({"gcc"})), ["ffmpeg-free"])
+        self.assertEqual(sp.missing(["a", "b"], "dnf", run=mock.Mock(side_effect=OSError)), ["a", "b"])  # can't tell
+        updater, calls = self.updater("dnf", installed={"polkit", "lm_sensors", "xorg-x11-server-Xvfb", "ffmpeg"})
+        (updater.app / "installer" / "apt-packages.txt").write_text("lm-sensors pkexec xvfb ffmpeg\n")
+        self.assertEqual(updater.missing_system_packages(), [])  # RPM Fusion's counts: no ffmpeg-free asked for
+        updater, calls = self.updater("dnf", installed={"polkit", "lm_sensors", "xorg-x11-server-Xvfb"})
+        (updater.app / "installer" / "apt-packages.txt").write_text("lm-sensors pkexec xvfb ffmpeg\n")
+        self.assertEqual(updater.missing_system_packages(), ["ffmpeg"])  # neither: Fedora's own, as before
+
+    def test_install_sh_adds_the_full_ffmpeg_for_movies(self):
+        # 2026-12-23: every kind of the owner's movies is H.265; Fedora's and openSUSE's own ffmpeg can't play it
+        text = (ROOT / "install.sh").read_text()
+        block = text[text.index("  # Movies (2026-12-23)"):text.index('  CODING_PACKAGES="$(pkg_names --missing')]
+        for piece in ('[ "${BEMO_SKIP_MOVIE_CODECS:-0}" != "1" ]',
+                      'rpm -q ffmpeg-free >/dev/null 2>&1 && ! rpm -q ffmpeg >/dev/null 2>&1',
+                      "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm",
+                      "sudo dnf swap -y ffmpeg-free ffmpeg --allowerasing",
+                      "^ID=\"?opensuse-tumbleweed\"?$",
+                      "https://ftp.gwdg.de/pub/linux/misc/packman/suse/openSUSE_Tumbleweed/",
+                      'install --from "$PACKMAN" --allow-vendor-change $FFMPEG_PARTS'):
+            self.assertIn(piece, block)
+        self.assertLess(text.index("pkg_names --missing celluloid"), text.index("  # Movies (2026-12-23)"))
+        done = subprocess.run(["bash", "-n", str(ROOT / "install.sh")], capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
 
     def test_install_sh_has_a_way_for_fedora_and_arch(self):
         text = (ROOT / "install.sh").read_text()
         block = text[text.index('PKG_MANAGER="$(python3'):text.index("# Ollama at the version BMO is tested with")]
         for piece in ('sudo dnf install -y "$@"', 'sudo pacman -S --needed --noconfirm "$@"',
-                      'pkg_names "$SCRIPT_DIR/installer/apt-packages.txt"', "configure-autologin"):
+                      'sudo zypper --non-interactive install "$@"',
+                      'pkg_names --missing "$SCRIPT_DIR/installer/apt-packages.txt"', "configure-autologin"):
             self.assertIn(piece, block)
         apt_part = text[text.index("if command -v apt-get >/dev/null 2>&1; then\n  echo"):text.index('PKG_MANAGER="$(python3')]
         self.assertNotIn("pkg_install", apt_part)  # Debian, Ubuntu and Mint go the apt way as before
         self.assertIn('elif command -v pacman >/dev/null 2>&1; then sudo pacman -Sy --needed --noconfirm python', text)
+        self.assertIn('elif command -v zypper >/dev/null 2>&1; then sudo zypper --non-interactive install python3', text)
 
 
 class LiteEdition(unittest.TestCase):
@@ -199,7 +268,7 @@ class LiteEdition(unittest.TestCase):
             "import config as c\n"
             "n = c.MODEL_PROFILES['normal']\n"
             "print(c.LITE, n['model'], n['num_ctx'], n['num_predict'], n['reply_reserve'], sorted(c.ENGINE_MODELS))\n"
-            "print(sorted(k for k, v in c.MODEL_PROFILES.items() if v.get('not_in_lite')))\n"
+            "print(sorted(k for k, v in c.MODEL_PROFILES.items() if v.get('not_in_lite')), 'heavy-coding' in c.MODEL_PROFILES)\n"
             "print(c.ENABLE_GAME_SUBSYSTEM, c.ENABLE_GUI_VISION, c.ENABLE_WINDOWS_SCR_SCREENSAVERS, n['route_signals'])\n"
             "print(c.COMPACT_TOKENS, c.compact_tokens_for('normal'))\n"
             "p = n['system_prompt']\n"
@@ -207,7 +276,9 @@ class LiteEdition(unittest.TestCase):
             " 'specialist' in p or 'Supervisor user approval' in p or 'route' in p.lower(), 'specialists' in c.GROUNDING_RULE)\n"
             "print(c.ENGINE_MODELS[c.LITE_MODEL])\n")
         self.assertEqual(out[0], "True nemotron-lite:4b 8192 1024 1024 ['nemotron-lite:4b']")
-        self.assertEqual(out[1], "['coding', 'deep-vision', 'emergency', 'engineering', 'heavy-coding']")
+        left_out, heavy_here = out[1].rsplit(" ", 1)  # Heavy Coding is there only on a PC with its brain
+        self.assertEqual(left_out, str(["coding", "deep-vision", "emergency", "engineering"]
+                                       + (["heavy-coding"] if heavy_here == "True" else [])))
         self.assertEqual(out[2], "True False False False")  # Lite has the games (the owner, 2026-12-23)
         limit = int(out[3].split()[1])
         self.assertLessEqual(limit + 1024, 8192)  # the chat and a whole answer always fit (the owner's rule)
@@ -216,6 +287,36 @@ class LiteEdition(unittest.TestCase):
         self.assertEqual(out[5], "{'ctx': 8192, 'pictures': False, 'min_available_gib': 8.0, 'label': \"Lite's brain\", "
                                  "'request': {'chat_template_kwargs': {'enable_thinking': False}}}")
         # thinking off, its picture reader left out, and 8 GB free to load (the owner: 16 GB for the PC, 8 free is enough)
+
+    def test_lite_tells_its_brain_not_to_think_in_every_request(self):
+        # 2026-12-23: through Ollama (a Lite PC without BMO's engine) Bolt thought before every answer, 7 to 31 s
+        # before the first word, unless the request said think: false (0.3 to 0.6 s with it)
+        code = (
+            "import json, threading\n"
+            "from unittest import mock\n"
+            "import config as c\n"
+            "from systems import chat as m\n"
+            "from systems.chat import Chat\n"
+            "class Client:\n"
+            "    sent = []\n"
+            "    def chat(self, **kw):\n"
+            "        Client.sent.append(kw)\n"
+            "        return iter([{'message': {'role': 'assistant', 'content': 'Hi.'}, 'done': True}])\n"
+            "    def close(self):\n"
+            "        pass\n"
+            "x = Chat.__new__(Chat)\n"
+            "x.stop_event = threading.Event(); x.chat_history = []; x.state = None\n"
+            "x._visual_lock = threading.RLock(); x.active_profile_name = c.MAIN_MODEL_PROFILE\n"
+            "with mock.patch.object(m.ollama, 'Client', Client):\n"
+            "    x._stream_chat_round([{'role': 'user', 'content': 'hi'}], None, allow_speech=False)\n"
+            "print(c.MODEL_PROFILES['normal'].get('think'), Client.sent[0].get('think', 'none'), x._think_switch())\n"
+            "from systems import engine\n"
+            "print(engine.to_openai_body({'messages': [], 'think': False}, {})['chat_template_kwargs'])\n")
+        quiet = {"PYGAME_HIDE_SUPPORT_PROMPT": "1"}
+        lite, full = in_edition(code, extra_env=quiet), in_edition(code, lite=False, extra_env=quiet)
+        self.assertEqual(lite[0], "False False {'think': False}")
+        self.assertEqual(lite[1], "{'enable_thinking': False}")  # on BMO's engine, the same switch
+        self.assertEqual(full[0], "None none {}")  # the full BMO's requests are as before
 
     def test_the_full_bmo_is_unchanged(self):
         out = in_edition(
@@ -442,6 +543,7 @@ class SupervisorLink(unittest.TestCase):
         self.assertFalse(SupervisorClient(folder / "damaged.sock", timeout=1).available())
         self.assertFalse(SupervisorClient(folder / "nothing-here.sock", timeout=1).available())
 
+    @unittest.skipIf(os.name == "nt", "Windows has no Unix sockets for it: its link is always the local port")
     def test_linux_keeps_its_unix_socket(self):
         from systems.adapters import supervisor_link
         self.assertFalse(supervisor_link.use_tcp({}))
@@ -451,8 +553,16 @@ class SupervisorLink(unittest.TestCase):
         self.assertTrue((folder / "supervisor.sock").is_socket())
 
 
+def control_path(folder, name):
+    """Where a test's mpv listens: a socket file on Linux, a named pipe on Windows (2026-12-23)."""
+    if os.name == "nt":
+        return rf"\\.\pipe\bemo-test-{os.getpid()}-{Path(folder).name}-{name}"
+    return Path(folder) / name
+
+
 class FakeMpv:
-    """mpv's JSON control socket, enough of it for BMO's player: the properties and commands MpvPlayer uses."""
+    """mpv's JSON control socket, enough of it for BMO's player: the properties and commands MpvPlayer uses. On
+    Windows a named pipe, as mpv's is there."""
 
     def __init__(self, path):
         import socket
@@ -460,20 +570,28 @@ class FakeMpv:
         self.props = {"pid": 4242, "path": "Movies/Test.mkv", "working-directory": "/videos", "time-pos": 61.5,
                       "duration": 5400.0, "pause": False, "idle-active": False, "volume": 100.0}
         self.commands = []
-        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.server.bind(str(path))
-        self.server.listen(5)
+        if os.name == "nt":
+            from multiprocessing.connection import Listener
+            self.server = Listener(str(path), family="AF_PIPE")
+        else:
+            self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.server.bind(str(path))
+            self.server.listen(5)
         threading.Thread(target=self._serve, daemon=True).start()
 
     def _serve(self):
         import json
         while True:
             try:
-                conn, _ = self.server.accept()
+                conn = self.server.accept()
             except OSError:
                 return
+            if os.name == "nt":
+                line, send = conn.recv_bytes(), conn.send_bytes
+            else:
+                conn = conn[0]
+                line, send = conn.makefile("rb").readline(), conn.sendall
             with conn:
-                line = conn.makefile("rb").readline()
                 ask = json.loads(line)
                 command, rid = ask["command"], ask["request_id"]
                 self.commands.append(command)
@@ -491,7 +609,7 @@ class FakeMpv:
                     self.props["time-pos"] = (command[1] if command[2] == "absolute"
                                               else self.props["time-pos"] + command[1])
                 # its own events come on the same socket, before the answer
-                conn.sendall(json.dumps({"event": "property-change"}).encode() + b"\n" + json.dumps(reply).encode() + b"\n")
+                send(json.dumps({"event": "property-change"}).encode() + b"\n" + json.dumps(reply).encode() + b"\n")
                 if command[0] == "quit":
                     self.server.close()
                     return
@@ -503,7 +621,7 @@ class SecondMoviePlayer(unittest.TestCase):
     def player(self):
         from systems import media
         folder = Path(tempfile.mkdtemp())
-        sock = folder / "mpv.sock"
+        sock = control_path(folder, "mpv.sock")
         fake = FakeMpv(sock)
         return media.MpvPlayer(socket_path=sock, watch_later=folder / "later"), fake
 
@@ -535,7 +653,7 @@ class SecondMoviePlayer(unittest.TestCase):
 
     def test_no_mpv_is_no_player(self):
         from systems import media
-        player = media.MpvPlayer(socket_path=Path(tempfile.mkdtemp()) / "none.sock")
+        player = media.MpvPlayer(socket_path=control_path(tempfile.mkdtemp(), "none.sock"))
         self.assertFalse(player.running())
         self.assertFalse(player.quit())
         self.assertIsNone(player.volume())
@@ -545,16 +663,17 @@ class SecondMoviePlayer(unittest.TestCase):
         from systems import media
         folder = Path(tempfile.mkdtemp())
         started = []
-        player = media.MpvPlayer(popen=lambda argv, **k: started.append(argv), socket_path=folder / "mpv.sock",
+        player = media.MpvPlayer(popen=lambda argv, **k: started.append(argv), socket_path=control_path(folder, "mpv.sock"),
                                  watch_later=folder / "later")
-        player.play_files([Path("/videos/-odd name.mkv")], from_start=True)
+        movie = Path("/videos/-odd name.mkv")
+        player.play_files([movie], from_start=True)
         argv = started[0]
         self.assertEqual(argv[0], "mpv")
         for option in ("--fs=yes", "--alang=eng,en,english", "--sid=no", "--volume=100", "--save-position-on-quit=yes",
                        "--watch-later-options=start", f"--watch-later-directory={folder / 'later'}",
-                       "--resume-playback=no", f"--input-ipc-server={folder / 'mpv.sock'}"):
+                       "--resume-playback=no", f"--input-ipc-server={control_path(folder, 'mpv.sock')}"):
             self.assertIn(option, argv)
-        self.assertEqual(argv[-2:], ["--", "/videos/-odd name.mkv"])  # a file is never read as an option
+        self.assertEqual(argv[-2:], ["--", str(movie)])  # a file is never read as an option
         for celluloid in media.PLAYER[1:]:  # the same choices as Celluloid's, without its --mpv- in front
             self.assertIn(celluloid.replace("--mpv-", "--"), argv)
 

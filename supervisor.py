@@ -418,8 +418,13 @@ class SupervisorService:
 
     def set_bemo_pid(self, pid: int | None) -> None:
         with self.lock:
+            changed = pid != self.bemo_pid
             self.bemo_pid = pid
             self._save_state()
+        pet = getattr(self, "pet", None)  # run_supervised's; none in tests
+        if changed and pet is not None:
+            LOG.info("BMO %s: the desktop pet goes away", "started" if pid is not None else "stopped")
+            pet.want(False)
 
     def bemo_is_running(self) -> bool:
         with self.lock:
@@ -534,7 +539,8 @@ class SupervisorService:
             # the first real chat still pays a large one-time initialization
             # cost.  Warm the main brain with a tiny hidden inference so the
             # first user turn after wake is actually warm.
-            main_model = str(config.MODEL_PROFILES[config.MAIN_MODEL_PROFILE]["model"])
+            main_profile = config.MODEL_PROFILES[config.MAIN_MODEL_PROFILE]
+            main_model = str(main_profile["model"])
             if (
                 bool(getattr(config, "SUPERVISOR_WARM_MAIN_MODEL_ON_PRELOAD", True))
                 and self._model_name_matches(main_model, model)
@@ -551,6 +557,8 @@ class SupervisorService:
                         "temperature": 0.0,
                     },
                     keep_alive=keep_alive,
+                    # Lite's Bolt is told not to think in every request (config.LITE), this one too
+                    **({"think": bool(main_profile["think"])} if "think" in main_profile else {}),
                 )
                 LOG.info("Preloaded and warmed main model: %s", model)
             else:
@@ -1044,6 +1052,9 @@ class SupervisorService:
                 LOG.exception("Could not stop supervisor socket")
         if bool(config.SUPERVISOR_CLOSE_APPS_ON_EXIT):
             self.close_all_apps()
+        pet = getattr(self, "pet", None)
+        if pet is not None:  # the Supervisor going: he's shut down, so the pet goes too (in a scope of its own, it'd stay)
+            pet.want(False, wait=True)
         if bool(config.SUPERVISOR_UNLOAD_MODEL_ON_EXIT) and self.active_model:
             try:
                 self.unload_model(self.active_model)
@@ -1242,6 +1253,13 @@ def run_supervised(command: list[str], *, standby: bool = False) -> int:
             LOG.info("BMO's service now stops through the Supervisor (KillMode=mixed), from the next stop on.")
     except Exception:
         LOG.exception("Could not check BMO's service file")
+    try:  # his frame editor and desktop pet in the desktop's app menu (2026-12-23), redone if BMO's folder moved
+        from systems import own_apps
+        written = own_apps.write_menu_entries()
+        if written:
+            LOG.info("App menu entries written: %s", ", ".join(path.name for path in written))
+    except Exception:
+        LOG.exception("Could not write the app menu entries")
     _start_engine()
     service = SupervisorService()
     service.start()
@@ -1328,6 +1346,10 @@ def run_supervised(command: list[str], *, standby: bool = False) -> int:
         service.music.start()
     except Exception:
         LOG.exception("Could not start the music player")
+    # The desktop pet goes away whenever BMO starts or stops: asleep, shut down, or awake again with his full face (the
+    # owner, 2026-12-23); his face's window brings it out while it's minimized (app.py). Here only, as with the music.
+    from systems import own_apps
+    service.pet = own_apps.PetKeeper(config.DATA_ROOT, log_dir=config.SUPERVISOR_LOG_DIR)
 
 
     try:

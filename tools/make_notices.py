@@ -42,6 +42,7 @@ name and look belong to them.
 | Part | Where it comes from | Licence |
 |---|---|---|
 | Silkscreen pixel font (`assets/fonts/Silkscreen-Regular.ttf`, `assets/fonts/Silkscreen-Bold.ttf`), on BMO's screens | The Silkscreen Project Authors, via Google Fonts | SIL Open Font License 1.1 (`assets/fonts/Silkscreen-OFL.txt`) |
+| Jersey 10 pixel font (`assets/fonts/Jersey10-Regular.ttf`), in the frame editor | The Soft Type Project Authors (Sarah Cadigan-Fried), via Google Fonts | SIL Open Font License 1.1 (`assets/fonts/Jersey10-OFL.txt`) |
 
 ## Weather, sky and radio information (fetched when asked, or while alerts are on)
 
@@ -57,14 +58,21 @@ name and look belong to them.
 
 The moon, planets, space station passes, eclipses and meteor showers are worked out on your own computer.
 
-## Python packages (exact versions from installer/requirements.lock and, for coding jobs, installer/coding-packages.lock)
+## Python packages (exact versions from installer/requirements.lock, for coding jobs installer/coding-packages.lock, and on Windows installer/windows.lock)
 
 | Package | Version | Licence (from the package's metadata) |
 |---|---|---|
 """
 
 
+# installer/windows.lock's packages aren't installed on Linux, so their licences are kept here (from their metadata on
+# Windows Python, 2026-12-23)
+WINDOWS_ONLY = {"colorama": "BSD License", "pefile": "MIT", "pywin32-ctypes": "BSD-3-Clause", "win32-setctime": "MIT"}
+
+
 def licence(name: str) -> str:
+    if name in WINDOWS_ONLY:
+        return WINDOWS_ONLY[name]
     meta = md.metadata(name)
     text = (meta.get("License-Expression") or "").strip()
     if not text:
@@ -79,10 +87,11 @@ def licence(name: str) -> str:
 def render() -> str:
     rows = []
     lines = (ROOT / "installer" / "requirements.lock").read_text().splitlines()
-    coding = ROOT / "installer" / "coding-packages.lock"
-    lines += coding.read_text().splitlines() if coding.is_file() else []
-    for line in sorted((l for l in lines if l and not l.startswith("#") and "==" in l), key=str.lower):
-        name, version = line.split("==", 1)
+    for extra in ("coding-packages.lock", "windows.lock"):
+        path = ROOT / "installer" / extra
+        lines += path.read_text().splitlines() if path.is_file() else []
+    for line in sorted({l for l in lines if l and not l.startswith("#") and "==" in l}, key=str.lower):
+        name, version = line.split("==", 1)  # a package in two lists at one version is listed once
         rows.append(f"| {name} | {version} | {licence(name)} |")
     return BY_HAND + "\n".join(rows) + "\n"
 

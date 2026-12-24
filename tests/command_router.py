@@ -175,6 +175,7 @@ def make(state="idle"):
     c._confirm_by_voice = lambda question, **k: (c._said.append("ASKS: " + str(question)), False)[1]
     c.respond = lambda text, *a, **k: c._said.append("RESPOND:" + str(text))
     c._open_voice_session = c._close_voice_session = lambda *a, **k: None
+    c._installed_ollama_models = lambda: []  # the projects screen's brain list asked the real brain (2026-12-23)
     on = state in ("music", "radio")
     station = {"name": "Jazz One", "url": "http://x", "about": "jazz"}
     status = {"ok": True, "playing": on, "paused": False, "song": "Jazz One" if state == "radio" else ("A Song" if on else None),
@@ -202,7 +203,9 @@ def route(sentence, state="idle"):
             {"name": "Jazz One", "url": "http://x", "about": "jazz"}]), \
             mock.patch("urllib.request.urlopen", side_effect=OSError("no network in the probe")), \
             mock.patch("subprocess.run", side_effect=OSError("no programs in the probe")), \
-            mock.patch("subprocess.Popen", side_effect=OSError("no programs in the probe")):
+            mock.patch("subprocess.Popen", side_effect=OSError("no programs in the probe")), \
+            mock.patch("systems.own_apps.running", return_value=[]), \
+            mock.patch("systems.own_apps.stop", return_value=1):  # never this PC's own pet or editor
         try:
             handled = c._handle_local_command(sentence)
         except Exception as exc:  # after BMO answered, a crash is the probe's fakes running out; before, a finding

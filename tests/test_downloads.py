@@ -1,5 +1,4 @@
 """Brain downloads and the simple benchmark (installer plan I4), with a fake Ollama: nothing is downloaded."""
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -14,6 +13,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 import model_installer
 from systems import downloads as dl
+from systems import file_lock
 from systems import first_boot as fb
 from chat_source import chat_source  # noqa: E402
 
@@ -167,8 +167,10 @@ class OrderAndDownloadTests(Temp):
         lock = self.dir / "downloads.lock"
         self.assertFalse(dl.running(lock))
         with open(lock, "a") as held:
-            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(file_lock.try_lock(held))
             self.assertTrue(dl.running(lock))
+            with open(lock, "a") as second:
+                self.assertFalse(file_lock.try_lock(second))   # held already: on Windows too (systems/file_lock.py)
         self.assertFalse(dl.running(lock))
 
 

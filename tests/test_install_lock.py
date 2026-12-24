@@ -39,7 +39,35 @@ def runtime_imports() -> set:
     return found
 
 
+def windows_locked() -> dict:
+    lines = (LOCK.with_name("windows.lock")).read_text().splitlines()
+    return dict(line.split("==", 1) for line in lines if line and not line.startswith("#"))
+
+
 class LockTests(unittest.TestCase):
+    def test_the_windows_lock_has_what_bmos_packages_need_only_on_windows(self):
+        """requirements.lock is made on Linux, where pip leaves out what a package needs only on Windows: loguru's
+        win32-setctime (without it nothing that logs starts there), found running the tests on Windows Python."""
+        import importlib.metadata as md
+        from packaging.requirements import Requirement
+        windows = {"sys_platform": "win32", "platform_system": "Windows", "os_name": "nt", "extra": ""}
+        linux = {"sys_platform": "linux", "platform_system": "Linux", "os_name": "posix", "extra": ""}
+        for_python = {"tzdata"}  # Python's own zoneinfo has no time zones on Windows without it
+        lines = LOCK.read_text().splitlines()  # Windows Lite has no coding jobs: requirements.lock alone
+        pins = {line.split("==")[0].lower().replace("_", "-") for line in lines if line and not line.startswith("#")}
+        wanted = set()
+        for name in pins:
+            try:
+                requires = md.distribution(name).requires or []
+            except md.PackageNotFoundError:
+                continue
+            for text in requires:
+                req = Requirement(text)
+                if req.marker and req.marker.evaluate(windows) and not req.marker.evaluate(linux):
+                    wanted.add(req.name.lower().replace("_", "-"))
+        self.assertEqual(sorted((wanted - set(pins)) | for_python), sorted(windows_locked()))
+        self.assertTrue(all(windows_locked().values()))
+
     def test_lock_matches_what_was_tested(self):
         done = subprocess.run([sys.executable, str(ROOT / "tools" / "make_lock.py"), "--check"],
                               capture_output=True, text=True, timeout=120)

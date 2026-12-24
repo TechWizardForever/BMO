@@ -27,6 +27,7 @@ from systems.gui_control import say_name
 from systems.gui_control import say_text
 from systems.gui_control import spoken_control_names
 from systems.gui_control import view_changes
+from systems.quiet_failures import noted
 from systems.spoken_match import closest as closest_spoken
 from systems.supervisor import SupervisorError
 from systems.chat import State, _CLIPBOARD_CONTROL
@@ -135,6 +136,136 @@ class AppsPart:
             response = (f"{name} is open." if window else
                         f"I started {name}, but I didn't see its window within {int(config.APP_LAUNCH_VERIFY_SECONDS)} seconds.")
         return self._say_local(command, response)
+
+    # BMO's own two apps by voice (systems/own_apps.py; the owner, 2026-12-23: "it would be nice if someone can do it
+    # within BMO"): the frame editor, and the desktop pet out or away. Whisper's ways of hearing them count too
+    # ("frame edit her", "framed editor", "desk top pet", "desktop pat", "desktop pad": the owner's, 2026-12-23).
+    # Closing the editor is left to its window, which
+    # asks first when a drawing isn't saved.
+    _BE_POLITE = r"(?:(?:can you|could you|would you|please|can i|i want to|i d like to|i wanna|let me|let s) )*"
+    _EDITOR_NAME = (r"(?:(?:bmo s|bemo s|bmo|bemo|your|the|my|his) )*"
+                    r"(?:frame|frames|framed|flame|fame|face|faith|phase|pixel|pixels|pixel art|character|characters|"
+                    r"sprite|sprites|animation|face animation|facial animation|facial animation pixel art) ?"
+                    r"(?:editor|editors|edit her|editer|edditor|studio|maker|creator)")
+    _EDITOR_OPEN = re.compile(
+        rf"^{_BE_POLITE}(?:(?:open|start|launch|run|load|use|show|bring up|pull up|fire up|boot up|go to|take me to|"
+        rf"get|give me)(?: up)?(?: me)? )?{_EDITOR_NAME}(?: please| now| for me)?$"
+        rf"|^{_BE_POLITE}(?:edit|change|redraw|draw|design|make|create|customize|customise) "
+        rf"(?:(?:your|bmo s|bemo s|his|a new|my own|new) (?:own )?(?:face|character|characters|bmo|bemo)"
+        rf"|(?:a|me a|my) (?:own )?(?:character|characters|bmo|bemo))"  # not "make a face": that's pulling one
+        rf"(?: for (?:you|bmo|bemo))?(?: please)?$")
+    _PET_NAME = (r"(?:(?:the|your|my|a|his|little|tiny|mini) )*"
+                 r"(?:(?:desktop|desk top|desk|desktop s) (?:pet|pets|pat|pats|pad|pads|bet|pit)|desktop(?:pet|pets)|"
+                 r"pet|pets|"
+                 r"pet (?:bmo|bemo)|(?:little|tiny|mini) (?:bmo|bemo|you)|desktop (?:bmo|bemo))")
+    _PET_SHOW = re.compile(
+        rf"^{_BE_POLITE}(?:show|open|start|launch|run|bring out|let out|bring up|bring back|put out|turn on|switch on|"
+        rf"summon|call|get|give me|wake up)(?: me)? {_PET_NAME}(?: out| back| on| please| now| for me)*$"
+        r"|^(?:the |your |my )?(?:desktop|desk top) (?:pet|pets|pat|pad|bet)(?: please)?$"
+        r"|^(?:(?:turn|switch|put) on )?(?:the |your )?(?:desktop )?pet mode(?: on| please)?$")
+    _PET_HIDE = re.compile(
+        rf"^{_BE_POLITE}(?:hide|close|stop|put away|dismiss|get rid of|turn off|switch off|take away|remove|send away|"
+        rf"quit|exit|shut off|put|send)(?: away| back)? {_PET_NAME}(?: away| back| off| please| now)*$"
+        r"|^(?:(?:turn|switch) off )?(?:the |your )?(?:desktop )?pet mode(?: off)$"
+        r"|^(?:turn|switch) off (?:the |your )?(?:desktop )?pet mode$"
+        rf"|^no more {_PET_NAME}$")
+
+    def _handle_own_app(self, command, normalized):
+        said = normalized.strip(" .!?")
+        if self._EDITOR_OPEN.match(said):
+            return self._open_own_app(command, "editor")
+        if self._PET_SHOW.match(said):
+            return self._open_own_app(command, "pet")
+        if not self._PET_HIDE.match(said):
+            return False
+        from systems import own_apps
+        try:
+            was_out = bool(own_apps.running(own_apps.PET, data_root=config.DATA_ROOT))
+            watcher = getattr(self, "_face_watcher", None)
+            if watcher is not None:
+                watcher.stand_down()  # his face out of sight or not, the pet stays away until it's back (2026-12-23)
+            closed = own_apps.stop(own_apps.PET, data_root=config.DATA_ROOT)
+        except Exception:
+            logger.exception("Could not put the desktop pet away")
+            return self._say_local(command, "I couldn't put the desktop pet away.")
+        logger.info("OWN APP desktop pet away ({} closed)", closed)
+        return self._say_local(command, "I put the desktop pet away." if was_out or closed
+                               else "The desktop pet isn't out.")
+
+    def _open_own_app(self, command, which):
+        from systems import own_apps
+        app = own_apps.EDITOR if which == "editor" else own_apps.PET
+        name = "the frame editor" if which == "editor" else "the desktop pet"
+        said_name = name[0].upper() + name[1:]
+        try:
+            if own_apps.running(app, data_root=config.DATA_ROOT):
+                if which == "pet":
+                    return self._say_local(command, "The desktop pet is already out.")
+                from systems.adapters import pet_window
+                return self._say_local(command, f"{said_name} is already open, so I brought it to the front."
+                                       if pet_window.bring_up(app.title) else f"{said_name} is already open.")
+            self.state = State.THINKING
+            process = own_apps.start(app, log_dir=config.SUPERVISOR_LOG_DIR)
+        except Exception:
+            logger.exception("Could not start {}", app.key)
+            return self._say_local(command, f"I couldn't open {name}.")
+        seen = self._own_app_window(app, process) if which == "editor" else None
+        if process.poll() not in (None, 0):
+            logger.warning("OWN APP {} closed at once (exit {}); its log is app-{}.log", app.key, process.poll(), app.key)
+            return self._say_local(command, f"I couldn't open {name}.")
+        logger.info("OWN APP {} started (pid {}), window seen: {}", app.key, process.pid, seen)
+        if which == "pet":
+            return self._say_local(command, "The desktop pet is out.")
+        if seen is False:
+            return self._say_local(command, f"I started {name}, but I didn't see its window within "
+                                            f"{int(config.APP_LAUNCH_VERIFY_SECONDS)} seconds.")
+        return self._say_local(command, f"{said_name} is open.")
+
+    def face_minimized(self, minimized):
+        """His face's window minimized, or back (app.py, from the window's own thread)."""
+        self._face_seen(minimized=bool(minimized))
+
+    def face_focus(self, focused):
+        """His face's window the one in use, or left for another (app.py): the desktop pet comes out while his face is
+        out of sight, minimized or behind another window on its screen, and goes when it's back (the owner,
+        2026-12-23). Never waited for: the face watcher and the pet keeper have their own threads. Sleeping, shutting
+        down and waking put the pet away in the Supervisor."""
+        self._face_seen(focused=bool(focused))
+
+    def _face_seen(self, **state):
+        if not getattr(config, "PET_WHEN_FACE_MINIMIZED", True):
+            return
+        from systems import own_apps
+        watcher = getattr(self, "_face_watcher", None)
+        if watcher is None:
+            keeper = own_apps.PetKeeper(config.DATA_ROOT, log_dir=config.SUPERVISOR_LOG_DIR)
+            watcher = self._face_watcher = own_apps.FaceWatcher(keeper, log=logger.info)
+        watcher.seen(**state)
+
+    @staticmethod
+    def _own_app_window(app, process, *, clock=time.monotonic, sleep=time.sleep):
+        """Waits for the app's window, then brings it to the front (over BMO's face); True, False when it didn't come in
+        time or the app closed, None where windows can't be seen (then a moment to see whether it stays open)."""
+        from systems import adapters
+        try:
+            desktop = adapters.desktop()
+            if not desktop.available()[0]:
+                raise adapters.Unavailable("no window list")
+        except Exception:
+            noted("apps._own_app_window")
+            sleep(2.0)
+            return None
+        deadline = clock() + float(config.APP_LAUNCH_VERIFY_SECONDS)
+        while clock() < deadline and process.poll() is None:
+            for window in desktop.windows().values():
+                if window.title == app.title:
+                    try:
+                        desktop.activate(window.window_id)
+                    except adapters.Unavailable:
+                        noted("apps._own_app_window.activate")
+                    return True
+            sleep(0.25)
+        return False
 
     def _handle_gui_command(self, command):
         """GUI commands: 'press 7 in Calculator', 'press 6, then equals', 'switch to the Recording tab'.
@@ -828,6 +959,15 @@ class AppsPart:
                 return self._say_local(command, (f"{self._describe_setting(kind, original)} already." if target == original
                                                  else f"{limit} is already as {'big' if parsed.get('dir', 0) > 0 else 'small'} "
                                                  "as I can make it."))
+            if getattr(settings, "at_next_login", False):
+                # KDE (2026-12-23, the owner's call): it takes these at the next login, so there's nothing on screen to
+                # try; kept now, and "make the text normal" puts it back.
+                desktop_settings.write(settings, kind, target)
+                now_value = desktop_settings.read(settings, kind)
+                logger.info("SETTINGS {} {} -> {} from the next login (read back {})", kind, original, target, now_value)
+                what = (f"the text will be {now_value} percent" if kind == "text"
+                        else f"the mouse pointer will be {now_value} pixels")
+                return self._say_local(command, f"Done: {what} from your next login.")
             journal.record(kind, original)
             desktop_settings.write(settings, kind, target)
             now_value = desktop_settings.read(settings, kind)

@@ -90,11 +90,14 @@ class FrameSet:
     removed: set[str] = field(default_factory=set)
     order_changed: bool = False
     history: History = field(default_factory=History)
+    broken: list[str] = field(default_factory=list)  # pictures load(skip_broken=True) couldn't open
 
     # --- opening and saving -------------------------------------------------------------------------------------
 
     @classmethod
-    def load(cls, folder: str | Path) -> "FrameSet":
+    def load(cls, folder: str | Path, *, skip_broken: bool = False) -> "FrameSet":
+        """The folder's PNGs in frames.json's order. A picture that won't open (cut short, not a PNG) stops it, or with
+        `skip_broken` is left out and named in .broken."""
         folder = Path(folder).expanduser()
         files = {p.stem: p for p in sorted(folder.glob("*.png")) if p.is_file()}
         names, fps = sorted(files), 8.0
@@ -105,11 +108,17 @@ class FrameSet:
             fps = float(saved.get("fps", fps))
         except (OSError, ValueError, TypeError, AttributeError):
             pass
-        images = {}
+        images, broken = {}, []
         for name in names:
-            with Image.open(files[name]) as image:
-                images[name] = image.convert("RGBA")
-        return cls(folder=folder, names=names, images=images, fps=max(1.0, min(60.0, fps)))
+            try:
+                with Image.open(files[name]) as image:
+                    images[name] = image.convert("RGBA")
+            except (OSError, ValueError, Image.DecompressionBombError):
+                if not skip_broken:
+                    raise
+                broken.append(name)
+        return cls(folder=folder, names=[n for n in names if n in images], images=images,
+                   fps=max(1.0, min(60.0, fps)), broken=broken)
 
     @classmethod
     def new(cls, folder: str | Path, size: tuple[int, int], count: int = 1) -> "FrameSet":
@@ -375,3 +384,52 @@ def on_face(image: Image.Image, scale: int = 2) -> Image.Image:
     out = Image.new("RGBA", image.size, FACE_BACKGROUND)
     out.alpha_composite(image, (0, 0))
     return out.resize((image.width * scale, image.height * scale), Image.Resampling.NEAREST)
+
+
+def ellipse(image: Image.Image, a, b, color, filled: bool = False, mirror: bool = False) -> None:
+    """The ellipse inside the box from a to b (2026-12-23)."""
+    left, right = sorted((int(a[0]), int(b[0])))
+    top, bottom = sorted((int(a[1]), int(b[1])))
+    boxes = [(left, right)] + ([(_mirror_x(image, right), _mirror_x(image, left))] if mirror else [])
+    draw = ImageDraw.Draw(image)
+    for x0, x1 in boxes:
+        if filled:
+            draw.ellipse([x0, top, x1, bottom], fill=tuple(color))
+        else:
+            draw.ellipse([x0, top, x1, bottom], outline=tuple(color))
+
+
+# --- a picked part of a frame: copied, cut, pasted, moved (2026-12-23) ----------------------------------------
+
+def box_of(a, b, size) -> tuple[int, int, int, int] | None:
+    """The pixels between corners a and b, kept on the frame: (left, top, right, bottom), right and bottom past the
+    last pixel; None when nothing of it is on the frame."""
+    left, right = sorted((int(a[0]), int(b[0])))
+    top, bottom = sorted((int(a[1]), int(b[1])))
+    left, top = max(0, left), max(0, top)
+    right, bottom = min(size[0], right + 1), min(size[1], bottom + 1)
+    return (left, top, right, bottom) if left < right and top < bottom else None
+
+
+def cut_out(image: Image.Image, box, clear: bool = True) -> Image.Image:
+    """The pixels in `box` as their own picture; with `clear`, the frame is see-through where they were."""
+    piece = image.crop(box)
+    if clear:
+        image.paste(blank((box[2] - box[0], box[3] - box[1])), box[:2])
+    return piece
+
+
+def put(image: Image.Image, piece: Image.Image, at) -> None:
+    """A piece laid on the frame at `at` (its top-left); its see-through pixels leave the frame's as they were."""
+    layer = blank(image.size)
+    layer.paste(piece, (int(at[0]), int(at[1])))
+    image.alpha_composite(layer)
+
+
+def resize_canvas(image: Image.Image, size, anchor: str = "center") -> Image.Image:
+    """The frame on a canvas of another size, its picture kept (centred, or at the top-left), not stretched."""
+    out = blank(size)
+    x = (size[0] - image.width) // 2 if anchor == "center" else 0
+    y = (size[1] - image.height) // 2 if anchor == "center" else 0
+    out.paste(image, (x, y))
+    return out

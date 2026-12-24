@@ -446,5 +446,28 @@ class FaceRenderTests(unittest.TestCase):
         live.feed(np.zeros(1280 * 2, dtype="<i2").tobytes(), 16000, 2)
         self.assertEqual(woke, [1, 1])  # the next phrase's "Hey BMO"
 
+    def test_the_face_shows_the_chosen_character_and_falls_back_to_bmo(self):
+        """The frame editor's "Put on BMO's face" (2026-12-23): a whole character's parts and color, and BMO's own
+        face when nothing's chosen, a part is missing, or a drawing won't load."""
+        from systems import characters as ch
+        data = Path(tempfile.mkdtemp())
+        library = ch.Library(data / "characters", ROOT / "sprites")
+        robo = library.set_face_color(library.create("Robo").slug, (10, 20, 30))
+        with mock.patch.object(config, "DATA_ROOT", str(data)):
+            app = smoke.FakeApp()
+            self.assertEqual(FaceRenderer(app).CHARACTER, ch.BMO)
+            ch.choose_face(data, robo.slug)
+            renderer = FaceRenderer(app)
+            self.assertEqual((renderer.CHARACTER, renderer.BACKGROUND_COLOR), ("robo", (10, 20, 30)))
+            renderer.render()
+            self.assertEqual(tuple(app._screen.get_at((5, app.SCREEN_HEIGHT // 2)))[:3], (10, 20, 30))
+            whole = (robo.face / "O.png").read_bytes()
+            (robo.face / "O.png").write_bytes(whole[:120])  # its size reads, its pixels don't
+            renderer = FaceRenderer(app)
+            self.assertEqual((renderer.CHARACTER, renderer.BACKGROUND_COLOR),
+                             (ch.BMO, tuple(config.FACE_BACKGROUND_COLOR)))
+            (robo.face / "O.png").unlink()
+            self.assertEqual(FaceRenderer(app).CHARACTER, ch.BMO)
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,7 @@ if ! command -v python3 >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y python3
   elif command -v dnf >/dev/null 2>&1; then sudo dnf install -y python3
   elif command -v pacman >/dev/null 2>&1; then sudo pacman -Sy --needed --noconfirm python
+  elif command -v zypper >/dev/null 2>&1; then sudo zypper --non-interactive install python3
   fi
 fi
 # The Lite edition (2026-12-23, systems/edition.py): one small brain and no project mode, for a 16 GB PC.
@@ -142,22 +143,55 @@ if command -v apt-get >/dev/null 2>&1; then
   fi
 fi
 
-# Fedora (dnf) and Arch (pacman), 2026-12-23: the same lists in their own names (installer/system_packages.py, every
-# name checked against Fedora 44's and Arch's package lists). Debian, Ubuntu and Mint go the apt way above, unchanged.
+# Fedora (dnf), Arch (pacman) and openSUSE (zypper), 2026-12-23: the same lists in their own names
+# (installer/system_packages.py, every name checked against Fedora 44's, Arch's and openSUSE Tumbleweed's package
+# lists). Debian, Ubuntu and Mint go the apt way above, unchanged.
 PKG_MANAGER="$(python3 "$SCRIPT_DIR/installer/system_packages.py" manager)"
-if [ "$PKG_MANAGER" = "dnf" ] || [ "$PKG_MANAGER" = "pacman" ]; then
+if [ "$PKG_MANAGER" = "dnf" ] || [ "$PKG_MANAGER" = "pacman" ] || [ "$PKG_MANAGER" = "zypper" ]; then
   pkg_names() { python3 "$SCRIPT_DIR/installer/system_packages.py" names --manager "$PKG_MANAGER" "$@"; }
   pkg_install() {
     [ $# -gt 0 ] || return 0
-    if [ "$PKG_MANAGER" = "dnf" ]; then sudo dnf install -y "$@"; else sudo pacman -S --needed --noconfirm "$@"; fi
+    case "$PKG_MANAGER" in
+      dnf) sudo dnf install -y "$@" ;;
+      zypper) sudo zypper --non-interactive install "$@" ;;
+      *) sudo pacman -S --needed --noconfirm "$@" ;;
+    esac
   }
   echo "Installing Linux/system dependencies ($PKG_MANAGER)..."
   if [ "$PKG_MANAGER" = "pacman" ]; then sudo pacman -Sy --noconfirm; fi
+  # Only what isn't there yet (2026-12-23): on a Fedora with RPM Fusion's ffmpeg, asking for ffmpeg-free failed the
+  # whole call (the two conflict); system_packages.py counts RPM Fusion's as the one BMO needs.
   # shellcheck disable=SC2046
-  pkg_install $(pkg_names "$SCRIPT_DIR/installer/apt-packages.txt")
+  pkg_install $(pkg_names --missing "$SCRIPT_DIR/installer/apt-packages.txt")
   # shellcheck disable=SC2046
-  pkg_install $(pkg_names celluloid) || echo "WARNING: Celluloid didn't install; BMO can't play movies without it." >&2
-  CODING_PACKAGES="$(pkg_names "$SCRIPT_DIR/installer/apt-packages-coding.txt")"
+  pkg_install $(pkg_names --missing celluloid) || echo "WARNING: Celluloid didn't install; BMO can't play movies without it." >&2
+  # Movies (2026-12-23): Fedora's and openSUSE's own ffmpeg can't play H.265 (HEVC) video or E-AC-3 sound, which most
+  # downloaded movies and shows use; RPM Fusion's and Packman's full ones can (tried in test copies of both: every
+  # clip played through mpv, the player Celluloid is built on). Music and radio play either way. It adds that
+  # repository; BEMO_SKIP_MOVIE_CODECS=1 leaves it out.
+  if [ "${BEMO_SKIP_MOVIE_CODECS:-0}" != "1" ]; then
+    if [ "$PKG_MANAGER" = "dnf" ] && rpm -q ffmpeg-free >/dev/null 2>&1 && ! rpm -q ffmpeg >/dev/null 2>&1; then
+      echo "Adding RPM Fusion's full ffmpeg, so H.265 (HEVC) movies play (Fedora's own can't)..."
+      { rpm -q rpmfusion-free-release >/dev/null 2>&1 || \
+          sudo dnf install -y "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"; } && \
+        sudo dnf swap -y ffmpeg-free ffmpeg --allowerasing || \
+        echo "WARNING: RPM Fusion's ffmpeg didn't install; H.265 movies won't play. Music and radio still do." >&2
+    elif [ "$PKG_MANAGER" = "zypper" ] && grep -qsE '^ID="?opensuse-tumbleweed"?$' /etc/os-release && \
+         ! rpm -qa --qf '%{NAME} %{VENDOR}\n' 'libavcodec*' | grep -qi packman; then
+      FFMPEG_PARTS="$(rpm -qa --qf '%{NAME} %{SOURCERPM}\n' | awk '$2 ~ /^ffmpeg-[0-9]+-/ {print $1}' | sort -u)"
+      PACKMAN="$(zypper --non-interactive lr -u 2>/dev/null | awk -F'|' 'tolower($NF) ~ /packman/ {gsub(/ /, "", $2); print $2; exit}')"
+      if [ -n "$FFMPEG_PARTS" ]; then
+        echo "Adding Packman's full ffmpeg, so H.265 (HEVC) movies play (openSUSE's own can't)..."
+        { [ -n "$PACKMAN" ] || { PACKMAN=packman && sudo zypper --non-interactive ar -cfp 90 \
+            "https://ftp.gwdg.de/pub/linux/misc/packman/suse/openSUSE_Tumbleweed/" packman; }; } && \
+          sudo zypper --non-interactive --gpg-auto-import-keys refresh "$PACKMAN" && \
+          # shellcheck disable=SC2086
+          sudo zypper --non-interactive install --from "$PACKMAN" --allow-vendor-change $FFMPEG_PARTS || \
+          echo "WARNING: Packman's ffmpeg didn't install; H.265 movies won't play. Music and radio still do." >&2
+      fi
+    fi
+  fi
+  CODING_PACKAGES="$(pkg_names --missing "$SCRIPT_DIR/installer/apt-packages-coding.txt")"
   # shellcheck disable=SC2086
   if ! pkg_install $CODING_PACKAGES; then
     CODING_LEFT=""
@@ -186,7 +220,7 @@ if [ "$PKG_MANAGER" = "dnf" ] || [ "$PKG_MANAGER" = "pacman" ]; then
     pkg_install wine || echo "WARNING: Wine didn't install; BMO's own screensavers run instead." >&2
   fi
 elif [ -z "$PKG_MANAGER" ]; then
-  echo "WARNING: this Linux has no apt, dnf or pacman, so BMO's Linux packages weren't installed." >&2
+  echo "WARNING: this Linux has no apt, dnf, pacman or zypper, so BMO's Linux packages weren't installed." >&2
 fi
 
 # Ollama at the version BMO is tested with, checked against its published SHA-256

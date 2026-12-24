@@ -18,11 +18,12 @@ class TrashFirst(unittest.TestCase):
         self.home = Path(tempfile.mkdtemp())
         self.bin = self.home / "trash"
         self.bin.mkdir()
-        mover = self.home / "fake-trash"
-        mover.write_text(f'#!/bin/sh\nmv "$1" "{self.bin}/"\n')
-        mover.chmod(0o755)
+        # run by Python, as Windows' own Recycle Bin command is (systems/adapters/windows_system.py): on both
+        mover = self.home / "fake_trash.py"
+        mover.write_text(f"import shutil, sys\nshutil.move(sys.argv[1], {str(self.bin)!r})\n")
         self.cc = ComputerController(screenshot_dir=tempfile.mkdtemp(), guarded_paths=())
-        self.patch = mock.patch.object(ComputerController, "_trash_command", staticmethod(lambda: [str(mover)]))
+        self.patch = mock.patch.object(ComputerController, "_trash_command",
+                                       staticmethod(lambda: [sys.executable, str(mover)]))
         self.patch.start()
         self.addCleanup(self.patch.stop)
 

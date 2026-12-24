@@ -266,6 +266,12 @@ class App:
         self.face_renderer.render()
 
     def on_event(self, event):
+        if event.type in (pygame.WINDOWMINIMIZED, pygame.WINDOWRESTORED) and self.chat is not None:
+            # While his face is out of sight the desktop pet stands in for it, and goes when it's back (the owner,
+            # 2026-12-23): minimized, or left for another window on its screen
+            self.chat.face_minimized(event.type == pygame.WINDOWMINIMIZED)
+        elif event.type in (pygame.WINDOWFOCUSLOST, pygame.WINDOWFOCUSGAINED) and self.chat is not None:
+            self.chat.face_focus(event.type == pygame.WINDOWFOCUSGAINED)
         update = getattr(self.chat, "update_view", None)
         if update is not None and update.active:
             return

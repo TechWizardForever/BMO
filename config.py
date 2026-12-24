@@ -72,7 +72,7 @@ PERSONAL_NOTES_PATH = DATA_ROOT / "memory" / "notes.json"
 BMO_CREATOR = "Tech Wizard"  # who made him: every brain is told, and he says it himself when asked
 PROJECTS_ROOT = DATA_ROOT / "projects"
 TASKS_ROOT = DATA_ROOT / "tasks"
-APP_VERSION = "supervisor-v1.43.0-lite-and-other-linux"
+APP_VERSION = "supervisor-v1.44.0-characters-and-the-pet"
 
 # Raw messages stay indefinitely on disk. New sessions start with an empty
 # live prompt. Historical summary and archive hits are retrieved on recall.
@@ -507,6 +507,10 @@ GUI_VISION_MIN_TOTAL_GIB = float(os.environ.get("BEMO_GUI_VISION_MIN_TOTAL_GIB",
 # Firefox open), although the helper takes only ~0.5 GiB of free memory: 3.5 leaves ~3 GiB to spare.
 GUI_VISION_MIN_AVAILABLE_GIB = float(os.environ.get("BEMO_GUI_VISION_MIN_AVAILABLE_GIB", "3.5"))
 APP_LAUNCH_VERIFY_SECONDS = 20.0
+# The desktop pet is out while his face is out of sight (its window minimized, or left for another window on its
+# screen), and goes when it's back, when he sleeps or shuts down, and when he starts (the owner, 2026-12-23: "show up
+# whenever you leave the full face tab"; "When BMO wakes up it should always be the full face").
+PET_WHEN_FACE_MINIMIZED = True
 APP_CLOSE_VERIFY_SECONDS = 6.0  # graceful close; a save prompt keeps the window open
 
 # Specialist tasks may propose a return to Main after a completed turn, but the
@@ -1293,10 +1297,12 @@ def _lite_prompt(main: str) -> str:
 
 
 if LITE:
+    # think=False goes with every request to it (2026-12-23): through Ollama, where a Lite PC without BMO's engine runs
+    # it, Bolt thought before every answer unless told not to, 7 to 31 s before the first word (0.3 to 0.6 s without).
     MODEL_PROFILES["normal"].update(
         model=LITE_MODEL, benchmark_model="NVIDIA-Nemotron-3.5-Bolt-E4B", recommended_ram_gb=16, route_signals=False,
         system_prompt=_lite_prompt(MODEL_PROFILES["normal"]["system_prompt"]), num_ctx=LITE_CONTEXT,
-        num_predict=ANSWER_RESERVE_TOKENS)
+        num_predict=ANSWER_RESERVE_TOKENS, think=False)
     MODEL_PROFILES["normal"].pop("reply_reserve", None)
     for _name, _profile in MODEL_PROFILES.items():
         if _name != "normal":

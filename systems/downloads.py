@@ -11,7 +11,6 @@ downloader comes back to it once at the end (2026-10-25: one stuck step used to 
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
@@ -21,6 +20,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from systems import file_lock
 from systems.quiet_failures import noted
 
 GB = 1e9
@@ -400,11 +400,9 @@ def running(path: Path | None = None) -> bool:
     if not path.exists():
         return False
     with open(path, "a") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        if not file_lock.try_lock(handle):
             return True
-        fcntl.flock(handle, fcntl.LOCK_UN)
+        file_lock.unlock(handle)
         return False
 
 

@@ -1,10 +1,11 @@
 """Readability settings by voice (settings plan S3): text size, pointer size, panel auto-hide.
 
 Deterministic, no model. Backends are picked from the running desktop:
-Xfce (xfconf-query), GNOME-style desktops, Cinnamon and MATE (gsettings); anything else says
-"not on this desktop". Every change is a preview the chat session keeps or
-reverts, and a small journal records the previous value first, so a crash
-mid-preview is undone at the next start.
+Xfce (xfconf-query), GNOME-style desktops, Cinnamon and MATE (gsettings), KDE Plasma
+(kwriteconfig6/5); anything else says "not on this desktop". Every change is a preview the
+chat session keeps or reverts, and a small journal records the previous value first, so a
+crash mid-preview is undone at the next start. KDE applies them only when you next log in, so
+there a change is kept at once instead (KdeSettings.at_next_login).
 """
 from __future__ import annotations
 
@@ -149,6 +150,76 @@ class MateSettings(GnomeSettings):
         self._set("cursor-size", int(pixels), "org.mate.peripherals-mouse")
 
 
+class KdeSettings:
+    """KDE Plasma (2026-12-23): its own font sizes in kdeglobals and the pointer size in kcminputrc, through KDE's own
+    kwriteconfig6 (Plasma 6) or kwriteconfig5. Plasma 6 has no font DPI any more ("setting fonts dpi is not supported
+    anymore", its own update script, which deletes it); text size there is the size of its six fonts, as its Fonts
+    page's "Adjust All Fonts" sets them. KDE reads both when you log in, so a change is kept at once, with nothing on
+    screen to preview: at_next_login. No panel control."""
+
+    name = "KDE Plasma"
+    at_next_login = True
+    # (group, key, Plasma 6's own font for it, its size at 100%): its Fonts page's defaults (fontssettings.kcfg)
+    FONTS = (("General", "font", "Noto Sans", 10), ("General", "fixed", "Hack", 10),
+             ("General", "smallestReadableFont", "Noto Sans", 8), ("General", "toolBarFont", "Noto Sans", 10),
+             ("General", "menuFont", "Noto Sans", 10), ("WM", "activeFont", "Noto Sans", 10))
+
+    def __init__(self, runner=subprocess.run, which=shutil.which):
+        self._run = runner
+        self.version = 6 if which("kwriteconfig6") else 5
+
+    def supports(self, kind: str) -> bool:
+        return kind in ("text", "pointer")
+
+    def _get(self, file, group, key):
+        code, out = _run(self._run, [f"kreadconfig{self.version}", "--file", file, "--group", group, "--key", key])
+        return out if code == 0 else ""
+
+    def _set(self, file, group, key, value):
+        code, _ = _run(self._run, [f"kwriteconfig{self.version}", "--file", file, "--group", group, "--key", key,
+                                   str(value)])
+        if code != 0:
+            raise RuntimeError(f"kwriteconfig could not set {key}")
+
+    @staticmethod
+    def _size(font: str) -> float | None:
+        """A Qt font as kdeglobals keeps it ("Noto Sans,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1"): its point size."""
+        try:
+            size = float(font.split(",")[1])
+        except (IndexError, ValueError):
+            return None
+        return size if size > 0 else None
+
+    def _default_font(self, family: str, size) -> str:
+        weight = "400" if self.version == 6 else "50"  # Qt 6 and Qt 5 count a font's weight differently
+        tail = ",0,0,0,0,0,0,0,0,0,0,1" if self.version == 6 else ",0,0,0,0,0"
+        return f"{family},{size},-1,5,{weight}{tail}"
+
+    def text_percent(self) -> int:
+        size = self._size(self._get("kdeglobals", "General", "font"))
+        return 100 if size is None else round(size / self.FONTS[0][3] * 100)
+
+    def set_text_percent(self, percent: int) -> None:
+        for group, key, family, size in self.FONTS:
+            new = round(size * int(percent) / 100, 1)
+            new = int(new) if new == int(new) else new
+            font = self._get("kdeglobals", group, key)
+            parts = font.split(",")
+            if len(parts) >= 3:
+                parts[1], parts[2] = str(new), "-1"  # its family, weight and style stay as they were
+                font = ",".join(parts)
+            else:
+                font = self._default_font(family, new)
+            self._set("kdeglobals", group, key, font)
+
+    def pointer(self) -> int:
+        value = self._get("kcminputrc", "Mouse", "cursorSize")
+        return int(value) if value.isdigit() else 24
+
+    def set_pointer(self, pixels: int) -> None:
+        self._set("kcminputrc", "Mouse", "cursorSize", int(pixels))
+
+
 def gsettings_desktop(desktop: str) -> str:
     """Which gsettings backend a desktop's XDG_CURRENT_DESKTOP ("ubuntu:GNOME", "X-Cinnamon", "MATE") uses, or ""."""
     desktop = str(desktop or "").lower()
@@ -165,18 +236,22 @@ def host_desktop_settings(env=os.environ):
     desktop = str(env.get("XDG_CURRENT_DESKTOP") or "").lower()
     if "xfce" in desktop and shutil.which("xfconf-query"):
         return XfceSettings()
+    if "kde" in desktop.split(":") and (shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5")):
+        return KdeSettings()
     kind = gsettings_desktop(desktop)
     if kind and shutil.which("gsettings"):
         return {"cinnamon": CinnamonSettings, "mate": MateSettings, "gnome": GnomeSettings}[kind]()
     return None
 
 
+# Only the one asked for is looked up (2026-12-23: all three were, and GNOME, Cinnamon and MATE have no panel control,
+# so "make the text bigger" failed on each of them)
 def read(settings, kind: str):
-    return {"text": settings.text_percent, "pointer": settings.pointer, "panel": settings.panel_hidden}[kind]()
+    return getattr(settings, {"text": "text_percent", "pointer": "pointer", "panel": "panel_hidden"}[kind])()
 
 
 def write(settings, kind: str, value) -> None:
-    {"text": settings.set_text_percent, "pointer": settings.set_pointer, "panel": settings.set_panel_hidden}[kind](value)
+    getattr(settings, {"text": "set_text_percent", "pointer": "set_pointer", "panel": "set_panel_hidden"}[kind])(value)
 
 
 def step(levels, current: int, direction: int) -> int | None:

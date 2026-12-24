@@ -112,16 +112,17 @@ class Editor(unittest.TestCase):
         e.draw(self.screen)
         e.handle(key(pygame.K_EQUALS))
         e.draw(self.screen)
-        self.assertGreater(len(e.buttons), 20)
+        self.assertGreater(len(e.hits.areas), 20)
 
     def test_export_lines_the_frames_up(self):
         out = Path(tempfile.mkdtemp()) / "strip"
-        real = fe._zenity
-        fe._zenity = lambda *args: str(out)
+        from systems.sprite_studio import editor as studio_editor
+        real = studio_editor._zenity
+        studio_editor._zenity = lambda *args: str(out)
         try:
             self.editor.export()
         finally:
-            fe._zenity = real
+            studio_editor._zenity = real
         self.assertTrue(Path(str(out) + ".png").exists())
 
 

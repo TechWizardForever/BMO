@@ -2,7 +2,6 @@
 goes quiet while he listens, and never stops him being used the way a movie does."""
 import os
 from pathlib import Path
-import signal
 import sys
 import tempfile
 import unittest
@@ -65,10 +64,10 @@ class ThePlayer(unittest.TestCase):
         p.handle({"op": "play", "paths": ["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"], "start": 1})
         self.assertEqual(p.status()["song"], "b")
         p.handle({"op": "pause"})
-        self.assertEqual(signals[-1][1], signal.SIGSTOP)
+        self.assertEqual(signals[-1][1], music.STOP)
         self.assertTrue(p.status()["paused"])
         p.handle({"op": "resume"})
-        self.assertEqual(signals[-1][1], signal.SIGCONT)
+        self.assertEqual(signals[-1][1], music.GO_ON)
         self.assertEqual(p.handle({"op": "next"})["song"], "c")
         self.assertEqual(p.handle({"op": "next"})["song"], "a")  # around again
         self.assertEqual(p.handle({"op": "previous"})["song"], "c")
@@ -80,13 +79,13 @@ class ThePlayer(unittest.TestCase):
         p, signals, clock = player()
         p.handle({"op": "play", "paths": ["/m/a.mp3"]})
         p.handle({"op": "hold"})
-        self.assertEqual(signals[-1][1], signal.SIGSTOP)
+        self.assertEqual(signals[-1][1], music.STOP)
         clock.now += 5
         p.tick()
-        self.assertEqual(signals[-1][1], signal.SIGSTOP)  # still listening
+        self.assertEqual(signals[-1][1], music.STOP)  # still listening
         clock.now += music.HOLD_SECONDS
         p.tick()
-        self.assertEqual(signals[-1][1], signal.SIGCONT)  # he never said he was done: back anyway
+        self.assertEqual(signals[-1][1], music.GO_ON)  # he never said he was done: back anyway
 
     def test_released_after_the_answer(self):
         p, signals, clock = player()
@@ -95,7 +94,7 @@ class ThePlayer(unittest.TestCase):
         p.handle({"op": "release", "seconds": 1.5})
         clock.now += 2
         p.tick()
-        self.assertEqual(signals[-1][1], signal.SIGCONT)
+        self.assertEqual(signals[-1][1], music.GO_ON)
 
     def test_a_pause_said_to_him_stays_paused(self):
         p, signals, clock = player()
@@ -105,7 +104,23 @@ class ThePlayer(unittest.TestCase):
         p.handle({"op": "release"})
         clock.now += 5
         p.tick()
-        self.assertEqual(signals[-1][1], signal.SIGSTOP)
+        self.assertEqual(signals[-1][1], music.STOP)
+
+    def test_paused_by_signals_on_linux_and_by_psutil_on_windows(self):
+        with mock.patch.object(music.os, "name", "posix"), mock.patch.object(music.os, "kill", create=True) as kill:
+            music._send(42, music.STOP)
+        kill.assert_called_once_with(42, music.STOP)
+        process = mock.Mock()
+        with mock.patch.object(music.os, "name", "nt"), mock.patch("psutil.Process", return_value=process) as found:
+            music._send(42, music.STOP)
+            music._send(42, music.GO_ON)
+        found.assert_called_with(42)
+        process.suspend.assert_called_once_with()
+        process.resume.assert_called_once_with()
+        import psutil
+        with mock.patch.object(music.os, "name", "nt"), mock.patch("psutil.Process", side_effect=psutil.NoSuchProcess(42)):
+            with self.assertRaises(OSError):  # as os.kill does: the player handles it
+                music._send(42, music.GO_ON)
 
     def test_shuffle_keeps_every_song(self):
         p, _, _ = player()

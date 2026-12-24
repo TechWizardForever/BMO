@@ -4,9 +4,11 @@
 
 Drag him anywhere; he remembers where. Double-click opens BMO's face, and starts BMO when he's in standby. While BMO
 talks, the pet's mouth moves with BMO's face (systems/pet_link.py); while BMO is in standby he sleeps; now and then he
-blinks, and a click makes him wave. Right-click: Open BMO, or Hide the pet. His frames are sprites/pet (change them
-in frame_editor.py; tools/make_pet_frames.py drew the first ones). The window part for each OS is
-systems/adapters/pet_window.py.
+blinks, and a click makes him wave. He comes out by himself while BMO's face is out of sight (minimized, or behind
+another window on its screen), and goes when it's back, when BMO sleeps or shuts down, and when he starts
+(systems/own_apps.FaceWatcher and PetKeeper, 2026-12-23). Right-click: Open BMO, or Hide the pet. His frames are sprites/pet (change them
+in frame_editor.py; tools/make_pet_frames.py drew the first ones), or the pet of the character put on BMO's face in
+frame_editor.py (systems/characters.pet_source). The window part for each OS is systems/adapters/pet_window.py.
 """
 from __future__ import annotations
 
@@ -187,13 +189,16 @@ class PetWindow:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="BMO's desktop pet")
-    parser.add_argument("--frames", default=str(ROOT / "sprites" / "pet"))
+    parser.add_argument("--frames", help="a folder of pet frames (without one: BMO's, or his face's character's)")
     parser.add_argument("--scale", type=int, default=3)
     args = parser.parse_args(argv)
     import config
-    PetWindow(Path(args.frames), max(1, min(8, args.scale)), Path(config.DATA_ROOT) / "pet.json").run()
+    from systems import characters
+    folder = Path(args.frames) if args.frames else characters.pet_source(Path(config.DATA_ROOT), ROOT / "sprites")
+    PetWindow(folder, max(1, min(8, args.scale)), Path(config.DATA_ROOT) / "pet.json").run()
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from systems import own_apps
+    raise SystemExit(main() if own_apps.one_copy(own_apps.PET) else 0)  # one pet at a time

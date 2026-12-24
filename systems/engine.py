@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import re
 import select
+import selectors
 import socket
 import struct
 import subprocess
@@ -889,6 +890,20 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     + [{"role": "user", "content": body.get("prompt", ""), "images": body.get("images") or []}])
         return self._chat(model, chat, generate=True)
 
+    @staticmethod
+    def _wait_for_first_byte(upstream_socket, disconnected) -> None:
+        """Until the brain starts answering, or the client hangs up first. The watcher's shutdown wakes a read waiting
+        on the brain on Linux but not on Windows (found running the tests on Windows Python, 2026-12-23), so this
+        waits in short looks instead; the socket's own time limit still holds."""
+        deadline = time.monotonic() + (upstream_socket.gettimeout() or 3600)
+        with selectors.DefaultSelector() as ready:
+            ready.register(upstream_socket, selectors.EVENT_READ)
+            while not ready.select(0.2):
+                if disconnected.is_set():
+                    raise ConnectionAbortedError("the client hung up before the brain answered")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("the brain didn't answer")
+
     def _watch_client(self, upstream_socket, finished, disconnected):
         """Release a model request if its client leaves before the first response bytes."""
         while not finished.is_set():
@@ -941,6 +956,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                              name="bemo-engine-client", daemon=True).start()
             conn.request("POST", "/v1/chat/completions", body=json.dumps(upstream),
                          headers={"Content-Type": "application/json"})
+            self._wait_for_first_byte(conn.sock, disconnected)
             response = conn.getresponse()
             if response.status >= 400:
                 detail = response.read()[:300].decode("utf-8", "replace")

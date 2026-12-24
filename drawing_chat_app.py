@@ -3,6 +3,8 @@
     .venv/bin/python drawing_chat_app.py --serve                  a relay on this PC for the home network, and join it
     .venv/bin/python drawing_chat_app.py --relay ws://HOST:8765   join a relay on another PC at home
     .venv/bin/python drawing_chat_app.py --relay wss://NAME.workers.dev   the one on the internet (chat_relay/)
+    .venv/bin/python drawing_chat_app.py                          (its menu entry) the internet one joined before,
+                                                                  otherwise as --serve
 
 Left mouse draws, the palette and sizes are under the panel, Eraser paints paper. Enter sends, Ctrl+Z takes back
 the last line, C clears. A-D change rooms. Drawings go through the relay, which keeps each room's last 30.
@@ -21,6 +23,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+os.environ.setdefault("SDL_VIDEO_X11_WMCLASS", "drawing-chat")  # as its menu entry names it (systems/own_apps.py)
+os.environ.setdefault("SDL_VIDEO_WAYLAND_WMCLASS", "drawing-chat")
 
 import pygame  # noqa: E402
 
@@ -44,6 +48,16 @@ def render(strokes, scale=1) -> pygame.Surface:
         for point in points:  # round ends, and a dot for a single point
             pygame.draw.circle(surface, color, point, max(1, width // 2))
     return surface
+
+
+def saved_internet_relay(settings_path: Path) -> str | None:
+    """The internet relay this BMO joined before (relay_url keeps it with its key), or None."""
+    try:
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    relay = settings.get("relay") if isinstance(settings, dict) else None
+    return relay if isinstance(relay, str) and relay.startswith("wss://") and settings.get("key") else None
 
 
 def relay_url(base: str, room: str, settings_path: Path) -> str:
@@ -218,17 +232,18 @@ def main(argv=None) -> int:
         print("The drawing chat needs the websockets package (it comes with BMO's coding extras).", file=sys.stderr)
         return 2
     import config
+    settings = Path(config.DATA_ROOT) / "drawing-chat.json"
     relay = None
-    if args.serve:
+    # Neither said (its app menu entry, 2026-12-23): the chat on the internet when this BMO has joined one before (its
+    # address is kept with the key), otherwise one on this PC for the home network, as --serve
+    saved = None if args.serve or args.relay else saved_internet_relay(settings)
+    if args.relay or saved:
+        base = args.relay or saved
+    else:
         relay = dc.LocalRelay("0.0.0.0", 8765)
         relay.start()
         base = "ws://127.0.0.1:8765"
-    elif args.relay:
-        base = args.relay
-    else:
-        print("Say where: --serve, or --relay ws://HOST:8765 or wss://NAME.workers.dev", file=sys.stderr)
-        return 2
-    settings = Path(config.DATA_ROOT) / "drawing-chat.json"
+        print("A drawing chat on this PC: other BMOs at home join it with --relay ws://THIS-PC:8765", flush=True)
 
     def connect(room, on_message):
         client = dc.Client(relay_url(base, room, settings), args.name, on_message)
@@ -256,4 +271,5 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from systems import own_apps
+    raise SystemExit(main() if own_apps.one_copy(own_apps.DRAWING_CHAT) else 0)  # one chat (one relay) at a time

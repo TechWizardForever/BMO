@@ -63,7 +63,12 @@ class StreamedAnswer(unittest.TestCase):
     def run_round(self, pieces, tools=None, chat=None):
         c = chat or bare()
         client = FakeClient(pieces)
-        with mock.patch.object(chat_module.ollama, "Client", lambda: client):
+        # Ollama's own chat() too: an answer cut off mid-sentence is finished through it (_finish_main_sentence). It
+        # went to the real brain: under Windows Python (2026-12-23) this PC's Ollama, which loaded Main and kept it, and
+        # here BMO's own engine, so the test failed whenever BMO wasn't running. A stand-in finishes the sentence now.
+        finish = lambda **kwargs: {"message": {"role": "assistant", "content": "and sleep well."}}  # noqa: E731
+        with mock.patch.object(chat_module.ollama, "Client", lambda: client), \
+                mock.patch.object(chat_module.ollama, "chat", side_effect=finish):
             result = c._stream_chat_round([{"role": "user", "content": "hi"}], tools, allow_speech=False)
         return c, client, result
 
@@ -94,7 +99,7 @@ class StreamedAnswer(unittest.TestCase):
     def test_no_emoji_in_the_answer(self):
         _, _, (_, text, _) = self.run_round([piece("Good night \U0001F319"), piece("", done=True)])
         self.assertNotIn("\U0001F319", text)
-        self.assertTrue(text.startswith("Good night"))
+        self.assertEqual(text, "Good night and sleep well.")  # the cut-off sentence finished, still without one
 
     def test_an_answer_repeating_itself_is_stopped(self):
         c, _, (_, text, calls) = self.run_round([piece("I am BMO. ") for _ in range(400)] + [piece("", done=True)])
@@ -253,7 +258,10 @@ class WholeBMO(unittest.TestCase):
             def __getattr__(self, name):
                 return lambda *a, **k: None
         assert os.path.realpath(config.DATA_ROOT) != os.path.realpath(Path.home() / ".bemo")
-        c = Chat(display_manager=Anything())
+        # Built, not started: his run loop would load the real brain and listen, and the sky watcher goes online.
+        with mock.patch.object(Chat, "run", lambda self: None), \
+                mock.patch.object(Chat, "_watch_sky_alerts", lambda self: None):
+            c = Chat(display_manager=Anything())
         self.assertEqual(c.active_profile_name, config.MAIN_MODEL_PROFILE)
         self.assertIsNotNone(c.voice_gate)
         self.assertFalse(c.stop_event.is_set())

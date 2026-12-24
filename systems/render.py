@@ -104,29 +104,45 @@ class FaceRenderer:
         self.COMIC_SANS = pygame.font.SysFont("Comic Sans MS", 30)
         self.SMALL_FONT = ui_font(18)
         self.MEDIUM_FONT = ui_font(26, bold=True)
-        self.BACKGROUND_COLOR = tuple(getattr(config, "FACE_BACKGROUND_COLOR", (163, 230, 202)))
+        # The character the face shows (systems/characters.py, 2026-12-23): BMO's own sprites unless another, whole
+        # character was chosen in the frame editor
+        from systems import characters
+        sprites, face_color, self.CHARACTER = characters.face_sources(Path(config.DATA_ROOT), Path("./sprites"))
+
+        def parts_in(folder):
+            return {name: pygame.transform.scale_by(pygame.image.load(str(Path(folder) / f"{name}.png")), 2)
+                    for name in characters.PART_NAMES}
+
+        try:
+            part = parts_in(sprites)
+        except (pygame.error, OSError):  # a drawing that won't load (cut short, say): BMO's own face, never none
+            noted("render.character_parts")
+            self.CHARACTER = characters.BMO
+            part = parts_in(Path("./sprites"))
+        self.BACKGROUND_COLOR = (tuple(getattr(config, "FACE_BACKGROUND_COLOR", (163, 230, 202)))
+                                 if self.CHARACTER == characters.BMO else tuple(face_color))
 
         # ------------------------------------------------------------------
         # Original animation sprite structure preserved.
         # ------------------------------------------------------------------
         self._BASE_MOUTH_FRAMES = [
-            pygame.transform.scale_by(pygame.image.load("./sprites/BMP.png"), 2),
-            pygame.transform.scale_by(pygame.image.load("./sprites/Mouth_Small.png"), 2),
-            pygame.transform.scale_by(pygame.image.load("./sprites/AE.png"), 2),
-            pygame.transform.scale_by(pygame.image.load("./sprites/CD_GK_NS_TX_YZ.png"), 2),
-            pygame.transform.scale_by(pygame.image.load("./sprites/F.png"), 2),
-            pygame.transform.scale_by(pygame.image.load("./sprites/L.png"), 2),
-            pygame.transform.scale_by(pygame.image.load("./sprites/O.png"), 2),
-            pygame.transform.scale_by(pygame.image.load("./sprites/QW.png"), 2),
-            pygame.transform.scale_by(pygame.image.load("./sprites/R.png"), 2),
-            pygame.transform.scale_by(pygame.image.load("./sprites/TH.png"), 2),
+            part["BMP"],
+            part["Mouth_Small"],
+            part["AE"],
+            part["CD_GK_NS_TX_YZ"],
+            part["F"],
+            part["L"],
+            part["O"],
+            part["QW"],
+            part["R"],
+            part["TH"],
         ]
-        self._BASE_LEFT_EYE_OPEN = pygame.transform.scale_by(pygame.image.load("./sprites/Left_Eye_Open.png"), 2)
-        self._BASE_LEFT_EYE_CLOSED = pygame.transform.scale_by(pygame.image.load("./sprites/Left_Eye_Closed.png"), 2)
-        self._BASE_LEFT_EYE_HALF_CLOSED = pygame.transform.scale_by(pygame.image.load("./sprites/Eye_Half_Open_Left.png"), 2)
-        self._BASE_RIGHT_EYE_OPEN = pygame.transform.scale_by(pygame.image.load("./sprites/Right_Eye_Open.png"), 2)
-        self._BASE_RIGHT_EYE_CLOSED = pygame.transform.scale_by(pygame.image.load("./sprites/Right_Eye_Closed.png"), 2)
-        self._BASE_RIGHT_EYE_HALF_CLOSED = pygame.transform.scale_by(pygame.image.load("./sprites/Eye_Half_Open_Right.png"), 2)
+        self._BASE_LEFT_EYE_OPEN = part["Left_Eye_Open"]
+        self._BASE_LEFT_EYE_CLOSED = part["Left_Eye_Closed"]
+        self._BASE_LEFT_EYE_HALF_CLOSED = part["Eye_Half_Open_Left"]
+        self._BASE_RIGHT_EYE_OPEN = part["Right_Eye_Open"]
+        self._BASE_RIGHT_EYE_CLOSED = part["Right_Eye_Closed"]
+        self._BASE_RIGHT_EYE_HALF_CLOSED = part["Eye_Half_Open_Right"]
         self.MOUTH_FRAMES = list(self._BASE_MOUTH_FRAMES)
         self.LEFT_EYE_OPEN = self._BASE_LEFT_EYE_OPEN
         self.LEFT_EYE_CLOSED = self._BASE_LEFT_EYE_CLOSED

@@ -179,5 +179,50 @@ class TheTools(unittest.TestCase):
         self.assertEqual(face.getpixel((3, 3)), BLUE)
 
 
+
+class PickedParts(unittest.TestCase):
+    """The select tool's pieces and the ellipse (2026-12-23)."""
+
+    def test_ellipse_outline_filled_and_mirrored(self):
+        image = pf.blank((9, 9))
+        pf.ellipse(image, (0, 0), (8, 8), RED)
+        self.assertEqual(image.getpixel((4, 0)), RED)
+        self.assertEqual(image.getpixel((4, 4)), pf.CLEAR)
+        pf.ellipse(image, (2, 2), (6, 6), BLUE, filled=True)
+        self.assertEqual(image.getpixel((4, 4)), BLUE)
+        wide = pf.blank((10, 4))
+        pf.ellipse(wide, (0, 0), (2, 3), RED, filled=True, mirror=True)
+        self.assertEqual(wide.getpixel((8, 2)), RED)
+
+    def test_box_kept_on_the_frame(self):
+        self.assertEqual(pf.box_of((5, 6), (1, 2), (10, 10)), (1, 2, 6, 7))
+        self.assertEqual(pf.box_of((-3, -3), (20, 2), (10, 10)), (0, 0, 10, 3))
+        self.assertIsNone(pf.box_of((12, 12), (15, 15), (10, 10)))
+
+    def test_cut_copy_put_and_move(self):
+        image = pf.blank((6, 6))
+        pf.rectangle(image, (1, 1), (2, 2), RED, filled=True)
+        piece = pf.cut_out(image, pf.box_of((1, 1), (2, 2), image.size), clear=False)
+        self.assertEqual(image.getpixel((1, 1)), RED)                 # a copy leaves it
+        moved = pf.cut_out(image, (1, 1, 3, 3))
+        self.assertEqual(image.getpixel((1, 1)), pf.CLEAR)             # a cut doesn't
+        pf.put(image, moved, (3, 3))
+        self.assertEqual((image.getpixel((3, 3)), image.getpixel((4, 4))), (RED, RED))
+        pf.put(image, piece, (5, 5))                                   # hanging off the edge: what fits
+        self.assertEqual(image.getpixel((5, 5)), RED)
+        base = pf.blank((3, 3))
+        base.putpixel((1, 1), BLUE)
+        pf.put(base, pf.blank((3, 3)), (0, 0))                         # see-through pixels change nothing
+        self.assertEqual(base.getpixel((1, 1)), BLUE)
+
+    def test_canvas_resize_keeps_the_picture(self):
+        image = pf.blank((2, 2))
+        image.putpixel((0, 0), RED)
+        bigger = pf.resize_canvas(image, (6, 4))
+        self.assertEqual(bigger.size, (6, 4))
+        self.assertEqual(bigger.getpixel((2, 1)), RED)
+        self.assertEqual(pf.resize_canvas(image, (4, 4), anchor="top-left").getpixel((0, 0)), RED)
+
+
 if __name__ == "__main__":
     unittest.main()
