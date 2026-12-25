@@ -229,8 +229,12 @@ def parse_sound_command(text: str) -> dict | None:
         return {"kind": "query"}
     if re.match(r"^(?:list|what are)(?:\s+the)?\s+(?:sound|audio)\s+(?:outputs|devices)$|^where is (?:the )?sound (?:going|coming out)$", t):
         return {"kind": "list"}
+    # "Use the headphones" names a kind of output, so it's the sound without saying "for sound" (the Windows test,
+    # 2026-12-24: it went to a brain, and "switch to the headphones" was taken for a brain's name).
+    named = re.match(r"^(?:use|switch to|change to)\s+(?P<target>(?:(?:the|my)\s+)?(?:head ?phones?|headsets?|"
+                     r"ear ?buds|earphones|speakers?|tv|television|sound ?bar))$", t)
     # "back" is common when undoing a switch ("switch sound back to the Scarlett", live 2026-10-18).
-    target = (re.match(r"^(?:use|switch(?: back)? to|change(?: back)? to|go back to)\s+(?P<target>.+?)\s+for\s+"
+    target = named or (re.match(r"^(?:use|switch(?: back)? to|change(?: back)? to|go back to)\s+(?P<target>.+?)\s+for\s+"
                        r"(?:the\s+)?(?:sound|audio)$", t)
               or re.match(r"^(?:switch|change|move|send|play|put)\s+(?:the\s+)?(?:sound|audio)\s+(?:back\s+)?"
                           r"(?:to|through|on|onto|over|out of)\s+(?P<target>.+)$", t)
@@ -239,7 +243,7 @@ def parse_sound_command(text: str) -> dict | None:
     if target:
         # Without "sound"/"audio" ("switch back to the speakers") it is only a sound
         # request if the target names an output; "switch back to coding" is a model switch.
-        explicit = bool(re.search(r"\b(?:sound|audio)\b", t))
+        explicit = bool(re.search(r"\b(?:sound|audio)\b", t)) or target is named
         return {"kind": "output", "target": target.group("target").strip(), "explicit": explicit}
     return None
 

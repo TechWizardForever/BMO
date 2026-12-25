@@ -53,6 +53,12 @@ class Editor(unittest.TestCase):
         self.editor.handle(event(pygame.MOUSEBUTTONUP, button=1, pos=self.at(*end)))
         pygame.key.set_mods(0)
 
+    def test_its_boxes_can_be_clicked_while_it_waits_for_them(self):
+        # The live test (2026-12-24): the save box opened from a click couldn't be clicked; SDL held the mouse for
+        # this window while it waited inside that click. Checked on a test display: with this, the mouse is free.
+        text = (ROOT / "frame_editor.py").read_text(encoding="utf-8")
+        self.assertLess(text.index('os.environ.setdefault("SDL_MOUSE_AUTO_CAPTURE", "0")'), text.index("import pygame"))
+
     def test_a_pencil_stroke_has_no_gaps_and_undoes(self):
         self.stroke((10, 10), (40, 12))
         image = self.frames.images["O"]

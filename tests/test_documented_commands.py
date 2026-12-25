@@ -93,6 +93,11 @@ KNOWN = {'idle|11/8', 'idle|Are you done?', 'idle|Bemo autostart status', 'idle|
          'movie|what was I watching?', 'music|down'}
 
 
+# On Windows BMO doesn't press buttons for you (the owner, 2026-12-23), and a test run there may have no app list
+# (Wine's has no Start menu): these go to his brain there (2026-12-24)
+NOT_ON_WINDOWS = {"idle|close calculator", "idle|press OK in calculator", "idle|what can I press in calculator?"}
+
+
 class DocumentedCommands(unittest.TestCase):
     def test_there_are_enough_to_mean_something(self):
         self.assertGreater(len(wordings()), 600)
@@ -109,6 +114,8 @@ class DocumentedCommands(unittest.TestCase):
                                                                                          command.description)}
         missed = []
         for state, text in wordings():
+            if os.name == "nt" and f"{state}|{text}" in NOT_ON_WINDOWS:
+                continue
             with mock.patch.object(config, "LITE", text.lower() in lite):
                 handler = handled_by(state, text)
             if (handler == "BRAIN" or handler.startswith("CRASH")) and f"{state}|{text}" not in KNOWN:

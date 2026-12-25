@@ -96,6 +96,15 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(Path(wi.SSH_KEYGEN).relative_to(wi.TOOLS), Path("openssh", "ssh-keygen.exe"))
         self.assertIn("--managed-python", self.text)   # never a Python that came with something else
 
+    def test_each_download_named_with_a_bar_not_a_table(self):
+        self.assertIn('\r\necho %~2\r\ncurl.exe -fL -# ', self.text)   # the Windows test (2026-12-24)
+        self.assertEqual(self.text.count("echo Installing BMO..."), 1)
+
+    def test_his_python_is_the_one_he_runs_on_linux_and_leaves_nothing_outside_his_folder(self):
+        # The Windows test (2026-12-24): python3.12.exe in %USERPROFILE%\.local\bin and a registry entry were left
+        self.assertIn("\r\nuv python install 3.12.16 --no-bin --no-registry || goto failed\r\n", self.text)
+        self.assertIn(" --managed-python --python 3.12.16 .venv ", self.text)
+
 
 class SetupTest(unittest.TestCase):
     def setUp(self):
@@ -137,6 +146,39 @@ class SetupTest(unittest.TestCase):
             ws.install_pieces(install=lambda piece, progress=None: done.append(piece.name))
         self.assertEqual(done, ["brain"])
 
+    def test_what_install_windows_cmd_fetched_is_put_in_with_nothing_said_again(self):
+        # The Windows test (2026-12-24): "Getting uv (16 MB)..." for what the .cmd had fetched a minute before
+        done, said, downloads = [], [], self.tmp / "dl"
+        downloads.mkdir()
+        (downloads / "uv.zip").write_bytes(b"x")
+        pieces = {"uv": SimpleNamespace(name="uv", what="uv", unpack="zip", file_name="uv.zip", size=1_000),
+                  "mpv": SimpleNamespace(name="mpv", what="mpv", unpack="7z", file_name="mpv.7z", size=2_000)}
+        with mock.patch.object(wi, "pieces", return_value=pieces), mock.patch.object(wi, "installed", return_value=False), \
+                mock.patch.object(wi, "DOWNLOADS", downloads), \
+                mock.patch.object(ws, "say", side_effect=lambda text="": said.append(text)):
+            ws.install_pieces(install=lambda piece, progress=None: done.append(piece.name))
+        self.assertEqual((done, said), (["uv", "mpv"], ["Getting mpv (2 KB)...", ""]))
+
+    def test_the_same_whisper_for_listening_and_standby_is_made_once(self):
+        # The Windows test (2026-12-24): "Downloading/caching Whisper model: base.en" came twice
+        import contextlib
+        import io
+        import prefetch_runtime_models as prm
+        made = []
+        state = {"tts": f"{prm.config.TTS_BACKEND}:{prm.config.TTS_MODEL}"}
+
+        def prefetched(state, *, state_key, **_):
+            made.append(state_key)
+            state[state_key] = "ready"
+
+        with mock.patch.object(prm, "_load", return_value=state), mock.patch.object(prm, "_save"), \
+                mock.patch.object(prm, "_prefetch_whisper", side_effect=prefetched), \
+                mock.patch.object(prm.config, "STANDBY_WAKE_STT_MODEL", prm.config.STT_MODEL), \
+                mock.patch.object(prm.config, "STANDBY_WAKE_STT_COMPUTE_TYPE", prm.config.STT_COMPUTE_TYPE), \
+                contextlib.redirect_stdout(io.StringIO()):
+            prm.prefetch()
+        self.assertEqual((made, state["whisper_standby"]), (["whisper_main"], "ready"))
+
     def test_the_public_hey_bmo_detector_never_over_one_trained_here(self):
         folder = self.data / "models" / "wakeword"
         folder.mkdir(parents=True)
@@ -168,9 +210,11 @@ class SetupTest(unittest.TestCase):
         run = registry.keys[ws.RUN_KEY]["BMO"][1]
         self.assertTrue(run.endswith('bmo_windows.pyw"') and "--awake" not in run)   # asleep until "Hey BMO"
         listed = registry.keys[ws.UNINSTALL_KEY]
-        self.assertEqual(listed["DisplayName"][1], "BMO")
+        self.assertEqual((listed["DisplayName"][1], listed["Publisher"][1]), ("BMO", "TechWizardForever"))
         self.assertRegex(listed["DisplayVersion"][1], r"^\d+\.\d+\.\d+$")
-        self.assertTrue(listed["UninstallString"][1].endswith('windows_setup.py" uninstall'))
+        uninstall = listed["UninstallString"][1]   # pythonw: no console window comes and goes (2026-12-24)
+        self.assertTrue(uninstall.startswith(f'"{Path(python).with_name("pythonw.exe")}" ') and
+                        uninstall.endswith('windows_setup.py" uninstall --box'), uninstall)
         for link in names:
             (ws.start_menu() / link).touch()
         ws.remove_entries(python, registry)
@@ -178,6 +222,46 @@ class SetupTest(unittest.TestCase):
         self.assertNotIn("BMO", registry.keys[ws.RUN_KEY])
         self.assertNotIn(ws.UNINSTALL_KEY, registry.keys)
         ws.remove_entries(python, registry)   # gone already: fine
+
+    def test_the_movies_and_tv_shows_folders_are_made_and_taken_away_again_while_empty(self):
+        """2026-12-24, on a real Windows PC: a video put straight in Videos wasn't found (only these two are read)."""
+        home, record = self.tmp / "someone", self.tmp / "BMO" / "made-folders.json"
+        record.parent.mkdir()
+        (home / "Videos" / "TV Shows").mkdir(parents=True)   # one there already: theirs, and never taken away
+        self.assertEqual(ws.make_video_folders(home, record), [home / "Videos" / "Movies"])
+        self.assertEqual(ws.make_video_folders(home, record), [])   # a repair makes nothing again
+        ws.remove_video_folders(record)
+        self.assertEqual(sorted(p.name for p in (home / "Videos").iterdir()), ["TV Shows"])
+        ws.make_video_folders(home, record)
+        (home / "Videos" / "Movies" / "A Movie.mkv").write_bytes(b"x")   # put in it since
+        ws.remove_video_folders(record)
+        self.assertTrue((home / "Videos" / "Movies" / "A Movie.mkv").exists())
+        ws.remove_video_folders(self.tmp / "missing.json")   # an install from before this: nothing to take away
+
+    def test_uninstalled_from_windows_list_of_apps_it_says_so_in_a_box(self):
+        shown = []
+        with mock.patch.object(ws, "stop_bmo"), mock.patch.object(ws, "remove_entries"), \
+                mock.patch.object(ws, "remove_video_folders"), mock.patch.object(ws, "remove_later"):
+            self.assertEqual(ws.uninstall(SimpleNamespace(everything=False, box=True), box=shown.append), 0)
+            ws.uninstall(SimpleNamespace(everything=False, box=False), box=shown.append)   # in a console: printed
+        self.assertEqual(len(shown), 1)
+        self.assertRegex(shown[0], r"^BMO is uninstalled\.\n\nHis memories and settings stay in .+ \(delete that "
+                                   r"folder to remove them too\)\.$")
+
+    def test_whispers_model_goes_in_his_folder_unless_a_bmo_before_put_it_in_the_usual_place(self):
+        home = self.tmp / "someone"
+        with mock.patch.object(wi, "DOWNLOADS", self.tmp / "BMO" / "downloads"):
+            ours = wi.DOWNLOADS / "huggingface"
+            self.assertEqual(wi.hugging_face_home(home), ours)
+            (home / ".cache" / "huggingface").mkdir(parents=True)
+            self.assertIsNone(wi.hugging_face_home(home))   # 1.46.0's: used there, so he hears with no internet
+            ours.mkdir(parents=True)
+            self.assertEqual(wi.hugging_face_home(home), ours)
+
+    def test_a_first_install_has_no_psutil_yet_and_nothing_to_stop(self):
+        """2026-12-24, on a real Windows PC: every first install stopped here, psutil not being in yet."""
+        with mock.patch.dict(sys.modules, {"psutil": None}):
+            self.assertEqual(ws.stop_bmo(), 0)
 
     def test_only_bmos_own_programs_are_stopped(self):
         home = str(ws.HOME)

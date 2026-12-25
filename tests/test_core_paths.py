@@ -20,6 +20,7 @@ import speech_recognition as sr  # noqa: E402
 import config  # noqa: E402
 from systems import chat as chat_module  # noqa: E402
 from systems.chat import Chat, State  # noqa: E402
+from windows_skips import full_edition  # noqa: E402
 
 
 def bare():
@@ -227,12 +228,14 @@ class ChangingBrains(unittest.TestCase):
         self.assertIn("Already using", said)
         self.assertEqual(self.done, [])
 
+    @full_edition('switching brains')
     def test_no_means_nothing_is_loaded(self):
         self.answer = False
         self.assertEqual(self.c._switch_profile(self.other), (False, "USER_DECLINED_MODEL_SWITCH"))
         self.assertEqual(self.done, [("asked", self.other)])  # asked first, and nothing loaded after a no
         self.assertEqual(self.c.active_profile_name, config.MAIN_MODEL_PROFILE)
 
+    @full_edition('switching brains')
     def test_yes_loads_it_then_says_so(self):
         ok, said = self.c._switch_profile(self.other)
         self.assertTrue(ok, said)
@@ -243,6 +246,7 @@ class ChangingBrains(unittest.TestCase):
         self.assertIn(("visual off", True), self.done)
         self.assertTrue(any(isinstance(d, tuple) and d[0] == "said" and "loaded and ready" in d[1] for d in self.done))
 
+    @full_edition('switching brains')
     def test_a_brain_that_will_not_load(self):
         self.loaded = False
         ok, said = self.c._switch_profile(self.other)

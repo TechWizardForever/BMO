@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 import config
 from systems.code_blocks import alternative_name, extract_files, name_from_request, safe_relative, wants_files
 from chat_source import chat_class, chat_source, method_source, methods_text  # noqa: E402
+from windows_skips import linux_only  # noqa: E402
 
 F = "`" * 3
 SNAKE = f"Here's the game.\n\nFile: snake.py\n{F}python\nimport pygame\nprint('snake')\n{F}\nRun it with python snake.py."
@@ -162,6 +163,7 @@ class SaveTests(unittest.TestCase):
 
 
 class WriteDestinationTests(unittest.TestCase):
+    @linux_only('Linux paths in what it expects')
     def test_temporary_writes_go_to_the_code_folder(self):
         src = chat_source()
         chat = chat_class(src)
@@ -179,6 +181,7 @@ class WriteDestinationTests(unittest.TestCase):
         for kept in (str(Path.home() / "Desktop/game.py"), "/srv/u/game.py", "/tmp/.hidden"):
             self.assertEqual(dest({"path": kept})["path"], kept)
 
+    @linux_only('Linux paths in what it expects')
     def test_later_actions_follow_the_redirect_and_open_needs_asking(self):
         src = chat_source()
         chat = chat_class(src)

@@ -1,5 +1,6 @@
 """The code review of 2026-12-12: each case it found, as it found it, so it stays fixed."""
 from datetime import date, datetime
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 from systems import file_history, library  # noqa: E402
 from systems.chat import Chat  # noqa: E402
 from systems.projects import ProjectManager  # noqa: E402
+from windows_skips import linux_only  # noqa: E402
 
 
 def manager(root, auto_git=False):
@@ -291,7 +293,7 @@ class ExportToAnotherBmo(unittest.TestCase):
     its talk stayed behind, and a link into another project showed "The linked project is gone")."""
     def test_export_filters_out_a_previous_project_with_the_same_slug_and_date(self):
         from systems.persistence import MemoryStore
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             base = Path(tmp)
             pm = manager(base)
             old = pm.create_project("Test")
@@ -301,6 +303,7 @@ class ExportToAnotherBmo(unittest.TestCase):
             chat = Chat.__new__(Chat)
             chat.project_manager = pm
             chat.memory_store = store = MemoryStore(base / "talk.sqlite3")
+            stack.callback(store.close)   # before its folder goes: Windows can't delete an open file
             session = store.start_session()
             with mock.patch("systems.persistence._utc_now", return_value=new["created_at"]):
                 for project, words in ((old, "previous project"), (new, "new project")):
@@ -316,7 +319,7 @@ class ExportToAnotherBmo(unittest.TestCase):
     def test_notes_only_import_resets_foreign_cursors_before_new_messages(self):
         from systems import compaction
         from systems.persistence import MemoryStore
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             base = Path(tmp)
             usb = base / "usb"
             usb.mkdir()
@@ -336,13 +339,14 @@ class ExportToAnotherBmo(unittest.TestCase):
             chat = Chat.__new__(Chat)
             chat.project_manager = receiver
             chat.memory_store = store = MemoryStore(base / "receiver" / "talk.sqlite3")
+            stack.callback(store.close)   # before its folder goes: Windows can't delete an open file
             store.add_message(session_id=store.start_session(), role="user", content="New question", project_slug=slug,
                               project_id=chat._project_chat_scope(slug)["project_id"], model_profile="normal", model_name="m")
             self.assertEqual([row["content"] for row in chat._project_talk_for_export()], ["New question"])
 
     def test_failed_batch_and_failed_final_rename_retry_without_losing_dates(self):
         from systems.persistence import MemoryStore
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             base = Path(tmp)
             chat = Chat.__new__(Chat)
             chat.project_manager = pm = manager(base)
@@ -352,6 +356,7 @@ class ExportToAnotherBmo(unittest.TestCase):
             source.write_text("\n".join(json.dumps({"role": "user", "content": words, "created_at": when})
                                         for words, when in zip(("first", "second"), dates)))
             chat.memory_store = store = MemoryStore(base / "talk.sqlite3")
+            stack.callback(store.close)   # before its folder goes: Windows can't delete an open file
             chat.session_id = store.start_session()
             chat.active_profile_name = "normal"
             with store._conn:
@@ -421,6 +426,7 @@ class FileHistory(unittest.TestCase):
         for snippet in ("+staged update", "+working update", "[Untracked files]\nnew.txt"):
             self.assertIn(snippet, diff)
 
+    @linux_only('file modes')
     def test_custom_template_retains_executable_mode_after_expansion(self):
         from systems import project_templates
         with tempfile.TemporaryDirectory() as tmp:

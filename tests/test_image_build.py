@@ -13,6 +13,7 @@ IMAGE = ROOT / "tools" / "image"
 sys.path.insert(0, str(IMAGE))
 import firstboot
 import system_update
+from windows_skips import every_test_in, linux_only  # noqa: E402
 
 PASSWD = """root:x:0:0:root:/root:/bin/bash
 syslog:x:104:111::/home/syslog:/usr/sbin/nologin
@@ -258,6 +259,9 @@ class LinuxUpdatesTests(unittest.TestCase):
         failed = __import__("json").loads(status.read_text())
         self.assertEqual((failed["run"], failed["state"], failed["error"]),
                          (6, "failed", "E: Could not get lock /var/lib/dpkg/lock-frontend"))
+
+
+every_test_in(globals(), linux_only('the Linux install image'))
 
 
 if __name__ == "__main__":

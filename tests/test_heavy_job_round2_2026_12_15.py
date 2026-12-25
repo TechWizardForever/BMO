@@ -22,6 +22,7 @@ import config
 from systems.chat import Chat
 from test_heavy_job_2026_12_15 import job_chat, play, project_manager
 from chat_source import chat_source  # noqa: E402
+from windows_skips import every_test_in, full_edition  # noqa: E402
 
 
 def write(pm, relative, text):
@@ -331,6 +332,9 @@ class SmallThings(unittest.TestCase):
         c._project_mode = lambda: False
         schema = next(s["function"] for s in Chat._shared_tool_schemas(c) if s["function"]["name"] == "computer_control")
         self.assertIn("mouse_click", schema["description"])
+
+
+every_test_in(globals(), full_edition("Heavy Coding's project jobs"))
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ from systems.interface import InterfaceSettings
 from systems.persistence import MemoryStore
 from systems.projects import ProjectManager
 from chat_source import chat_source, method_source  # noqa: E402
+from windows_skips import full_edition  # noqa: E402
 
 CODE = "File: cutlist.py\n```python\n" + "".join(f"line_{n} = {n}\n" for n in range(20)) + "```"
 
@@ -195,6 +196,7 @@ def chat():
     return c
 
 
+@full_edition('project mode')
 class InProjectMode(unittest.TestCase):
     def setUp(self):
         # The mechanics, in a chat with the room it had on Ollama (the room now follows the engine's speed: TokenLimit).
@@ -880,6 +882,7 @@ class InProjectMode(unittest.TestCase):
                          "Tidying up the chat...")
 
 
+@full_edition("the full brains' rooms")
 class TokenLimit(unittest.TestCase):
     """How full a project chat is follows how much slower the brain writes (2026-12-10): the owner accepts answers up
     to a third slower than in a fresh project chat, and BMO tidies up there."""
@@ -1014,6 +1017,7 @@ class TokenLimit(unittest.TestCase):
         self.assertLess(c._chat_fullness(), config.COMPACT_AT)
 
 
+@full_edition('project mode')
 class ProjectReplyHistory(unittest.TestCase):
     def setUp(self):
         self.c = chat()

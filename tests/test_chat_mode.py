@@ -18,6 +18,7 @@ from systems import compaction
 from systems.chat import Chat
 from test_compaction import chat
 from chat_source import chat_source  # noqa: E402
+from windows_skips import full_edition  # noqa: E402
 
 
 class ChatMode(unittest.TestCase):
@@ -54,6 +55,7 @@ class ChatMode(unittest.TestCase):
         self.c._record_message("user", "cut list please")
         self.assertEqual([r[0] for r in self.stored()], ["garage-shelf"])  # project mode keeps everything
 
+    @full_edition('chat mode beside project mode')
     def test_full_chat_mode_asks_first(self):
         self.assertFalse(self.c._chat_mode_full())
         self.full()

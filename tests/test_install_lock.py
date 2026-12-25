@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from windows_skips import every_test_in, linux_only  # noqa: E402
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 LOCK = ROOT / "installer" / "requirements.lock"
@@ -145,6 +146,9 @@ class AnyFolderTests(unittest.TestCase):
             done = subprocess.run([sys.executable, "-I", str(copy / "installer" / "precheck.py"), "--offline",
                                    "--json"], env=env, capture_output=True, text=True, timeout=60)
             self.assertIn('"name": "Memory"', done.stdout, done.stderr[-2000:])
+
+
+every_test_in(globals(), linux_only("the Linux install's package lock"))
 
 
 if __name__ == "__main__":

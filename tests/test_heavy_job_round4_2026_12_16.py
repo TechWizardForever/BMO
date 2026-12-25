@@ -19,6 +19,7 @@ import config
 from systems.chat import Chat
 from test_heavy_job_2026_12_15 import job_chat, play, project_manager
 from chat_source import chat_source  # noqa: E402
+from windows_skips import every_test_in, full_edition  # noqa: E402
 
 
 class BmosNotesAreNeverContent(unittest.TestCase):
@@ -314,7 +315,6 @@ class TheEngine(unittest.TestCase):
             engine._log_reading("heavy", {"prompt_eval_count": 8790}, {"prompt_n": 23, "draft_n": 10,
                                                                         "draft_n_accepted": 9})
         self.assertIn("heavy read 23 new of 8790 tokens; MTP kept 9 of 10 guesses", logs.output[0])
-
 
 
 class TheAuditAfterThem(unittest.TestCase):
@@ -790,6 +790,9 @@ class TheSecondVoiceTest(unittest.TestCase):
 
     def test_the_radio_says_what_it_played(self):
         self.assertIn('logger.info("RADIO play {} ({} stations): {}"', chat_source())
+
+every_test_in(globals(), full_edition("Heavy Coding's project jobs"))
+
 
 if __name__ == "__main__":
     unittest.main()

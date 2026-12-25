@@ -225,7 +225,7 @@ class FrameEditor:
         default = Path.home() / "Pictures" / f"{self.frames.folder.name or 'frames'}-strip.png"
         from systems.sprite_studio import editor as me  # tests change _zenity here
         chosen = me._zenity("--file-selection", "--save", "--confirm-overwrite", f"--filename={default}",
-                            "--title=Save the frames side by side")
+                            "--title=Save the frames side by side", "--file-filter=*.png")
         if not chosen:
             self.say("Export needs zenity's save box." if not boxes_available() else "Not exported.")
             return

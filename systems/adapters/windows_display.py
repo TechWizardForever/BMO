@@ -5,9 +5,13 @@ a shrink inside BMO's own window ("app" fit) works as everywhere. The face asks 
 from __future__ import annotations
 
 import ctypes
+import os
+from ctypes import wintypes
 
 ENUM_CURRENT_SETTINGS = -1
 IDENTITY = "1,0,0,0,1,0,0,0,1"
+PER_MONITOR_AWARE_V2 = -4   # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+SPI_GETWORKAREA = 0x0030
 
 
 class DEVMODEW(ctypes.Structure):
@@ -56,3 +60,61 @@ class WindowsDisplayBackend:
 
     def set_transform(self, output: str, width: int, height: int, matrix: str) -> bool:
         return matrix == IDENTITY   # nothing to undo; a desktop-wide shrink isn't possible here
+
+
+# His own apps on a scaled screen (2026-12-24). They asked Windows for nothing, so at 125% or 150% Windows stretched
+# their windows, blurry and bigger: the Frame Editor's 1280 x 800 came out 1944 x 1259, bigger than the screen (the
+# Windows test). In real pixels they're sharp, and sized here for the scale and kept inside the screen.
+
+def _user32(user32=None):
+    if user32 is None and os.name == "nt":
+        user32 = ctypes.windll.user32
+    return user32
+
+
+def ask_for_real_pixels(user32=None) -> bool:
+    """Real pixels for this program's windows, as his face has (app.py, through SDL). For the desktop pet, whose
+    window is Tk's: programs on SDL set SDL_WINDOWS_DPI_AWARENESS before pygame starts. Before any window opens."""
+    user32 = _user32(user32)
+    if user32 is None:
+        return False
+    try:
+        return bool(user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(PER_MONITOR_AWARE_V2)))
+    except AttributeError:   # a Windows before 10's 2017 update: stretched, as before
+        return False
+
+
+def scale(user32=None) -> float:
+    """How much Windows scales the main screen: 1.0 at 100%, 1.5 at 150%; 1.0 off Windows. Once in real pixels."""
+    user32 = _user32(user32)
+    try:
+        dpi = int(user32.GetDpiForSystem()) if user32 is not None else 96
+    except AttributeError:
+        dpi = 96
+    return dpi / 96 if dpi > 0 else 1.0
+
+
+def work_area(user32=None) -> tuple[int, int] | None:
+    """The main screen less the taskbar, (width, height); None off Windows."""
+    user32 = _user32(user32)
+    if user32 is None:
+        return None
+    area = wintypes.RECT()
+    if not user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(area), 0):
+        return None
+    return area.right - area.left, area.bottom - area.top
+
+
+def window_size(size, user32=None) -> tuple[int, int]:
+    """A window made for a screen at 100%, sized for Windows' scale and kept inside the screen; as it is elsewhere."""
+    factor = scale(user32)
+    width, height = round(size[0] * factor), round(size[1] * factor)
+    area = work_area(user32)
+    if area:
+        width, height = min(width, area[0]), min(height, area[1])
+    return width, height
+
+
+def whole_scale(times: int, user32=None) -> int:
+    """Pixel art's scale times Windows' own, a whole number, so each of its pixels stays square and sharp."""
+    return max(1, int(times * scale(user32) + 0.5))

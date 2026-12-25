@@ -19,7 +19,8 @@ SOURCE = chat_source()
 METHODS = {"_handle_one_request", "_game_or_video_open", "_game_running", "_EMERGENCY_CALL", "_command_pieces", "_LEADING_NOISE", "_open_answer_followup", "managed_display_active", "_player", "_watching_command",
            "_music", "_music_playing",
            "_plain_words", "_WATCHING_COMMAND", "_is_good_night", "_REMINDER_LIKE", "_is_sleep_command", "_normalize_command_text",
-           "_normalize_spaces", "_PART_WORDS", "_3D_REQUEST", "_show_parts_menu"}
+           "_normalize_spaces", "_PART_WORDS", "_3D_REQUEST", "_show_parts_menu",
+           "_BE_POLITE", "_PET_NAME", "_PET_SHOW", "_PET_HIDE"}   # the desktop pet's, over a game too (2026-12-24)
 
 
 class Log:

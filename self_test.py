@@ -309,7 +309,7 @@ def main():
             "mechanical_calculator", "electrical_calculator", "thermal_calculator"} <= tool_names
     assert config.ENABLE_ENGINEERING_TOOLS
     assert config.ENABLE_GAME_SUBSYSTEM
-    assert config.GAME_FRONTEND_WIDTH == 640 and config.GAME_FRONTEND_HEIGHT == 480
+    assert config.GAME_FRONTEND_WIDTH is None and config.GAME_FRONTEND_HEIGHT is None  # the screen's own (2026-12-24)
     assert "games" in config.SUPERVISOR_APPS
     assert "emulator" in config.SUPERVISOR_APPS["games"].get("aliases", ())
     assert "gamecube" in config.SUPERVISOR_APPS["games"].get("aliases", ())

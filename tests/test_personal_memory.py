@@ -10,6 +10,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 from systems import personal_memory as pm
 from chat_source import chat_source, method_source  # noqa: E402
+from windows_skips import linux_only  # noqa: E402
 
 
 class ParseTests(unittest.TestCase):
@@ -36,6 +37,7 @@ class NotesTests(unittest.TestCase):
     def setUp(self):
         self.notes = pm.PersonalNotes(Path(tempfile.mkdtemp()) / "memory" / "notes.json")
 
+    @linux_only('file modes')
     def test_add_list_forget(self):
         self.notes.add("my sister's birthday is May 3rd")
         self.notes.add("my favorite color is green")

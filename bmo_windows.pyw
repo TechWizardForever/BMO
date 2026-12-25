@@ -60,8 +60,13 @@ def wait_gone(pid: int, timeout: float = 120.0) -> None:
         pass
 
 
-def before_start(log, updater=None, finish=None, install_missing=None) -> None:
-    from systems import windows_install, windows_update
+def before_start(log, updater=None, finish=None, install_missing=None, left_behind=None) -> None:
+    from systems import windows_install, windows_jobs, windows_update
+    # A face or engine left by a Supervisor that stopped without ending them holds the microphone, gigabytes and
+    # files an update replaces (2026-12-24; his Supervisor ends them with him from 1.46.1 on)
+    ended = (left_behind or windows_jobs.end_left_behind)(windows_install.HOME)
+    if ended:
+        log(f"ended {ended} of his programs that a Supervisor before had left running")
     updater = updater or windows_update.updater_for()
     if windows_update.due(updater):
         (finish or windows_update.finish)(updater, log=log)
@@ -84,6 +89,9 @@ def main(argv=None, popen=subprocess.Popen, sleep=time.sleep, clock=time.monoton
     with open(lock_path, "a+b") as lock:
         while not file_lock.try_lock(lock):   # another start is bringing him up: wait for it, then find him
             sleep(0.5)
+        if awake:   # clicked in the Start menu: Windows lets this come to the front, and this passes it on to his face
+            from systems.adapters import windows_desktop
+            windows_desktop.let_the_next_one_forward()
         try:
             if running.available():
                 if awake:

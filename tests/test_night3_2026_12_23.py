@@ -13,12 +13,14 @@ sys.path.insert(0, str(ROOT))
 
 from systems import host, updates  # noqa: E402
 from systems.updates import Updater  # noqa: E402
+from windows_skips import full_edition, linux_only  # noqa: E402
 
 
 def names(path):
     return [w for line in (ROOT / path).read_text().splitlines() for w in line.split("#")[0].split()]
 
 
+@linux_only("Linux distributions' package tools")
 class LinuxPackageNames(unittest.TestCase):
     def test_no_name_that_newer_releases_dropped(self):
         # One name apt can't find stops install.sh (set -e) and rolls every update back: policykit-1 is gone from
@@ -114,6 +116,7 @@ def in_edition(code, lite=True, extra_env=None):
     return done.stdout.splitlines()
 
 
+@linux_only("Linux distributions' package tools")
 class FedoraAndArch(unittest.TestCase):
     """Roadmap #2 (2026-12-23): BMO's Linux packages by Fedora's, Arch's and openSUSE's names, checked against their
     real lists."""
@@ -265,6 +268,7 @@ class LiteEdition(unittest.TestCase):
         # Windows is Lite only (2026-12-23), whatever's said or written
         self.assertEqual(edition.edition(data, env={"BEMO_EDITION": "full"}, os_name="nt"), "lite")
 
+    @linux_only("Windows lists the brain's file for its engine")
     def test_lite_has_one_small_brain_in_8192_of_room(self):
         out = in_edition(
             "import config as c\n"
@@ -290,6 +294,7 @@ class LiteEdition(unittest.TestCase):
                                  "'request': {'chat_template_kwargs': {'enable_thinking': False}}}")
         # thinking off, its picture reader left out, and 8 GB free to load (the owner: 16 GB for the PC, 8 free is enough)
 
+    @full_edition('its full half')
     def test_lite_tells_its_brain_not_to_think_in_every_request(self):
         # 2026-12-23: through Ollama (a Lite PC without BMO's engine) Bolt thought before every answer, 7 to 31 s
         # before the first word, unless the request said think: false (0.3 to 0.6 s with it)
@@ -320,6 +325,7 @@ class LiteEdition(unittest.TestCase):
         self.assertEqual(lite[1], "{'enable_thinking': False}")  # on BMO's engine, the same switch
         self.assertEqual(full[0], "None none {}")  # the full BMO's requests are as before
 
+    @full_edition('the full BMO')
     def test_the_full_bmo_is_unchanged(self):
         out = in_edition(
             "import config as c\n"
@@ -328,6 +334,7 @@ class LiteEdition(unittest.TestCase):
             lite=False)
         self.assertEqual(out[0], "False qwen3-main:30b True True False True")
 
+    @full_edition('its full half')
     def test_lite_downloads_one_brain_and_needs_16_gb(self):
         out = in_edition(
             "import model_installer as m\n"
@@ -373,6 +380,7 @@ class LiteEdition(unittest.TestCase):
                      "projects are fun"):
             self.assertFalse(Chat._LITE_PROJECT_ASK.match(said), said)
 
+    @linux_only('install.sh')
     def test_install_sh_lite(self):
         text = (ROOT / "install.sh").read_text()
         start = text.index('if [ "${1:-}" = "--lite" ]; then')
@@ -470,7 +478,7 @@ class LiteEdition(unittest.TestCase):
         started = []
 
         class Stopped:
-            returncode = 1
+            returncode, pid = 1, 0   # pid: on Windows the engine hands it to his job object (2026-12-24)
             def poll(self):
                 return 1
 
@@ -514,6 +522,7 @@ class SupervisorLink(unittest.TestCase):
         self.addCleanup(service.stop)
         return service
 
+    @linux_only('file modes')
     def test_both_ways_carry_the_same_requests(self):
         from systems.supervisor import SupervisorClient
         for env in ({"BEMO_SUPERVISOR_LINK": ""}, {"BEMO_SUPERVISOR_LINK": "tcp"}):

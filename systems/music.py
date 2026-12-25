@@ -395,6 +395,7 @@ class MusicPlayer:
         self.queue: list[str] = []
         self.index = 0
         self._proc = None
+        self._stopped = False       # the player suspended: Windows counts suspends, so each is sent once (2026-12-24)
         self.paused = False         # the user's own pause
         self._held_until = 0.0      # paused for "Hey BMO"
         self._stop = threading.Event()
@@ -416,7 +417,7 @@ class MusicPlayer:
                 self._proc.kill()
             except OSError:
                 pass
-        self._proc = None
+        self._proc, self._stopped = None, False
 
     def _play_index(self, offset: float = 0.0):
         self._kill()
@@ -436,8 +437,11 @@ class MusicPlayer:
         if self._proc is not None and self._proc.poll() is None:
             if self._run_from is not None:
                 self._played, self._run_from = self.position(), None
+            if self._stopped:
+                return  # "Hey BMO" then "pause" suspended it twice on Windows, and one resume left it silent
             try:
                 self._signal(self._proc.pid, STOP)
+                self._stopped = True
             except OSError:
                 pass
 
@@ -445,8 +449,11 @@ class MusicPlayer:
         if self._proc is not None and self._proc.poll() is None:
             if self._run_from is None:
                 self._run_from = self._clock()
+            if not self._stopped:
+                return
             try:
                 self._signal(self._proc.pid, GO_ON)
+                self._stopped = False
             except OSError:
                 pass
 

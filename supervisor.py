@@ -696,10 +696,12 @@ class SupervisorService:
         proc = self.apps.get(key)
         if not proc or proc.poll() is not None:
             return {"ok": True, "app": key, "already_stopped": True}
+        started = []
         try:
             if os.name == "posix":
                 os.killpg(proc.pid, signal.SIGTERM)
             else:
+                started = _started_by(proc.pid)  # no process groups there: what it started is ended after it
                 proc.terminate()
             try:
                 proc.wait(timeout=float(config.SUPERVISOR_APP_STOP_TIMEOUT_SECONDS))
@@ -709,6 +711,8 @@ class SupervisorService:
                 else:
                     proc.kill()
                 proc.wait(timeout=2)
+            if started:
+                _end_all(started, timeout=float(config.SUPERVISOR_APP_STOP_TIMEOUT_SECONDS))
         except ProcessLookupError:
             pass
         except Exception as exc:
@@ -795,7 +799,23 @@ class SupervisorService:
 
     def close_game(self) -> dict:
         with self.lock:
-            return self._close_managed_process("game-session")
+            result = self._close_managed_process("game-session")
+            if result.get("already_stopped") and self._end_library_game():
+                return {"ok": True, "app": "game-session", "already_stopped": False}
+            return result
+
+    def _end_library_game(self) -> bool:
+        """A game the game library (ES-DE) started, through game_launcher.py launch-file: it's ended, and the library
+        stays, as a game BMO started himself ends (2026-12-24: he'd have said it was closed while it was on the
+        screen). True when there was one."""
+        frontend = self.apps.get("games")
+        if not frontend or frontend.poll() is not None:
+            return False
+        games = [process for process in _started_by(frontend.pid) if _starts_a_game(process)]
+        if games:
+            _end_all(games, timeout=float(config.SUPERVISOR_APP_STOP_TIMEOUT_SECONDS))
+            LOG.info("Closed the game the game library started")
+        return bool(games)
 
     def _refresh_game_frontend_if_running(self) -> bool:
         with self.lock:
@@ -1129,7 +1149,10 @@ def _launch_bemo_child(command: list[str], *, woke_from_standby: bool = False) -
     else:
         env.pop("BEMO_STANDBY_WAKE", None)
     LOG.info("Starting Bemo child%s: %s", " from standby wake" if woke_from_standby else "", command)
-    return subprocess.Popen(command, cwd=str(Path(__file__).resolve().parent), env=env, **_child_output())
+    child = subprocess.Popen(command, cwd=str(Path(__file__).resolve().parent), env=env, **_child_output())
+    from systems import windows_jobs
+    windows_jobs.end_with_me(child.pid)   # on Windows he ends with this Supervisor, a crash of it too (2026-12-24)
+    return child
 
 
 def _child_output(name: str = os.name) -> dict:
@@ -1182,6 +1205,63 @@ def _watching_something(service: SupervisorService) -> bool:
         # Celluloid, or plain mpv where there's no Celluloid (2026-12-23)
         return subprocess.run(["pgrep", "-x", "celluloid|mpv"], capture_output=True, check=False, timeout=5).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _started_by(pid: int) -> list:
+    """The programs a program of his started, and theirs, while it runs. On Windows they outlive it: "close the
+    emulator" ended game_launcher.py and left ES-DE.exe, which it had started, on the screen (the Windows test,
+    2026-12-24); on Linux closing an app ends its whole process group. Also the game the game library started."""
+    try:
+        import psutil
+        return psutil.Process(pid).children(recursive=True)
+    except Exception:  # already gone, so nothing of it is left to find
+        noted("supervisor._started_by")
+        return []
+
+
+def _starts_a_game(process) -> bool:
+    """game_launcher.py launch-file, which the game library runs to start a game (Dolphin is its child)."""
+    import psutil
+    try:
+        words = process.cmdline()
+    except (psutil.Error, OSError):   # ended meanwhile; or Wine, which can't always say (WinError 87)
+        return False
+    return "launch-file" in words and any(os.path.basename(str(word)) == "game_launcher.py" for word in words)
+
+
+def _end_all(processes, timeout: float, clock=time.monotonic, sleep=time.sleep) -> None:
+    """Ended with anything they started since, and killed if still there after the timeout. One that has ended but
+    isn't reaped yet by its parent (a zombie) counts as gone: waiting for it held "close the game" 5 s (2026-12-24)."""
+    import psutil
+    everyone = {process.pid: process for process in processes}
+    for process in list(everyone.values()):
+        try:
+            everyone.update((child.pid, child) for child in process.children(recursive=True))
+        except psutil.Error:
+            pass
+    for process in everyone.values():
+        try:
+            process.terminate()
+        except psutil.Error:
+            pass
+    left, deadline = list(everyone.values()), clock() + timeout
+    while left and clock() < deadline:
+        left = [process for process in left if _still_running(process)]
+        if left:
+            sleep(0.05)
+    for process in left:
+        try:
+            process.kill()
+        except psutil.Error:
+            pass
+
+
+def _still_running(process) -> bool:
+    import psutil
+    try:
+        return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+    except psutil.Error:
         return False
 
 

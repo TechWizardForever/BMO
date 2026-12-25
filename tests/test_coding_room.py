@@ -12,6 +12,7 @@ import config  # noqa: E402
 from systems.chat import Chat  # noqa: E402
 from systems.projects import ProjectManager  # noqa: E402
 from chat_source import chat_source  # noqa: E402
+from windows_skips import every_test_in, full_edition  # noqa: E402
 
 
 class CodingRoom(unittest.TestCase):
@@ -232,7 +233,6 @@ class CodingRoom(unittest.TestCase):
         self.assertEqual(calls[2]["function"]["arguments"]["content"], "short")  # small ones stay
 
 
-
 class NothingLostAtTheEdges(unittest.TestCase):
     """Follow-up 2026-12-13: answers never cut off, nothing left out, files named oddly still found."""
 
@@ -347,7 +347,6 @@ class DeletesStayUndoable(unittest.TestCase):
         self.assertEqual((ws / "app.py").read_text(), "x = 1\n")
 
 
-
 class OneRuleForOutsidePaths(unittest.TestCase):
     """2026-12-13: a file goes outside the project only where the owner asked; anywhere else it lands in the project,
     keeping its folders when the project has them."""
@@ -425,7 +424,6 @@ class SharedNamesAndBrains(unittest.TestCase):
         self.assertEqual(c._match_profile_name("qwen coder"), "coding")
 
 
-
 class AppCheck(unittest.TestCase):
     """python-gui-smoke (2026-12-13): starts the project's Tkinter apps on a hidden screen and presses each button."""
 
@@ -449,7 +447,6 @@ class AppCheck(unittest.TestCase):
                       if tool["function"]["name"] == "run_project_check")
         kinds = schema["parameters"]["properties"]["kind"]["enum"]
         self.assertTrue({"python-compile", "python-gui-smoke", "python-package", "pytest"} <= set(kinds))
-
 
 
 class VoiceTestFixes(unittest.TestCase):
@@ -493,7 +490,6 @@ class VoiceTestFixes(unittest.TestCase):
         self.assertEqual(put_right("switch to heavy coating"), "switch to heavy coding")
         self.assertEqual(put_right("switched to coating"), "switched to coding")
         self.assertEqual(put_right("the powder coating on the bracket"), "the powder coating on the bracket")
-
 
 
 class BmoTriesNewApps(unittest.TestCase):
@@ -579,6 +575,9 @@ class BmoTriesNewApps(unittest.TestCase):
                 mock.patch.object(self.pm, "_run_gui_smoke_program", fake):
             self.pm.run_project_check("python-gui-smoke", 30)
         self.assertEqual(ran, ["z_new.py", "c_old.py", "b_old.py"])
+
+
+every_test_in(globals(), full_edition("the Coding brain's project room"))
 
 
 if __name__ == "__main__":

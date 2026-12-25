@@ -1368,6 +1368,10 @@ class FaceRenderer:
         count = small_font.render(f"{first} of {total}", True, (90, 160, 148))
         screen.blit(count, count.get_rect(bottomright=(right, top + heading.get_height())))
         body_top, body_bottom = top + heading.get_height() + int(h * 0.03), int(h * 0.80)
+        hint_y = self._above_typing(int(h * 0.94), int(h * 0.01) + small_font.get_height() // 2)
+        if hint_y < int(h * 0.94):   # typing: the names and the hint above the box, the cases smaller
+            body_bottom = min(body_bottom, hint_y - small_font.get_height() // 2 - 2 * row_font.get_linesize()
+                              - int(h * 0.02))
         # Slide towards the chosen one rather than jump.
         target = float(first - 1)
         dt = max(0.0, min(0.1, now - getattr(self, "_carousel_time", now)))
@@ -1422,7 +1426,7 @@ class FaceRenderer:
                 pygame.draw.polygon(screen, (108, 245, 206), [tip, (x, level - arrow), (x, level + arrow)])
         hint = small_font.render("Say next, back, play this one or shuffle, or use a controller" if music
                                  else "Say next, back or play this one, or use a controller", True, (255, 226, 140))
-        screen.blit(hint, hint.get_rect(center=(w // 2, int(h * 0.94))))
+        screen.blit(hint, hint.get_rect(center=(w // 2, hint_y)))
 
     def _render_library(self, lib, now):
         """Numbered tiles, a picture with the name under it (every tile has its name: 2026-10-28), or a plain
@@ -1444,6 +1448,9 @@ class FaceRenderer:
             count = small_font.render(f"{first}-{first + len(tiles) - 1} of {total}", True, (90, 160, 148))
             screen.blit(count, count.get_rect(bottomright=(right, top + title.get_height())))
         body_top, body_bottom = top + title.get_height() + int(h * 0.03), int(h * 0.88)
+        hint_y = self._above_typing(int(h * 0.94) + dy, int(h * 0.01) + small_font.get_height() // 2)
+        if hint_y < int(h * 0.94) + dy:   # typing: the list and its hint above the box
+            body_bottom = min(body_bottom, hint_y - small_font.get_height() // 2 - int(h * 0.02))
         text, dim, number_color = (205, 236, 228), (78, 128, 120), (255, 226, 140)
         if not total:
             empty = {"movies": "No movies yet. They go in the Videos folder.",
@@ -1517,7 +1524,7 @@ class FaceRenderer:
         if total and lib.get("kind") == "projects":
             hint = "Say: open number 2, delete number 2, scroll down, or close"
         surface = small_font.render(hint, True, number_color)
-        screen.blit(surface, surface.get_rect(center=(w // 2 + dx, int(h * 0.94) + dy)))
+        screen.blit(surface, surface.get_rect(center=(w // 2 + dx, hint_y)))
 
     def _render_calibration(self, status):
         """Settings plan S2 (approved): a full-screen calibration pattern in place of
@@ -1757,6 +1764,12 @@ class FaceRenderer:
     def _typing_bottom(self):
         h = self._app._screen.get_height()
         return h - int(h * 0.06)
+
+    def _above_typing(self, y: int, gap: int) -> int:
+        """y, or higher while the typing box is open: a screen's bottom lines stay above it (2026-12-24, the owner's
+        choice: the box had covered "Say: close", and the weather's hour labels). As it was when nobody's typing."""
+        typing = getattr(self, "_typing_frame", None)
+        return y if not typing else min(y, typing["rect"].top - gap)
 
     def _typing_layout(self, span=None):
         """Where the open typing box goes and which of its lines show; None when it's hidden. `span`: its left and

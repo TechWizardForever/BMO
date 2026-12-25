@@ -256,7 +256,7 @@ VOICE_COMMANDS: tuple[VoiceCommand, ...] = (
     VoiceCommand("Movies and shows", "Hey Bemo, how many movies do I have?", "Counted from your files. \"How many shows do I have?\" and \"how many songs do I have?\" work too."),
     VoiceCommand("Movies and shows", "Hey Bemo, play the last episode of <show>", "The newest episode you have of that show."),
 
-    VoiceCommand("Games", "Hey Bemo, show my games", "A carousel, one game large in the middle. \"Next\" or \"back\" moves, \"play this one\" starts it and \"close my games\" closes it, without Hey BMO. A controller works too: A plays, B closes. \"My games\", \"game library\" and \"let's play a game\" open it too."),
+    VoiceCommand("Games", "Hey Bemo, show my games", "Opens the game library (ES-DE), a full-screen menu you pick a game from with a controller; \"close games\" closes it. \"My games\", \"game library\" and \"let's play a game\" open it too. Without ES-DE, a carousel on his face."),
     VoiceCommand("Games", "Hey Bemo, play <game>", "Starts the game; \"let's play\", \"fire up\" and \"start\" work too. Controllers that are plugged in are players 1 to 4; with none, the keyboard is player 1."),
     VoiceCommand("Games", "Hey Bemo, close the game", "Closes the game. While a game is on, a plain \"close\" or \"quit\" does too, and \"what game is this?\" says which one is on."),
     VoiceCommand("Games", "Hey Bemo, boot games", "Opens the full game menu (ES-DE), which works with a controller."),

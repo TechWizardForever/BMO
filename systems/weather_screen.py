@@ -179,6 +179,8 @@ def _frame(renderer, heading, note, hint, now, fonts):
     renderer._green_grid(now, speed=0.25)
     dx, dy = int(math.sin(now / 37.0) * 3), int(math.cos(now / 53.0) * 2)
     area = pygame.Rect(int(w * MARGIN) + dx, int(h * MARGIN) + dy, int(w * (1 - 2 * MARGIN)), int(h * (1 - 2 * MARGIN)))
+    if hasattr(renderer, "_above_typing"):   # typing: the whole screen above the box (2026-12-24)
+        area.height = max(int(h * 0.3), renderer._above_typing(area.bottom, int(h * 0.01)) - area.top)
     # The title wins: the note on the right gets what the title leaves, or goes when that's too little.
     spare = area.width - title_font.size(heading)[0] - area.width // 40
     words = str(note or "").split()

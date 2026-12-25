@@ -6,7 +6,9 @@ States: "idle", "movie" (a video playing), "music", "radio", "library:<kind>" (a
 Not a test file itself: tests/test_command_routing.py uses it.
 """
 import contextlib
+import dataclasses
 import io
+import itertools
 import os
 import sys
 import tempfile
@@ -158,6 +160,46 @@ def _defaults():
 DEFAULTS = _defaults()
 
 
+class FakeSound:
+    """The PC's sound settings, made up (2026-12-24): on Windows the probe turned the real volume down and muted it, as
+    Windows' Core Audio is no program that blocking programs could stop."""
+
+    def __init__(self):
+        from systems.sound import Output
+        self._out = Output("speakers", "Speakers", 40, False, True)
+
+    @staticmethod
+    def available():
+        return True
+
+    def outputs(self):
+        return [self._out]
+
+    def inputs(self):
+        return []
+
+    def current(self):
+        return self._out
+
+    def set_volume(self, percent):
+        self._out = dataclasses.replace(self._out, volume=max(0, min(150, int(percent))))
+        return self._out
+
+    def set_mute(self, muted):
+        self._out = dataclasses.replace(self._out, muted=bool(muted))
+        return self._out
+
+    def use_output(self, output):
+        return self._out
+
+    def use_input(self, name):
+        pass
+
+
+_FOLDER = tempfile.TemporaryDirectory(prefix="bmo-router-")   # one for every route, gone when the tests end
+_ROUTES = itertools.count()
+
+
 def make(state="idle"):
     c = ProbeChat.__new__(ProbeChat)
     for key, value in DEFAULTS.items():
@@ -183,7 +225,8 @@ def make(state="idle"):
     c._music = lambda op, **p: dict(status)
     c._music_playing = lambda: on
     c._player = lambda: FakePlayer(state == "movie")
-    c.interface_settings = chat_module.InterfaceSettings(os.path.join(tempfile.mkdtemp(), "interface.json"))
+    c._sound = FakeSound()
+    c.interface_settings = chat_module.InterfaceSettings(os.path.join(_FOLDER.name, f"interface-{next(_ROUTES)}.json"))
     if state.startswith("library:"):
         from systems import library
         view = library.LibraryView()
@@ -197,8 +240,10 @@ def make(state="idle"):
     return c
 
 
-def route(sentence, state="idle"):
+def route(sentence, state="idle", supervisor=None):
     c = make(state)
+    if supervisor is not None:
+        c.supervisor = supervisor
     with contextlib.redirect_stdout(io.StringIO()), mock.patch("systems.radio.search", return_value=[
             {"name": "Jazz One", "url": "http://x", "about": "jazz"}]), \
             mock.patch("urllib.request.urlopen", side_effect=OSError("no network in the probe")), \

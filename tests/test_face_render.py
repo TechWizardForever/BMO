@@ -27,6 +27,7 @@ from systems.chat import Chat, State
 from systems import render
 from systems.render import FaceRenderer
 from chat_source import chat_source  # noqa: E402
+from windows_skips import full_edition, linux_only  # noqa: E402
 
 
 class FaceRenderTests(unittest.TestCase):
@@ -105,6 +106,7 @@ class FaceRenderTests(unittest.TestCase):
         chat._handle_request_safely("play music")
         chat._handle_one_request.assert_called_once_with("play music")
 
+    @full_edition("the saver on his only screen: BMO Lite's is for a second one")
     def test_saver_moves_and_loader_draws(self):
         app = smoke.FakeApp()
         renderer = FaceRenderer(app)
@@ -122,6 +124,7 @@ class FaceRenderTests(unittest.TestCase):
         loader = self.frame(renderer, app)
         self.assertNotEqual(loader, face)
 
+    @linux_only('Windows screensavers through Wine')
     def test_a_running_windows_saver_is_not_closed_by_its_own_full_screen_window(self):
         # Live 2026-10-23: the guard was asked again while the Wine saver ran, saw the saver itself
         # full screen and closed it within 5 s.

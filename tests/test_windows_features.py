@@ -2,6 +2,7 @@
 output, the same calls as pactl's on Linux, here on a made-up Core Audio; reading Windows' real one was tried under
 Wine), opening apps by name from Windows' own Start menu list, USB drives by drive letter, and the frame editor's
 save and open boxes as Windows' own."""
+import ctypes
 import os
 import sys
 import tempfile
@@ -347,15 +348,29 @@ class GameLibraryOnWindowsTest(unittest.TestCase):
             self.assertNotIn("game_launcher.sh", systems)
         self.assertTrue(any(p.name == "esde" and p.place.name == "es-de" for p in windows_install.pieces().values()))
 
-    def test_linux_keeps_its_script_and_the_crt_size(self):
+    def test_linux_keeps_its_script_and_a_size_given_it(self):
         from systems import games
         with tempfile.TemporaryDirectory() as tmp:
             library = games.GameLibrary(Path(tmp, "games"), ROOT)
             library.windows = False
             library.esde_appimage.parent.mkdir(parents=True, exist_ok=True)
             library.esde_appimage.touch()
-            self.assertIn("--resolution", library.frontend_command(640, 480))
+            self.assertEqual(library.frontend_command(640, 480)[-5:], ["--resolution", "640", "480",
+                                                                       "--fullscreen-padding", "1"])
             self.assertEqual(library._launcher_text(), str(ROOT / "game_launcher.sh"))
+
+    def test_the_whole_screen_at_its_own_size_unless_told(self):
+        # The live test (2026-12-24): always 640x480, made for the CRT, was a small box on a 1920x1080 screen
+        import config
+        from systems import games
+        self.assertEqual((config.GAME_FRONTEND_WIDTH, config.GAME_FRONTEND_HEIGHT), (None, None))
+        with tempfile.TemporaryDirectory() as tmp:
+            library = games.GameLibrary(Path(tmp, "games"), ROOT)
+            library.windows = False
+            library.esde_appimage.parent.mkdir(parents=True, exist_ok=True)
+            library.esde_appimage.touch()
+            self.assertEqual(library.frontend_command(), [str(library.esde_appimage), "--home", str(library.esde_home),
+                                                          "--no-splash"])
 
 
 class FirstBootOnWindowsTest(unittest.TestCase):
@@ -425,6 +440,313 @@ class FirstBootOnWindowsTest(unittest.TestCase):
             (used / "memory" / "conversation.sqlite3").write_bytes(b"talk")
             self.assertFalse(ws.open_first_boot(used))   # a BMO already in use is never asked again
 
+
+class OwnAppsOnWindowsTest(unittest.TestCase):
+    """2026-12-24, on a real Windows PC: a venv's pythonw.exe starts the real Python with the same command line, so each
+    of BMO's apps took its own launcher for another copy and quit; and the pet, quitting at once, was started again
+    every second or two."""
+
+    def test_the_launcher_that_started_an_app_isnt_another_copy(self):
+        from systems import own_apps
+        script = str(ROOT / own_apps.PET.script)
+        launcher = SimpleNamespace(pid=100, info={"cmdline": ["pythonw.exe", script]}, cwd=lambda: str(ROOT),
+                                   environ=lambda: {})
+        real = SimpleNamespace(pid=200, info={"cmdline": ["pythonw.exe", script]}, cwd=lambda: str(ROOT),
+                               environ=lambda: {})
+        self.assertEqual(own_apps.running(own_apps.PET, ROOT, processes=[launcher, real], exclude={100, 200}), [])
+        self.assertEqual(own_apps.running(own_apps.PET, ROOT, processes=[launcher, real], exclude=200), [launcher])
+        me = SimpleNamespace(pid=200, parents=lambda: [SimpleNamespace(pid=100), SimpleNamespace(pid=4)])
+        with unittest.mock.patch("psutil.Process", return_value=me), \
+                unittest.mock.patch.object(own_apps, "running", return_value=[]) as looked:
+            self.assertTrue(own_apps.one_copy(own_apps.PET))
+        self.assertEqual(looked.call_args.kwargs["exclude"], {200, 100, 4})
+
+    def test_a_pet_that_quits_at_once_waits_before_another_try(self):
+        import subprocess
+        from systems import own_apps
+        now = [1000.0]
+        started = []
+
+        def start():
+            started.append(now[0])
+            return subprocess.Popen([sys.executable, "-c", "pass"])
+
+        keeper = own_apps.PetKeeper(Path(tempfile.mkdtemp()), starter=start, stopper=lambda: 0,
+                                    checker=lambda: False, clock=lambda: now[0])
+        keeper._started()
+        keeper._started()   # at once again: waits
+        self.assertEqual(len(started), 1)
+        now[0] += 31
+        keeper._started()
+        self.assertEqual(len(started), 2)
+        now[0] += 31   # its wait doubled to 60 s
+        keeper._started()
+        self.assertEqual(len(started), 2)
+
+
+
+class ClosingTheGameLibraryTest(unittest.TestCase):
+    """The Windows test (2026-12-24): "close the emulator" said "Closed games." and left ES-DE on the screen, and
+    "close the game library", "close games" and "close ES-DE" didn't close it at all."""
+
+    def test_what_an_app_started_is_ended_with_it(self):
+        # On Windows the launcher is ended, and ES-DE, which it had started, ran on: no process groups there
+        import subprocess
+        import time
+        import psutil
+        import supervisor
+        launcher = subprocess.Popen([sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen("
+                                     "[sys.executable, '-c', 'import time; time.sleep(60)']); time.sleep(60)"])
+        self.addCleanup(lambda: [p.kill() for p in (launcher,) if p.poll() is None])
+        started = []
+        for _ in range(100):
+            started = psutil.Process(launcher.pid).children()
+            if started:
+                break
+            time.sleep(0.05)
+        self.assertTrue(started)
+        self.addCleanup(lambda: [p.kill() for p in started if p.is_running()])
+        service = supervisor.SupervisorService.__new__(supervisor.SupervisorService)
+        service.apps, service._app_log_handles, service.last_error = {"games": launcher}, {}, ""
+        service._cleanup_dead_apps = service._save_state = lambda: None
+        with unittest.mock.patch.object(supervisor.os, "name", "nt"):
+            self.assertTrue(service._close_managed_process("games")["ok"])
+        self.assertIsNotNone(launcher.poll())
+        _gone, left = psutil.wait_procs(started, timeout=5)
+        self.assertEqual(left, [])
+
+    def test_close_the_game_ends_the_one_it_started_and_the_library_stays(self):
+        # Started from the library, a game isn't one BMO started himself: "close the game" would have said it was
+        # closed, with it on the screen (2026-12-24)
+        import subprocess
+        import threading
+        import time
+        import psutil
+        import supervisor
+        folder = Path(tempfile.mkdtemp())
+        (folder / "game_launcher.py").write_text("import subprocess, sys, time\n"
+                                                 "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                                                 "time.sleep(60)\n")
+        library = subprocess.Popen([sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen([sys.executable"
+                                    ", sys.argv[1], 'launch-file', '--system', 'gamecube', '--rom', 'x.iso']).wait(); "
+                                    "time.sleep(60)", str(folder / "game_launcher.py")])   # waits, as ES-DE does
+        self.addCleanup(lambda: [p.kill() for p in psutil.Process(os.getpid()).children(recursive=True)
+                                 if p.is_running()])
+        started = []
+        for _ in range(200):   # the launcher and its "Dolphin" (not other helpers: Wine adds a console one)
+            launchers = [p for p in psutil.Process(library.pid).children(recursive=True) if supervisor._starts_a_game(p)]
+            if launchers and launchers[0].children():
+                started = [launchers[0], *launchers[0].children(recursive=True)]
+                break
+            time.sleep(0.05)
+        self.assertEqual(len(started), 2)
+        service = supervisor.SupervisorService.__new__(supervisor.SupervisorService)
+        service.apps, service._app_log_handles, service.last_error = {"games": library}, {}, ""
+        service._cleanup_dead_apps = service._save_state = lambda: None
+        service.lock = threading.RLock()
+        self.assertEqual(service.close_game(), {"ok": True, "app": "game-session", "already_stopped": False})
+        _gone, left = psutil.wait_procs(started, timeout=5)
+        self.assertEqual(left, [])
+        self.assertIsNone(library.poll())   # the library itself stays
+        self.assertTrue(service.close_game()["already_stopped"])   # nothing left to close: it says so, as before
+
+    def test_ending_it_doesnt_wait_for_a_parent_to_reap_it(self):
+        # The live test (2026-12-24): "close the game" took the whole 5 s timeout. The ended launcher lay waiting
+        # for its parent to reap it, and a process in that state still counts as running.
+        import subprocess
+        import time
+        import psutil
+        import supervisor
+        parent = subprocess.Popen([sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen([sys.executable,"
+                                   " '-c', 'import time; time.sleep(60)']); time.sleep(60)"])   # never reaps it
+        self.addCleanup(lambda: [p.kill() for p in psutil.Process(os.getpid()).children(recursive=True)
+                                 if p.is_running()])
+        child = []
+        for _ in range(200):
+            child = psutil.Process(parent.pid).children()
+            if child:
+                break
+            time.sleep(0.05)
+        started = time.monotonic()
+        supervisor._end_all(child, timeout=5.0)
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertFalse(supervisor._still_running(child[0]))
+        self.assertIsNone(parent.poll())
+
+    def test_its_names_close_it_said_any_way(self):
+        import command_router
+
+        class LibraryOpen(command_router.SupervisorStub):
+            def __init__(self):
+                self.closed = []
+
+            def status(self):
+                return {"ok": True, "apps": {"games": 41}}
+
+            def close_game(self):
+                return {"ok": True, "app": "game-session", "already_stopped": True}
+
+            def close_app(self, name):
+                self.closed.append(name)
+                return {"ok": True, "app": name, "already_stopped": False}
+
+        for said in ("close the game library", "Close the game library.", "close games", "Close games.",
+                     "quit my games", "close ES-DE", "Close ES-DE.", "close ESDE", "close emulation station",
+                     "close the emulator", "Close the emulator.", "close the games library"):
+            stub = LibraryOpen()
+            where, reply = command_router.route(said, supervisor=stub)
+            self.assertEqual((reply, stub.closed), ("Closed games.", ["games"]), said)
+        self.assertEqual(command_router.route("close the game library")[1], "That's already closed.")  # not open
+        self.assertEqual(command_router.route("Launch games.")[1], "Launching games.")
+        self.assertEqual(command_router.route("Open the game library.")[1], "Launching games.")
+        chat = command_router.make()
+        self.assertTrue(chat._watching_command("close ES-DE"))  # over the game library itself, too
+
+
+
+class MediaFoldersOnWindowsTest(unittest.TestCase):
+    def test_a_drive_letter_keeps_its_colon(self):
+        # The Windows test (2026-12-24): split at ":", his Videos folder became "C" and "\\Users\\...\\Videos"
+        import config
+        with unittest.mock.patch.object(config.os, "pathsep", ";"), \
+                unittest.mock.patch.dict(os.environ, {"BEMO_MEDIA_DIRS": r"C:\Users\someone\Videos;D:\Films;"}):
+            self.assertEqual([str(p) for p in config._folders("BEMO_MEDIA_DIRS", Path("unused"))],
+                             [r"C:\Users\someone\Videos", r"D:\Films"])
+
+
+class FakeUser32:
+    """Windows' window calls, written down; a screen at `dpi` with a taskbar 40 pixels high."""
+
+    def __init__(self, dpi=96, width=1920, height=1080):
+        self.calls, self.dpi, self.size = [], dpi, (width, height)
+
+    def AllowSetForegroundWindow(self, who):
+        self.calls.append(("allow", who))
+        return 1
+
+    def SetWindowPos(self, hwnd, after, x, y, cx, cy, flags):
+        self.calls.append(("place", hwnd, after, flags))
+        return 1
+
+    def SetForegroundWindow(self, hwnd):
+        self.calls.append(("front", hwnd))
+        return 0   # Windows wouldn't: it stays above the others anyway
+
+    def SetProcessDpiAwarenessContext(self, context):
+        self.calls.append(("real pixels", context.value))
+        return 1
+
+    def GetDpiForSystem(self):
+        return self.dpi
+
+    def SystemParametersInfoW(self, what, _number, area, _flags):
+        area._obj.right, area._obj.bottom = self.size[0], self.size[1] - 40
+        return 1
+
+
+class ToTheFrontOnWindowsTest(unittest.TestCase):
+    """The Windows test (2026-12-24): "open calculator" opened behind his face, and his face came up behind the
+    window in use: Windows lets a window come to the front only when the program in front allows it."""
+
+    def test_what_he_opens_may_come_forward(self):
+        from systems.adapters import windows_desktop as wd
+        user32 = FakeUser32()
+        self.assertTrue(wd.let_the_next_one_forward(user32))
+        self.assertEqual(user32.calls, [("allow", 0xFFFFFFFF)])
+
+    def test_his_face_goes_above_the_others_when_it_opens(self):
+        from systems.adapters import windows_desktop as wd
+        user32 = FakeUser32()
+        self.assertTrue(wd.to_the_front(0x1234, user32))
+        flags = wd.SWP_NOSIZE | wd.SWP_NOMOVE | wd.SWP_SHOWWINDOW
+        self.assertEqual(user32.calls, [("place", 0x1234, -1, flags), ("place", 0x1234, -2, flags), ("front", 0x1234)])
+
+    def test_nothing_off_windows(self):
+        from systems.adapters import windows_desktop as wd
+        with unittest.mock.patch.object(wd.os, "name", "posix"):
+            self.assertFalse(wd.let_the_next_one_forward())
+            self.assertFalse(wd.to_the_front(0x1234))
+
+    def test_his_face_lets_what_it_opens_or_switches_to_come_forward(self):
+        import command_router
+        chat = command_router.make()
+        with unittest.mock.patch("systems.adapters.windows_desktop.let_the_next_one_forward") as allowed:
+            for action in ("launch", "open", "window_focus", "window_close", "gui_windows"):
+                chat._app_action(action, {})
+        self.assertEqual(allowed.call_count, 3)
+
+    def test_his_face_window_when_it_opens(self):
+        import app
+        with unittest.mock.patch.object(app.os, "name", "nt"), \
+                unittest.mock.patch("systems.adapters.windows_desktop.to_the_front", return_value=True) as raised:
+            self.assertTrue(app.App._to_the_front_on_windows(info=lambda: {"window": 0x1234}))
+            self.assertFalse(app.App._to_the_front_on_windows(info=lambda: {}))   # SDL didn't say: it opens as it was
+        raised.assert_called_once_with(0x1234)
+
+
+class ScaledScreenOnWindowsTest(unittest.TestCase):
+    """The Windows test (2026-12-24): at 125% or 150% his own apps came out stretched and blurry, the Frame Editor
+    bigger than the screen, and his face 1536 x 864 in a corner after the scale changed while he ran."""
+
+    def test_his_apps_ask_for_real_pixels_before_pygame_or_tk_starts(self):
+        for script in ("frame_editor.py", "drawing_chat_app.py"):
+            text = (ROOT / script).read_text(encoding="utf-8")
+            self.assertLess(text.index('"SDL_WINDOWS_DPI_AWARENESS", "permonitorv2"'), text.index("import pygame"),
+                            script)
+        from systems.adapters import windows_display as wd
+        user32 = FakeUser32()
+        self.assertTrue(wd.ask_for_real_pixels(user32))
+        self.assertEqual(user32.calls, [("real pixels", ctypes.c_void_p(-4).value)])
+
+    def test_sized_for_the_scale_and_kept_inside_the_screen(self):
+        from systems.adapters import windows_display as wd
+        self.assertEqual(wd.window_size((1280, 800), FakeUser32(96)), (1280, 800))
+        self.assertEqual(wd.window_size((1280, 800), FakeUser32(120)), (1600, 1000))
+        self.assertEqual(wd.window_size((1280, 800), FakeUser32(144)), (1920, 1040))   # not under the taskbar
+        self.assertEqual([wd.whole_scale(3, FakeUser32(dpi)) for dpi in (96, 120, 144, 192)], [3, 4, 5, 6])
+        with unittest.mock.patch.object(wd.os, "name", "posix"):
+            self.assertEqual((wd.scale(), wd.work_area(), wd.window_size((1280, 800)), wd.whole_scale(3)),
+                             (1.0, None, (1280, 800), 3))
+
+    def test_the_drawing_chats_canvas_as_big_as_fits(self):
+        import drawing_chat_app as app
+        from systems.adapters import windows_display as wd
+        for dpi, expected in ((96, 3), (144, 4)):   # at 150%, 5 would be 1532 x 1064: under the taskbar
+            with unittest.mock.patch.object(app.pygame.display, "get_desktop_sizes", return_value=[(1920, 1080)]), \
+                    unittest.mock.patch.object(wd, "_user32", return_value=FakeUser32(dpi)):
+                self.assertEqual(app.pick_scale(), expected, dpi)
+
+    def test_the_pet_at_a_whole_number_scale(self):
+        import desktop_pet
+        from systems.adapters import windows_display as wd
+        made = []
+        user32 = FakeUser32(144)
+        with unittest.mock.patch.object(wd, "_user32", return_value=user32), \
+                unittest.mock.patch.object(desktop_pet, "PetWindow",
+                                           lambda folder, scale, place: made.append(scale) or SimpleNamespace(
+                                               run=lambda: None)):
+            desktop_pet.main(["--frames", str(ROOT / "sprites" / "pet")])
+        self.assertEqual(made, [5])
+        self.assertEqual(user32.calls[0][0], "real pixels")
+
+    def test_his_face_is_made_again_when_the_scale_or_the_screen_changes(self):
+        import app
+        face = app.App.__new__(app.App)
+        face._display, face._screen_checked_at, face.fullscreen = object(), 0.0, False
+        live = {"now": (1920, 1080)}
+        face.display_manager = SimpleNamespace(current_state=lambda: SimpleNamespace(width=1920, height=1080),
+                                               live_mode=lambda: live["now"], apply_startup=unittest.mock.Mock())
+        face._apply_display_state = unittest.mock.Mock()
+        with unittest.mock.patch.object(app.os, "name", "nt"):
+            self.assertFalse(face._check_the_screen_on_windows(now=10.0, window_size=lambda: (1920, 1080)))
+            self.assertFalse(face._check_the_screen_on_windows(now=11.0, window_size=lambda: (1536, 864)))  # soon
+            self.assertTrue(face._check_the_screen_on_windows(now=12.5, window_size=lambda: (1536, 864)))
+            face._apply_display_state.assert_called_once_with(force=True)
+            live["now"] = (1280, 720)   # a new resolution in Windows' Settings
+            self.assertTrue(face._check_the_screen_on_windows(now=15.0, window_size=lambda: (1920, 1080)))
+            face.display_manager.apply_startup.assert_called_once_with()
+        with unittest.mock.patch.object(app.os, "name", "posix"):   # Linux: the Supervisor's screen watcher
+            self.assertFalse(face._check_the_screen_on_windows(now=99.0, window_size=lambda: (1, 1)))
 
 if __name__ == "__main__":
     unittest.main()

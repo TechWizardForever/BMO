@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT))
 import config
 from systems.projects import ProjectManager
 from chat_source import chat_source  # noqa: E402
+from windows_skips import full_edition  # noqa: E402
 
 
 def branch(chat, start_marker):
@@ -96,7 +97,6 @@ class CreateProjectTests(unittest.TestCase):
         self.assertEqual(self.spoken[-1], "For Garden, I remember: the cup is a planter for basil; print it in green PLA.")
 
 
-
 class OpenProjectTests(unittest.TestCase):
     """project test, 2026-10-23: the project closed itself, and Coding's notes landed in ~/BMO-code."""
     def setUp(self):
@@ -138,6 +138,7 @@ class OpenProjectTests(unittest.TestCase):
         self.chat._execute_tool("replace_project_text", {"path": "parts.txt", "old_text": "", "new_text": "cup"})
         self.assertEqual((self.workspace / "parts.txt").read_text(), "cup")
 
+    @full_edition('project mode')
     def test_a_place_the_owner_named_is_left_alone(self):
         # One rule since 2026-12-13: outside the project only where the owner's request names the place.
         self.chat._agent_request = "Save my garden notes to Documents."
@@ -151,7 +152,6 @@ class OpenProjectTests(unittest.TestCase):
         from systems.chat import Chat
         made = {"stl_path": str(self.workspace / "models" / "cup.stl"), "size_mm": [60, 60, 50], "through_holes": 0}
         self.assertIn("in the garden project's models folder", Chat._part_saved_line(json.dumps(made)))
-
 
 
 class MainReadsProjectTests(unittest.TestCase):

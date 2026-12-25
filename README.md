@@ -31,7 +31,7 @@ He can also:
 - play internet radio ("play jazz radio", "put on NPR", "next station", "save this station"), with a little pixel
   radio on his screen and music notes popping out of it
 - show your movies on his screen ("show my movies"), so you can scroll through them and say "play number 3", or
-  your games as a carousel ("show my games") that you can flip through by voice or with a controller
+  your games in the game library ("show my games"), a full-screen menu you pick from with a controller
 - sort the games, movies and music in your Downloads folder or on a USB stick into the right places ("sort my
   downloads", "sort my USB"), after you say yes, and eject the stick when you're done ("eject the USB")
 - find the fastest settings for your computer ("run the speed test")
@@ -106,12 +106,14 @@ A ready-made USB installer is on the way.
 
 BMO Lite also runs on Windows 10 and 11 (64-bit), on the CPU, for a PC with 16 GB of RAM and about 12 GB of free
 space. Download [install-windows.cmd](https://github.com/TechWizardForever/BMO/raw/main/install-windows.cmd) and
-double-click it. If Windows says it protected your PC, click "More info", then "Run anyway". It installs BMO for you
-only, in your AppData folder, with no administrator password, puts him and his apps in the Start menu, and starts him
-when you sign in. If it gets interrupted, run it again and it carries on. To uninstall him, use Settings > Apps.
+double-click it. If Windows says it protected your PC, click "More info", then "Run anyway". If it asks "Do you want
+to run this file?", click "Run". It installs BMO for you only, in your AppData folder, with no administrator
+password, puts him and his apps in the Start menu, and starts him when you sign in. If it gets interrupted, run it
+again and it carries on. To uninstall him, use Settings > Apps.
 
-How sure I am: a guess. Every step was tried with Windows' own Python, but inside Wine on Linux, not on a real
-Windows PC yet. On Windows he doesn't click or type for you, and he doesn't change the screen's resolution.
+How sure I am: fairly sure, for typing to him. He was installed and tried on one real Windows 10 PC; talking to him
+there, and Windows 11, haven't been tried yet. On Windows he doesn't click or type for you, and he doesn't change the
+screen's resolution.
 
 ## Things to try first
 

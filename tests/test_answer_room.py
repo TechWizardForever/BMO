@@ -17,6 +17,7 @@ import config
 from systems.chat import Chat
 from test_compaction import chat
 from chat_source import chat_source  # noqa: E402
+from windows_skips import full_edition  # noqa: E402
 
 
 class AnswerRoom(unittest.TestCase):
@@ -32,6 +33,7 @@ class AnswerRoom(unittest.TestCase):
         self.assertNotEqual(budget("how much longer will it take")[1], "detailed")
         self.assertEqual(budget("what time is it")[1], "default")
 
+    @full_edition("project mode's room")
     def test_the_brains_get_their_whole_room(self):
         c = chat()
         room = int(config.MODEL_PROFILES[config.MAIN_MODEL_PROFILE]["num_predict"])

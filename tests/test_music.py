@@ -106,6 +106,35 @@ class ThePlayer(unittest.TestCase):
         p.tick()
         self.assertEqual(signals[-1][1], music.STOP)
 
+    def test_one_resume_brings_it_back_where_suspends_are_counted(self):
+        # Windows counts suspends: "Hey BMO" (held) then "pause" suspended the player twice, and "resume" left it
+        # silent (the Windows test, 2026-12-24). Now it's suspended and resumed only when that changes.
+        count = {}
+
+        def counted(pid, what):
+            count[pid] = max(0, count.get(pid, 0) + (1 if what == music.STOP else -1))
+
+        clock = Clock()
+        p = music.MusicPlayer(start=FakeSong, signal_to=counted, clock=clock)
+        p.handle({"op": "play", "paths": ["/m/a.mp3"]})
+        pid = p._proc.pid
+        p.handle({"op": "hold", "seconds": 120})  # "Hey BMO, pause"
+        p.handle({"op": "pause"})
+        p.handle({"op": "release"})
+        clock.now += 5
+        p.tick()
+        self.assertEqual(count[pid], 1)
+        p.handle({"op": "hold", "seconds": 120})  # "Hey BMO, resume"
+        p.handle({"op": "resume"})
+        p.handle({"op": "release"})
+        clock.now += 5
+        p.tick()
+        self.assertEqual(count[pid], 0)
+        self.assertTrue(p.status()["playing"])
+        p.handle({"op": "next"})  # a new song starts unsuspended, and is paused again by a pause
+        p.handle({"op": "pause"})
+        self.assertEqual(count[p._proc.pid], 1)
+
     def test_paused_by_signals_on_linux_and_by_psutil_on_windows(self):
         with mock.patch.object(music.os, "name", "posix"), mock.patch.object(music.os, "kill", create=True) as kill:
             music._send(42, music.STOP)

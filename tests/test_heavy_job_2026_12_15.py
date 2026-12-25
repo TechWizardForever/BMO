@@ -20,6 +20,7 @@ from systems import engine
 from systems.chat import Chat
 from systems.projects import ProjectManager
 from test_compaction import chat as base_chat
+from windows_skips import every_test_in, full_edition  # noqa: E402
 
 
 def project_manager():
@@ -360,6 +361,9 @@ class TheJobCarriesOn(unittest.TestCase):
         play(c, [[("run_project_check", {"kind": "python-unittest"})], "All done."])
         c._execute_tool = mock.Mock(return_value="exit=0\nOK")
         self.assertEqual(c._run_model_agent("write the relay and run the tests"), "All done.")
+
+
+every_test_in(globals(), full_edition("Heavy Coding's project jobs"))
 
 
 if __name__ == "__main__":

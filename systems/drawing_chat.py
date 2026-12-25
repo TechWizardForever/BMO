@@ -428,12 +428,13 @@ class LocalRelay:
         self.stop()
         return heir
 
-    def answer_home(self, port: int = HOME_PORT) -> bool:
-        """Answer BMOs at home asking which rooms are open (UDP broadcasts on port; rooms on one PC share it)."""
+    def answer_home(self, port: int = HOME_PORT, host: str = "") -> bool:
+        """Answer BMOs at home asking which rooms are open (UDP broadcasts on port; rooms on one PC share it). On
+        every network unless `host` says (the tests: on Windows every network brings up its firewall's question)."""
         answering = sockets.socket(sockets.AF_INET, sockets.SOCK_DGRAM)
         try:
             answering.setsockopt(sockets.SOL_SOCKET, sockets.SO_REUSEADDR, 1)
-            answering.bind(("", port))
+            answering.bind((host, port))
         except OSError:
             answering.close()
             return False

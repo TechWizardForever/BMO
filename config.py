@@ -68,6 +68,11 @@ if ON_WINDOWS:  # BMO runs without a console there: the programs he starts don't
     from systems import no_console as _no_console, windows_install as _windows_install
     _no_console.install()
     os.environ["PATH"] = _windows_install.tool_path(os.environ.get("PATH", ""))
+    if _windows_install.hugging_face_home() is not None:   # Whisper's model in his folder (2026-12-24)
+        os.environ.setdefault("HF_HOME", str(_windows_install.hugging_face_home()))
+    # Hugging Face's warnings a person can't act on: running Python as an administrator, and "unauthenticated requests"
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    os.environ.setdefault("HF_HUB_VERBOSITY", "error")
 ENGINE_ROOT = Path(os.environ.get("BEMO_ENGINE_ROOT", str(APP_ROOT.parent / "engines" if ON_WINDOWS else
                                                           Path.home() / "BMO-engines"))).expanduser()
 ENGINE_SERVERS = {"ik": ENGINE_ROOT / "ik_llama.cpp" / "build" / "bin" / "llama-server",
@@ -84,7 +89,7 @@ PERSONAL_NOTES_PATH = DATA_ROOT / "memory" / "notes.json"
 BMO_CREATOR = "Tech Wizard"  # who made him: every brain is told, and he says it himself when asked
 PROJECTS_ROOT = DATA_ROOT / "projects"
 TASKS_ROOT = DATA_ROOT / "tasks"
-APP_VERSION = "supervisor-v1.46.0-windows-lite"
+APP_VERSION = "supervisor-v1.46.1-windows-fixes"
 
 # Raw messages stay indefinitely on disk. New sessions start with an empty
 # live prompt. Historical summary and archive hits are retrieved on recall.
@@ -396,8 +401,9 @@ GAME_ROOT = DATA_ROOT / "games"
 GAME_ROM_ROOT = GAME_ROOT / "roms"
 GAME_GAMECUBE_ROM_DIR = GAME_ROM_ROOT / "gamecube"
 GAME_DOLPHIN_USER_DIR = GAME_ROOT / "dolphin-user"
-GAME_FRONTEND_WIDTH = 640
-GAME_FRONTEND_HEIGHT = 480
+# ES-DE's size: None is the screen's own (2026-12-24); 640 and 480 were the CRT's, a small box on a 1920x1080 screen
+GAME_FRONTEND_WIDTH = None
+GAME_FRONTEND_HEIGHT = None
 GAME_ESDE_RELEASE_METADATA_URL = "https://gitlab.com/es-de/emulationstation-de/-/raw/master/latest_release.json"
 GAME_IMPORT_REQUEST_TIMEOUT_SECONDS = 24 * 60 * 60  # a large USB library copy may run for hours
 
@@ -455,7 +461,10 @@ SUPERVISOR_APPS = {
         # On Windows (2026-12-23) no shell scripts: game_launcher.py itself, on BMO's pythonw
         "command": ([_quiet_python(), str(APP_ROOT / "game_launcher.py"), "frontend"] if ON_WINDOWS else
                     [str(APP_ROOT / "game_launcher.sh"), "frontend"]),
-        "aliases": ("games", "game library", "gamecube", "game cube", "dolphin", "emulator", "game emulator"),
+        "aliases": ("games", "game library", "gamecube", "game cube", "dolphin", "emulator", "game emulator",
+                    # ES-DE by its name, as Whisper writes it (the Windows test, 2026-12-24: "close ES-DE" wasn't one)
+                    "games library", "es-de", "es de", "esde", "e s d e", "e.s.d.e", "e-s-d-e", "esd",
+                    "emulation station", "emulationstation", "emulation station de"),
     },
     "media": {
         "command": ["vlc"],
@@ -502,8 +511,16 @@ CODE_OUTPUT_DIR = Path(os.environ.get("BEMO_CODE_DIR", str(Path.home() / "BMO-co
 ENABLE_SOUND_COMMANDS = True
 # Movies and shows by voice (systems/media.py, 2026-10-20): the library and the player's settings.
 ENABLE_MEDIA_COMMANDS = True
-MUSIC_DIRS = [Path(p).expanduser() for p in os.environ.get("BEMO_MUSIC_DIRS", str(Path.home() / "Music")).split(os.pathsep) if p]
-MEDIA_DIRS = [Path(p).expanduser() for p in os.environ.get("BEMO_MEDIA_DIRS", str(Path.home() / "Videos")).split(":")]
+
+
+def _folders(variable: str, default: Path) -> list[Path]:
+    """A list of folders in the environment, split as PATH is: on Windows at ";", so a drive letter keeps its ":"
+    (the Windows test, 2026-12-24: the media folders were split at ":", and mpv was given paths with no drive)."""
+    return [Path(p).expanduser() for p in os.environ.get(variable, str(default)).split(os.pathsep) if p]
+
+
+MUSIC_DIRS = _folders("BEMO_MUSIC_DIRS", Path.home() / "Music")
+MEDIA_DIRS = _folders("BEMO_MEDIA_DIRS", Path.home() / "Videos")
 LOG_TOOL_ARGUMENTS = False  # True logs what tools are given in full (typed text, file contents): debugging only
 MEDIA_STATE_PATH = DATA_ROOT / "media.json"
 ENABLE_RADIO = True  # internet radio by voice (systems/radio.py, 2026-11-24)

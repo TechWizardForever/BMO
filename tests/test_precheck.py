@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "installer"))
 import precheck as pc
 from precheck import FAIL, NOTE, OK
+from windows_skips import full_edition  # noqa: E402
 
 MINT = {"version_id": "22.3", "problems": []}
 
@@ -37,6 +38,7 @@ class PrecheckTests(unittest.TestCase):
         from systems.host import MIN_RAM_GIB
         self.assertEqual(pc.MIN_RAM_GIB, MIN_RAM_GIB)
 
+    @full_edition("the full brains' memory")
     def test_memory(self):
         self.assertEqual(pc.check_memory(meminfo(28.2), False).status, OK)
         self.assertEqual(pc.check_memory(meminfo(15.5), False).status, FAIL)

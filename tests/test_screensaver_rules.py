@@ -12,6 +12,7 @@ import config
 from systems import saver_guard as sg
 from systems.standby_saver import StandbySaver
 from chat_source import chat_source  # noqa: E402
+from windows_skips import linux_only  # noqa: E402
 
 
 class FakeDesktop:
@@ -191,6 +192,7 @@ class ScreenModeTests(unittest.TestCase):
         self.assertTrue(m.tick()["user_exit"])
         self.assertEqual(self.screen.set, [("HDMI-A-0", 1920, 1080, 60.0)])
 
+    @linux_only("X's screen modes")
     def test_stopping_a_saver_puts_the_screen_back(self):
         m = self.manager("import time; time.sleep(30)")
         m.tick()
@@ -198,6 +200,7 @@ class ScreenModeTests(unittest.TestCase):
         m.stop()
         self.assertEqual(self.screen.mode, (1920, 1080))
 
+    @linux_only("X's screen modes")
     def test_an_unchanged_screen_is_left_alone(self):
         m = self.manager("import time; time.sleep(30)")
         m.tick()

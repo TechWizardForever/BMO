@@ -16,6 +16,7 @@ from systems import downloads as dl
 from systems import file_lock
 from systems import first_boot as fb
 from chat_source import chat_source  # noqa: E402
+from windows_skips import linux_only  # noqa: E402
 
 
 class FakeOllama:
@@ -51,6 +52,7 @@ class Temp(unittest.TestCase):
         model_installer.STATE_DIR, model_installer.STATE_PATH = self._saved
 
 
+@linux_only("BMO's downloader: on Windows his installer fetches everything")
 class OrderAndDownloadTests(Temp):
     def test_main_first_then_smallest_first(self):
         aliases = [m.alias for m in dl.roster()]
@@ -174,6 +176,7 @@ class OrderAndDownloadTests(Temp):
         self.assertFalse(dl.running(lock))
 
 
+@linux_only("BMO's downloader: on Windows his installer fetches everything")
 class WordsTests(Temp):
     def test_progress_in_words(self):
         self.assertEqual(dl.report(dl.DownloadState(self.dir / "none.json")), "All my brains are downloaded.")

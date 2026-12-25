@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import config
 from systems.context_policy import compact_history
 import test_compaction
+from windows_skips import linux_only  # noqa: E402
 
 
 class TrimFunction(unittest.TestCase):
@@ -75,6 +76,7 @@ class InTheChat(unittest.TestCase):
 
 
 class OnIk(unittest.TestCase):
+    @linux_only('ik_llama.cpp, which has no Windows build')
     def test_chat_mode_isnt_trimmed_ahead(self):
         with mock.patch.object(config, "ENGINE_READY", True):
             c = test_compaction.chat()

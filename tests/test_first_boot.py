@@ -161,6 +161,19 @@ class SetupTests(unittest.TestCase):
         self.assertFalse(self.state.active())
         self.assertFalse(io.view.active)  # the face takes over
 
+    def test_windows_two_steps_both_skipped_close_the_screen(self):
+        """2026-12-24, on a real Windows PC: with its only two steps skipped, "That's the setup done!" was said and the
+        screen stayed, dropping what was typed; and it listed all eleven of Linux's rows."""
+        self.state.begin(["microphone", "voice"])
+        io = FakeIO(keys=["enter"])
+        skipped = fb.StepResult(fb.SKIPPED, {"reason": "skipped"})
+        steps = {name: Step(name, skipped, ran=self.ran) for name in fb.STEP_ORDER}
+        setup = fb.Setup(self.state, io, steps=steps)
+        self.assertTrue(setup.run("before_listening"))
+        self.assertEqual(io.said[-1], fb.FINISHED)
+        self.assertFalse(io.view.active)   # the face takes over: typing reaches him
+        self.assertEqual([row["key"] for row in io.view._rows], ["microphone", "voice"])
+
     def test_a_failure_is_left_while_the_rest_go_on_then_tried_again_at_the_end(self):
         io = FakeIO(keys=["enter"])
         steps = self.steps(microphone=[bad(reason="not heard"), ok(description="ATR4650-USB Mono")],
@@ -253,6 +266,7 @@ class SetupTests(unittest.TestCase):
 
 
 class ViewTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "the full edition's downloads: Windows has BMO Lite only")
     def test_every_row_in_order_and_the_bar_follows_real_progress(self):
         view = fb.SetupView(blocking=False)
         view.open()
@@ -269,6 +283,7 @@ class ViewTests(unittest.TestCase):
             view.row(key, DONE)
         self.assertEqual(view.overall(), 1.0)
 
+    @unittest.skipIf(os.name == "nt", "the full edition's downloads: Windows has BMO Lite only")
     def test_downloads_shown_from_the_saved_progress(self):
         view = fb.SetupView(blocking=False)
         view.open()

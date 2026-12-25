@@ -25,6 +25,7 @@ from systems.computer import ComputerController, ComputerControlError
 from systems.context_policy import tool_names_for_request
 from systems.gui_control import numbered_view
 from chat_source import chat_class, chat_source  # noqa: E402
+from windows_skips import linux_only  # noqa: E402
 
 FIX = ROOT / "tests" / "fixtures" / "gui"
 
@@ -347,6 +348,7 @@ class GuiToolTests(unittest.TestCase):
             c._gui_tool({"action": "act", "app": "Thunar", "id": back, "kind": "click"})
         self.assertEqual(len(c.desktop.acted), 12)
 
+    @linux_only("clicking: BMO doesn't click on Windows")
     def test_click_by_sight(self):
         from unittest import mock
         c = self.chat(answers=[True])
@@ -385,6 +387,7 @@ class GuiToolTests(unittest.TestCase):
             self.assertEqual(c._gui_escalation, {"app": "firefox"})
         self.assertEqual(c.spoken, [])
 
+    @linux_only("clicking: BMO doesn't click on Windows")
     def test_vision_unavailable_is_said_plainly(self):
         c = self.chat()
         c._screen_only_windows = lambda listing: [{"app": "firefox-bin", "pid": 105, "title": "x — Mozilla Firefox",

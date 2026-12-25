@@ -3,6 +3,7 @@ cards (BMO himself first), a character's own screen (its face's parts, its pet, 
 color), and the drawing screen (systems/sprite_studio/editor.py) for any of them."""
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
@@ -449,9 +450,11 @@ class Studio:
 
     def export(self, slug):
         character = self.library.get(slug)
-        default = Path.home() / f"{character.slug}.zip"
+        # Documents on Windows, where a home folder isn't somewhere people keep files; its type shown (2026-12-24)
+        documents = Path.home() / "Documents"
+        default = (documents if os.name == "nt" and documents.is_dir() else Path.home()) / f"{character.slug}.zip"
         chosen = _zenity("--file-selection", "--save", "--confirm-overwrite", f"--filename={default}",
-                         "--title=Save the character as a .zip")
+                         "--title=Save the character as a .zip", "--file-filter=*.zip")
         if chosen is None and not _zenity_missing():
             self.say("Not exported.")
             return

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest import mock
 
@@ -300,6 +301,69 @@ class PetFollowsTheFace(unittest.TestCase):
         watcher.seen(focused=True)
         self.assertTrue(self.settle(keeper, False, seconds=0.3))  # away at once
 
+    def test_behind_a_game_the_game_library_or_a_movie_it_stays_away(self):
+        # The live test (2026-12-24): it came out over the game library, and "hide the desktop pet" wasn't taken there
+        busy, logged = {"now": True}, []
+        keeper = mock.Mock()
+        watcher = own_apps.FaceWatcher(keeper, covered=lambda: True, every=0.01, busy=lambda: busy["now"],
+                                       log=logged.append)
+        watcher.SETTLE = 0.01
+        watcher.seen(focused=False)
+        self.assertTrue(self.settle(keeper, False))
+        self.assertIn("FACE behind one of his programs: the desktop pet stays away", logged)
+        busy["now"] = False   # the game is closed, and another window is in front of his face
+        self.assertTrue(self.settle(keeper, True))
+        watcher.seen(focused=True)
+        import command_router
+        chat = command_router.make("movie")
+        for said in ("hide the desktop pet", "Hide the desktop pad.", "show the desktop pet"):
+            self.assertTrue(chat._watching_command(said), said)
+
+    def test_the_face_asks_the_supervisor_each_time_and_the_movie_player_every_2_seconds(self):
+        # Retest 3 (2026-12-24): an answer kept for 2 s let the pet out for 2 s over a game library just opened
+        from systems.chat import Chat
+        c = Chat.__new__(Chat)
+        asked, playing = [], {"now": False}
+        c.managed_display_active = lambda: asked.append("supervisor") or False
+        c._player = lambda: SimpleNamespace(bmo_player_open=lambda: asked.append("player") or playing["now"])
+        c._own_app_window_up = lambda: False
+        self.assertFalse(c._pet_stays_away(clock=lambda: 10.0))
+        playing["now"] = True
+        self.assertFalse(c._pet_stays_away(clock=lambda: 11.0))   # the player's answer is a second old
+        self.assertTrue(c._pet_stays_away(clock=lambda: 12.5))
+        self.assertEqual(asked, ["supervisor", "player", "supervisor", "supervisor", "player"])
+        c.managed_display_active = lambda: True   # the library opened: at once
+        self.assertTrue(c._pet_stays_away(clock=lambda: 12.6))
+        c.managed_display_active = mock.Mock(side_effect=RuntimeError("no Supervisor"))
+        self.assertFalse(c._pet_stays_away(clock=lambda: 15.0))   # not known: as before, it may come out
+
+    def test_never_over_his_programs_even_when_asked(self):
+        # The owner (2026-12-24): "the desktop pet should never go over any of BMO's programs he opens"
+        from systems.chat import Chat
+        c = Chat.__new__(Chat)
+        said = []
+        c._say_local = lambda command, text: said.append(text) or True
+        c._pet_stays_away = lambda: True
+        with mock.patch.object(own_apps, "start", side_effect=AssertionError("not over his programs")):
+            self.assertTrue(c._open_own_app("show the desktop pet", "pet"))
+        self.assertEqual(said, [Chat.PET_NOT_OVER_PROGRAMS])
+
+    def test_his_own_apps_windows_count_while_open_and_not_minimized(self):
+        from systems.chat import Chat
+        editor = SimpleNamespace(pid=71)
+        desktop = SimpleNamespace(available=lambda: (True, ""), window_ids=lambda pid: ["0x1"] if pid == 71 else [],
+                                  hidden=lambda window: minimized["now"])
+        minimized = {"now": False}
+        with mock.patch.object(own_apps, "running", side_effect=lambda app, **kw: [editor] if app is own_apps.EDITOR
+                               else []):
+            self.assertTrue(Chat._own_app_window_up(desktop))
+            minimized["now"] = True
+            self.assertFalse(Chat._own_app_window_up(desktop))   # minimized: the pet may come out over the desktop
+            blind = SimpleNamespace(available=lambda: (False, "no window list"))
+            self.assertTrue(Chat._own_app_window_up(blind))       # can't be told: as on
+        with mock.patch.object(own_apps, "running", return_value=[]):
+            self.assertFalse(Chat._own_app_window_up(desktop))
+
     def test_put_away_by_asking_it_stays_away_until_his_face_is_back(self):
         # 2026-12-23, the owner's live check: "I had him hide the desktop pet while on a program and he came back right
         # away" (the watcher saw his face still covered a second later)
@@ -437,7 +501,8 @@ class Routing(unittest.TestCase):
         ours = ["open the frame editor", "open the framed editor", "edit your face", "make a new character",
                 "show the desktop pet", "show the desk top pet", "pet mode", "hide the desktop pet",
                 "hide the desktop pad",  # what Whisper made of the owner's "pet", 2026-12-23: it went to the brain
-                "show the desktop pad", "put the pet away", "pet mode off"]
+                "show the desktop pad", "put the pet away", "pet mode off",
+                "hide at the desktop pet", "Hide at the desktop pad.", "show uh the desktop pet"]  # Whisper, 2026-12-24
         for said in ours:
             self.assertEqual(self.route(said), "_handle_own_app", said)
         for said in ("make a face", "show your face", "open the calculator", "close the frame editor",

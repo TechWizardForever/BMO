@@ -17,6 +17,7 @@ os.environ.setdefault("BEMO_DATA_DIR", tempfile.mkdtemp())
 
 from systems import desktop_settings, host  # noqa: E402
 from tests.chat_source import method_source  # noqa: E402
+from windows_skips import every_test_in, linux_only  # noqa: E402
 
 
 class Runner:
@@ -214,6 +215,9 @@ class NoMoviePlayer(unittest.TestCase):
         self.assertTrue(media.player_installed(which=lambda name: "/usr/bin/" + name))
         body = method_source("_play_video")
         self.assertLess(body.index("media.player_installed()"), body.index("Playing {video.spoken}"))
+
+
+every_test_in(globals(), linux_only('other Linux distributions'))
 
 
 if __name__ == "__main__":

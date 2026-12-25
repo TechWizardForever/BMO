@@ -13,6 +13,7 @@ can be uninstalled. Everything is for this person only: no administrator needed.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -29,7 +30,10 @@ HOME = windows_install.HOME
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\BMO"
 NAME = "BMO"
+PUBLISHER = "TechWizardForever"   # under his name in Windows' list of apps (the owner's choice, 2026-12-24)
 WAKE_WORD = ("hey_bmo.onnx", "melspectrogram.onnx", "embedding_model.onnx")
+VIDEO_FOLDERS = ("Movies", "TV Shows")   # in Videos: BMO's movies and shows are read from these (systems/media.py)
+MADE_FOLDERS = HOME / "made-folders.json"   # the ones made here, taken away again on uninstall while still empty
 DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_BREAKAWAY_FROM_JOB = 0x8, 0x200, 0x08000000, \
     0x01000000
 
@@ -91,6 +95,9 @@ def install_pieces(install=windows_install.install) -> None:
     for piece in windows_install.pieces().values():
         if windows_install.installed(piece):
             continue
+        if piece.unpack and (windows_install.DOWNLOADS / piece.file_name).is_file():
+            install(piece)   # uv, git and OpenSSH, which install-windows.cmd fetched: nothing to say again (2026-12-24)
+            continue
         say(f"Getting {piece.what} ({size_text(piece.size)})...")
         install(piece, progress=Progress())
         say()
@@ -149,9 +156,11 @@ def add_entries(python: str = sys.executable, registry=None, make_shortcut=None)
     import config
     version = str(config.APP_VERSION).split("-")[1].lstrip("v") if "-" in str(config.APP_VERSION) else ""
     with registry.CreateKey(registry.HKEY_CURRENT_USER, UNINSTALL_KEY) as key:
-        for name, value in (("DisplayName", NAME), ("DisplayVersion", version), ("InstallLocation", str(HOME)),
+        for name, value in (("DisplayName", NAME), ("DisplayVersion", version), ("Publisher", PUBLISHER),
+                            ("InstallLocation", str(HOME)),
                             ("DisplayIcon", str(HOME / "icons" / "bemo-desktop-pet.ico")),
-                            ("UninstallString", f'"{python}" "{Path(__file__).resolve()}" uninstall')):
+                            # pythonw: no console window comes and goes; a box says it's done (2026-12-24)
+                            ("UninstallString", f'"{pythonw(python)}" "{Path(__file__).resolve()}" uninstall --box')):
             registry.SetValueEx(key, name, 0, registry.REG_SZ, value)
         for name, value in (("NoModify", 1), ("NoRepair", 1), ("EstimatedSize", folder_size(HOME) // 1024)):
             registry.SetValueEx(key, name, 0, registry.REG_DWORD, int(value))
@@ -199,6 +208,35 @@ def open_first_boot(data: Path | None = None) -> bool:
     return True
 
 
+def make_video_folders(home: Path | None = None, record: Path | None = None) -> list[Path]:
+    """Videos\\Movies and Videos\\TV Shows, where he looks for movies and shows (the Windows test, 2026-12-24: a video
+    put straight in Videos wasn't found, as on Linux, where only those two are read). The ones made."""
+    videos = Path(home or Path.home()) / "Videos"
+    made = []
+    for folder in (videos, *(videos / name for name in VIDEO_FOLDERS)):
+        if not folder.exists():
+            folder.mkdir()
+            made.append(str(folder))
+    if made:
+        record = Path(record or MADE_FOLDERS)
+        earlier = json.loads(record.read_text(encoding="utf-8")) if record.exists() else []
+        record.write_text(json.dumps([*earlier, *made]), encoding="utf-8")
+    return [Path(folder) for folder in made]
+
+
+def remove_video_folders(record: Path | None = None) -> None:
+    """The folders the installer made, each only if it's still empty: never anything put in them."""
+    try:
+        made = json.loads(Path(record or MADE_FOLDERS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    for folder in reversed(made):
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+
+
 def start_bmo(python: str = sys.executable, popen=subprocess.Popen) -> None:
     popen([pythonw(python), str(CODE / "bmo_windows.pyw"), "--awake"], cwd=str(CODE), stdin=subprocess.DEVNULL,
           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=DETACHED_PROCESS)
@@ -207,7 +245,10 @@ def start_bmo(python: str = sys.executable, popen=subprocess.Popen) -> None:
 def stop_bmo(processes=None, keep=None, wait=None) -> int:
     """Every program running from BMO's folder (his Supervisor, his face, his engine, his apps) but this one and the
     ones that started it (a venv's python.exe starts the real one, and this one ends with it)."""
-    import psutil
+    try:
+        import psutil
+    except ImportError:   # a first install, before his packages are in: nothing of his can be running (2026-12-24)
+        return 0
     if keep is None:
         me = psutil.Process()
         keep = {me.pid, *(parent.pid for parent in me.parents())}
@@ -234,13 +275,13 @@ def stop_bmo(processes=None, keep=None, wait=None) -> int:
 def install(args) -> int:
     # pip's download cache inside BMO's folder (several GB of packages): used again on a repair, gone on uninstall
     os.environ.setdefault("PIP_CACHE_DIR", str(windows_install.DOWNLOADS / "pip"))
-    say("Installing BMO...")
     stop_bmo()   # a BMO that's running holds his packages and programs open, and Windows can't replace those
     if not args.skip_packages:
         install_packages()
     install_pieces()
     install_wake_word()
     prefetch_speech()
+    make_video_folders()
     say("Putting BMO in the Start menu...")
     add_entries()
     open_first_boot()
@@ -257,20 +298,31 @@ def status(_args) -> int:
     return 0
 
 
-def uninstall(args) -> int:
+def uninstall(args, box=None) -> int:
     say("Taking BMO off this PC...")
     stop_bmo()
     remove_entries()
+    remove_video_folders()
     data = windows_install.data_root()
+    last = []
     if args.everything:
         shutil.rmtree(data, ignore_errors=True)
     else:
-        say(f"His memories and settings stay in {data} (delete that folder to remove them too).")
+        last.append(f"His memories and settings stay in {data} (delete that folder to remove them too).")
     # This Python runs from BMO's folder, so the folder goes once it has stopped: a small batch file outside it tries
     # for half a minute, then removes itself.
     remove_later(HOME)
-    say("BMO is uninstalled.")
+    last.append("BMO is uninstalled.")
+    for line in last:
+        say(line)
+    if getattr(args, "box", False):   # from Windows' list of apps, on pythonw, with nowhere to print
+        (box or message_box)("\n\n".join(reversed(last)))
     return 0
+
+
+def message_box(text: str) -> None:
+    import ctypes
+    ctypes.windll.user32.MessageBoxW(None, text, NAME, 0x40 | 0x10000)   # MB_ICONINFORMATION, MB_SETFOREGROUND
 
 
 def remove_later(folder: Path, popen=subprocess.Popen) -> Path:
@@ -297,6 +349,7 @@ def main(argv=None) -> int:
     commands.add_parser("status")
     take_out = commands.add_parser("uninstall")
     take_out.add_argument("--everything", action="store_true", help="his memories and settings too")
+    take_out.add_argument("--box", action="store_true", help="say it's done in a box (no console to print to)")
     args = parser.parse_args(argv)
     try:
         return {"install": install, "status": status, "uninstall": uninstall}[args.command](args)

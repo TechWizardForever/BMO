@@ -21,6 +21,13 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 # Its window class, as its menu entry names it (systems/own_apps.py), so a desktop keeps them together
 os.environ.setdefault("SDL_VIDEO_X11_WMCLASS", "frame-editor")
 os.environ.setdefault("SDL_VIDEO_WAYLAND_WMCLASS", "frame-editor")
+# Real pixels on Windows, as his face has (app.py): else at 125% or 150% Windows stretched it, blurry and bigger than
+# the screen (the Windows test, 2026-12-24)
+os.environ.setdefault("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2")
+# Its save and open boxes come up from a click, and it waits for them inside that click: holding the mouse for the
+# button's release, SDL kept every click for this window, and the box couldn't be clicked (live test 2026-12-24)
+if os.name != "nt":
+    os.environ.setdefault("SDL_MOUSE_AUTO_CAPTURE", "0")
 
 import pygame  # noqa: E402
 
@@ -64,7 +71,8 @@ def main(argv=None) -> int:
             frames = pf.FrameSet.load(folder)
     pygame.init()
     pygame.display.set_caption(TITLE)
-    screen = pygame.display.set_mode((1280, 800), pygame.RESIZABLE)
+    from systems.adapters import windows_display
+    screen = pygame.display.set_mode(windows_display.window_size((1280, 800)), pygame.RESIZABLE)
     if frames is not None:
         return _run(FrameEditor(frames, screen.get_size()), screen)
     import config

@@ -29,6 +29,7 @@ from systems.projects import ProjectManager
 from systems.routing import parse_route_signal
 from systems.typing_box import BrainPicked, TypingBox
 from chat_source import chat_source, method_source  # noqa: E402
+from windows_skips import full_edition  # noqa: E402
 
 SOURCE = chat_source()
 CHOICES = [{"key": "normal", "name": "Main"}, {"key": "coding", "name": "Coding"},
@@ -80,6 +81,7 @@ class OldTalk(unittest.TestCase):
         self.assertEqual([m["text"] for m in c._project_page("test")["talk"]], ["new question"])
 
 
+@full_edition('project mode')
 class InProjectMode(unittest.TestCase):
     def setUp(self):
         self.c = chat()
@@ -279,6 +281,7 @@ class Handoffs(unittest.TestCase):
         self.assertFalse(authorize_route("name it", "MAIN", current_profile="coding")[0])
         self.assertFalse(authorize_route("name it", "MAIN", current_profile="normal", project_auto=True)[0])
 
+    @full_edition('project mode')
     def test_no_yes_and_no_way_back_in_project_mode(self):
         switch = method_source('_switch_profile', source=SOURCE)
         self.assertLess(switch.index("elif self._project_brains() is not None:"),

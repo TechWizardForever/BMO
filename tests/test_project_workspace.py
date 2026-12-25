@@ -10,6 +10,7 @@ from unittest import mock
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems.projects import ProjectManager
+from windows_skips import linux_only  # noqa: E402
 
 
 class ProjectWorkspace(unittest.TestCase):
@@ -28,6 +29,7 @@ class ProjectWorkspace(unittest.TestCase):
         self.manager.create_project("Existing")
         self.workspace = self.manager.active_workspace
 
+    @linux_only('file modes')
     def test_replacement_preserves_permissions_and_line_endings(self):
         path = self.workspace / "run.sh"
         path.write_bytes(b"#!/bin/sh\r\necho one\r\necho done\n")

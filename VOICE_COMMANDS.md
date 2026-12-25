@@ -54,7 +54,7 @@ These are the set phrases BMO always handles the same way. The movie, game and l
 
 | Say | What it does |
 |---|---|
-| **show my games** | A carousel, one game large in the middle. "Next" or "back" moves, "play this one" starts it and "close my games" closes it, without Hey BMO. A controller works too: A plays, B closes. "My games", "game library" and "let's play a game" open it too. |
+| **show my games** | Opens the game library (ES-DE), a full-screen menu you pick a game from with a controller; "close games" closes it. "My games", "game library" and "let's play a game" open it too. Without ES-DE, a carousel on his face. |
 | **play [game]** | Starts the game; "let's play", "fire up" and "start" work too. Controllers that are plugged in are players 1 to 4; with none, the keyboard is player 1. |
 | **close the game** | Closes the game. While a game is on, a plain "close" or "quit" does too, and "what game is this?" says which one is on. |
 | **boot games** | Opens the full game menu (ES-DE), which works with a controller. |

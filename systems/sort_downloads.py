@@ -195,7 +195,9 @@ def plan(downloads: Path, videos_root: Path, games_dir: Path, *, skip=(), now=ti
                 stat = path.stat()
             except OSError:
                 continue
-            if busy or now() - stat.st_mtime < settle:
+            # settle 0 (a USB stick) never waits: a file's time can be a moment ahead of the clock (FAT rounds it up to
+            # 2 s; under Wine the last one written was), and it was left out as still downloading (2026-12-24)
+            if busy or (settle > 0 and now() - stat.st_mtime < settle):
                 out.skipped.append((path, "downloading"))
                 continue
             if suffix in music:

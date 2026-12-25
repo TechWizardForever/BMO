@@ -44,6 +44,18 @@ class Sorting(unittest.TestCase):
         self.assertEqual(result["moved"]["song"], 3)
         self.assertTrue((self.downloads / "loose.mp3").exists())
 
+    def test_a_file_a_moment_ahead_of_the_clock_on_a_stick_still_goes(self):
+        # FAT rounds a file's time up to 2 s, and under Wine the last file written was a moment ahead (2026-12-24)
+        import os
+        import time
+        ahead = time.time() + 1.5
+        os.utime(self.downloads / "loose.mp3", (ahead, ahead))
+        plan = self.plan(music_dir=self.music)
+        self.assertIn("loose.mp3", [m.target.name for m in plan.moves])
+        waiting = sorter.plan(self.downloads, self.downloads.parent / "Videos", self.downloads.parent / "games",
+                              settle=60, music_dir=self.music)   # from Downloads, still waited for while it's that new
+        self.assertIn("loose.mp3", [path.name for path, _why in waiting.skipped])
+
     def test_a_music_folder_on_the_stick_isnt_doubled(self):
         nested = self.downloads / "Music" / "Album"
         nested.mkdir(parents=True)

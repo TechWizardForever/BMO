@@ -76,6 +76,7 @@ class App:
         self._key_repeat_on = False
         self._gamepads = {}  # opened so the runner game and the install screen can read them
         self._display_generation = -1
+        self._screen_checked_at = 0.0
         self.display_manager = DisplayManager(
             config.DISPLAY_SETTINGS_PATH,
             fallback_width=self.reference_width,
@@ -85,6 +86,40 @@ class App:
 
     def _display_flags(self):
         return pygame.FULLSCREEN if self.fullscreen else pygame.NOFRAME
+
+    @staticmethod
+    def _to_the_front_on_windows(info=None):
+        """His face in front when it opens on Windows: started by his Supervisor after "Hey BMO", or from the Start
+        menu, it came up behind the window in use (the Windows test, 2026-12-24)."""
+        if os.name != "nt":
+            return False
+        from systems.adapters import windows_desktop
+        try:
+            return windows_desktop.to_the_front(int((info or pygame.display.get_wm_info)()["window"]))
+        except (OSError, KeyError, TypeError, ValueError, pygame.error):
+            noted("app._to_the_front_on_windows")
+            return False
+
+    SCREEN_CHECK_SECONDS = 2.0
+
+    def _check_the_screen_on_windows(self, now=None, window_size=None):
+        """Windows' scale or resolution changing while he runs (the Windows test, 2026-12-24): Windows sized his window
+        for the new scale, 1536 x 864 in the corner after 125%, until he restarted. The screen is read again, and his
+        face made for it in real pixels. On Linux the Supervisor's screen watcher does this."""
+        now = time.monotonic() if now is None else now
+        if os.name != "nt" or self._display is None or now - self._screen_checked_at < self.SCREEN_CHECK_SECONDS:
+            return False
+        self._screen_checked_at = now
+        state = self.display_manager.current_state()
+        wanted = (int(state.width), int(state.height))
+        live = self.display_manager.live_mode()
+        if live and live != wanted:
+            self.display_manager.apply_startup()   # a new resolution: his face is made again at the next look
+            return True
+        if not self.fullscreen and tuple((window_size or pygame.display.get_window_size)()) != wanted:
+            self._apply_display_state(force=True)
+            return True
+        return False
 
     def _apply_display_state(self, *, force=False):
         generation = self.display_manager.generation
@@ -151,6 +186,7 @@ class App:
             pass
         pygame.init()
         self._apply_display_state(force=True)
+        self._to_the_front_on_windows()
         self.face_renderer = FaceRenderer(self)
         self.chat = Chat(display_manager=self.display_manager)
         self.typing_box = TypingBox(self.chat.submit_typed, hide_after=config.TYPING_BOX_HIDE_SECONDS,
@@ -387,6 +423,7 @@ class App:
                 # Timeout rollback is owned by the UI loop, so it still happens
                 # even if the LLM is busy or unavailable.
                 self.display_manager.tick()
+                self._check_the_screen_on_windows()
                 self._apply_display_state()
                 for event in pygame.event.get():
                     self.on_event(event)

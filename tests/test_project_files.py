@@ -23,6 +23,7 @@ from systems.chat import Chat, State
 from systems.interface import InterfaceSettings
 from systems.persistence import MemoryStore
 from systems.projects import ProjectManager
+from windows_skips import full_edition  # noqa: E402
 
 
 def home_with(files):
@@ -254,6 +255,7 @@ def chat(home):
     return c
 
 
+@full_edition('project mode')
 class InProjectMode(unittest.TestCase):
     def setUp(self):
         self.home = home_with({"Downloads/notes.txt": "shelf notes", "Downloads/wall.jpg": b"jpg"})
@@ -438,7 +440,6 @@ class OnTheScreen(unittest.TestCase):
             self.assertEqual(off, ["notes.txt"])
         finally:
             pygame.quit()
-
 
 
 class TheReadTool(unittest.TestCase):

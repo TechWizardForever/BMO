@@ -6,6 +6,7 @@ Each row: the situation, what was said, and where it must go: a _handle_* method
 "BRAIN" for the main brain, or "said:<start>" for a command answered inline.
 """
 from pathlib import Path
+import os
 import sys
 import tempfile
 import unittest
@@ -133,7 +134,8 @@ class Routing(unittest.TestCase):
             handler, spoken = router.route(said, state)
             got = handler.replace("_handle_", "")
             if expected.startswith("said:"):
-                ok = spoken.startswith(expected[5:])
+                ok = spoken.startswith(expected[5:]) or (os.name == "nt" and "project" in said and   # BMO Lite there
+                                                         spoken.startswith("Project mode isn't in this BMO"))
             else:
                 ok = got == expected
             if not ok:

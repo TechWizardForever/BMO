@@ -33,6 +33,8 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 os.environ.setdefault("SDL_VIDEO_X11_WMCLASS", "drawing-chat")  # as its menu entry names it (systems/own_apps.py)
 os.environ.setdefault("SDL_VIDEO_WAYLAND_WMCLASS", "drawing-chat")
+# Real pixels on Windows, as his face has (app.py): else at 125% or 150% Windows stretched it, blurry (2026-12-24)
+os.environ.setdefault("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2")
 
 import pygame  # noqa: E402
 
@@ -58,12 +60,18 @@ def layout(scale: int):
 
 
 def pick_scale() -> int:
-    """Canvas pixels of 3x3 where the screen is tall enough, else 2x2."""
+    """Canvas pixels of 3x3 where the screen is tall enough, else 2x2; on Windows times its own scale, a whole number,
+    while the window fits on the screen (2026-12-24)."""
     try:
         heights = [height for _, height in pygame.display.get_desktop_sizes()]
     except pygame.error:
         heights = []
-    return 3 if heights and min(heights) >= 800 else 2
+    from systems.adapters import windows_display
+    scale = windows_display.whole_scale(3 if heights and min(heights) >= 800 else 2)
+    area = windows_display.work_area()
+    while area and scale > 2 and any(side > room for side, room in zip(layout(scale)[1], area)):
+        scale -= 1
+    return scale
 
 
 def paint(surface, line, scale: int = 1) -> None:
@@ -167,7 +175,7 @@ class Places:
                 relay.start()
             except OSError:
                 continue
-            relay.answer_home(self.ask_port)
+            relay.answer_home(self.ask_port, "" if self.host == "0.0.0.0" else self.host)
             return {"id": relay.room_id, "room": "", "url": f"ws://127.0.0.1:{relay.port}/room", "where": "home"}, relay
         raise OSError("no port for a room")
 
@@ -611,7 +619,8 @@ class DrawingChat:
 
     def draw(self, screen) -> None:
         if self.font is None:
-            self.font, self.small = pygame.font.Font(None, 22), pygame.font.Font(None, 19)
+            # 20, not 22: pygame's own font leaves a gap after a "w" at 21 to 24 ("Open my ow n room", 2026-12-24)
+            self.font, self.small = pygame.font.Font(None, 20), pygame.font.Font(None, 19)
             self.big = pygame.font.Font(None, 32)
         self.buttons = []
         screen.fill(BG)

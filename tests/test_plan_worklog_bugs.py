@@ -15,7 +15,7 @@ from systems import plan, worklog
 def workspace(text=None):
     folder = Path(tempfile.mkdtemp())
     if text is not None:
-        (folder / "PLAN.md").write_text(text, encoding="utf-8")
+        (folder / "PLAN.md").write_text(text, encoding="utf-8", newline="")   # as given: no \r\n on Windows (2026-12-24)
     return folder
 
 

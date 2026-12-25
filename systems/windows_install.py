@@ -36,6 +36,16 @@ def data_root() -> Path:
     return Path(os.environ.get("BEMO_DATA_DIR", str(Path.home() / ".bemo"))).expanduser()
 
 
+def hugging_face_home(home: Path | None = None) -> Path | None:
+    """Where Whisper's model goes: in BMO's folder, so uninstalling leaves nothing outside it (the Windows test,
+    2026-12-24: it went in %USERPROFILE%\\.cache\\huggingface). None where Hugging Face's own place has it already
+    and his doesn't, from a BMO before this: it's used there, so he can still hear with no internet."""
+    ours = DOWNLOADS / "huggingface"
+    if ours.exists() or not (Path(home or Path.home()) / ".cache" / "huggingface").exists():
+        return ours
+    return None
+
+
 def tool_path(path: str, folders=TOOL_FOLDERS) -> str:
     """PATH with BMO's own tools first, each once."""
     have = path.split(os.pathsep) if path else []

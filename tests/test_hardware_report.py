@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 import config
 from systems import hardware_report as hr
 from chat_source import chat_class, chat_source  # noqa: E402
+from windows_skips import linux_only  # noqa: E402
 
 GIB = 1024 ** 3
 
@@ -37,6 +38,7 @@ def runner(outputs):
     return lambda argv, **kw: types.SimpleNamespace(stdout=outputs.get(argv[0], ""), returncode=0)
 
 
+@linux_only('sysfs and lspci')
 class GpuTests(unittest.TestCase):
     def test_this_pcs_integrated_amd(self):
         drm = fake_drm([("0x1002", 3 * GIB, "0000:05:00.0")])

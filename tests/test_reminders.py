@@ -10,6 +10,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 from systems import reminders as r
 from chat_source import chat_source  # noqa: E402
+from windows_skips import linux_only  # noqa: E402
 
 NOW = datetime(2026, 10, 24, 14, 10)  # a Saturday afternoon
 
@@ -169,6 +170,7 @@ class KeeperTests(unittest.TestCase):
         self.assertEqual(self.keeper.check_once(), ["While I was off, you had a reminder at 5 PM: water the basil."])
         self.assertEqual(self.keeper.book.items(), [])
 
+    @linux_only('file modes')
     def test_kept_across_restarts_and_private(self):
         self.ask("set a timer for 10 minutes")
         again = r.ReminderKeeper(self.keeper.book.path, say=self.said.append, clock=lambda: self.now)

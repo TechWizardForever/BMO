@@ -13,8 +13,10 @@ sys.path.insert(0, str(ROOT))
 import config
 from systems.chat import Chat
 from chat_source import chat_source  # noqa: E402
+from windows_skips import full_edition  # noqa: E402
 
 
+@full_edition('switching brains')
 class SwitchTidy(unittest.TestCase):
     def chat(self, tokens, task_open=False, active="heavy-coding"):
         c = Chat.__new__(Chat)

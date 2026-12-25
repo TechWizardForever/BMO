@@ -36,6 +36,48 @@ def _hwnd(window_id) -> int:
     return int(window_id, 16) if isinstance(window_id, str) else int(window_id)
 
 
+ASFW_ANY = 0xFFFFFFFF   # every program, until the next key or click
+HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
+SWP_NOSIZE, SWP_NOMOVE, SWP_SHOWWINDOW = 0x0001, 0x0002, 0x0040
+
+
+def _front_user32():
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+    user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, wintypes.UINT]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    return user32
+
+
+def let_the_next_one_forward(user32=None) -> bool:
+    """Windows brings a program's window to the front only if the program in front lets it (the Windows test,
+    2026-12-24: "open calculator" opened behind his face, the Supervisor that starts it being in the background). His
+    face, in front, or his launcher, just clicked in the Start menu, lets the next one come forward. True if allowed."""
+    if user32 is None:
+        if os.name != "nt":
+            return False
+        user32 = _front_user32()
+    return bool(user32.AllowSetForegroundWindow(ASFW_ANY))
+
+
+def to_the_front(hwnd: int, user32=None) -> bool:
+    """His own window above the others when it opens, though Windows may keep the keyboard where it is: after "Hey
+    BMO" his Supervisor starts it from the background, and his face came up behind the window in use (the Windows
+    test, 2026-12-24). Above every window for a moment, then an ordinary one at the top. True when it went there."""
+    if user32 is None:
+        if os.name != "nt":
+            return False
+        user32 = _front_user32()
+    flags = SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+    raised = bool(user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags))
+    user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+    user32.SetForegroundWindow(hwnd)   # the keyboard too, where Windows allows it
+    return raised
+
+
 class LASTINPUTINFO(ctypes.Structure):
     _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
 

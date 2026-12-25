@@ -553,13 +553,21 @@ class SetupView:
             self.hint = "Commands are paused during the update."
             self.active = True
 
-    def open(self) -> None:
-        """Every row, in order; the statuses come from what's saved (Setup.show)."""
+    def open(self, names=None) -> None:
+        """Every row, in order; the statuses come from what's saved (Setup.show). names: only these steps' rows (a
+        first boot of fewer steps: Windows' has the microphone and the voice, 2026-12-24)."""
         from systems import downloads as dl
         rows = [("internet", "Internet"), ("updates", "Linux updates")]
         rows += [(spec.alias, dl.spoken(spec.alias)[:1].upper() + dl.spoken(spec.alias)[1:]) for spec in dl.everything()]
         rows += [("benchmark", "Speed test"), ("microphone", "Microphone"), ("voice", "Learn your voice"),
                  ("brain", "Start main brain"), ("screen", "Screen fit")]
+        if names is not None:
+            wanted = set(names)
+            if "downloads" in wanted:   # the brains, the extras and the speed test are the downloads step's
+                wanted |= {spec.alias for spec in dl.everything()} | {"benchmark"}
+            if "screen" in wanted:   # the main brain starts between the voice and the screen
+                wanted.add("brain")
+            rows = [(key, label) for key, label in rows if key in wanted]
         sizes = {spec.alias: spec.approx_gb for spec in dl.everything()}
         with self._lock:
             known = {row["key"]: row for row in self._rows}
@@ -739,7 +747,7 @@ class Setup:
             if entry["name"] not in self.steps:  # an older first boot's step that no longer exists
                 self.log("First boot: step %s isn't built yet; skipped", entry["name"])
                 self.state.mark(entry["name"], SKIPPED, {"reason": "not built yet"})
-        self.view.open()
+        self.view.open([entry["name"] for entry in self.state.steps()])
         for entry in self.state.steps():
             name, status = entry["name"], entry["status"]
             if name == "downloads":
@@ -766,8 +774,9 @@ class Setup:
             if self.state.active():
                 self.view.row("brain", RUNNING, "about a minute")
                 self.view.message("Starting my main brain. This takes about a minute.", "")
-            else:  # nothing was left for the listening part (the screen was done before)
+            else:  # nothing was left for the listening part (the screen was done before, or isn't a step: Windows)
                 self.io.say(FINISHED)
+                self.view.active = False   # (2026-12-24, Windows: it stayed up, and typing went nowhere)
             return True
         self.view.row("brain", DONE, "")
         self.view.message("", "")

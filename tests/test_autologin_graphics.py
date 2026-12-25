@@ -13,6 +13,7 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 import mint_appliance as ma
+from windows_skips import every_test_in, linux_only  # noqa: E402
 
 
 class GraphicsWaitTests(unittest.TestCase):
@@ -105,6 +106,9 @@ class GraphicsWaitTests(unittest.TestCase):
         self.assertIn("udevadm} settle --timeout=10", ma.GRAPHICS_WAIT_SCRIPT_TEXT)
         self.assertLess(source.index("os.replace(tmp, LIGHTDM_BEMO_CONFIG)\n    install_graphics_wait()"),
                         source.index("def status()"))
+
+
+every_test_in(globals(), linux_only('automatic login'))
 
 
 if __name__ == "__main__":

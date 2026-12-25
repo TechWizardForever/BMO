@@ -139,12 +139,24 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
         return self._json({})
 
 
-# On Windows the stand-in is started by a .cmd (Windows runs no #! scripts), so it ends itself once that has ended
+# On Windows the stand-in is started by a .cmd (Windows runs no #! scripts), so it ends itself once that has ended.
+# It runs on the real Python: a venv's python.exe starts that as its child, and the stand-in, watching the venv's one
+# instead of the .cmd, ran on (a real Windows PC, 2026-12-24: 62 of them after one run).
+# Its parent from Windows itself: os.getppid() needs PssCaptureSnapshot, which Wine hasn't got (it crashed there).
 WATCH_PARENT = textwrap.dedent('''
-    import os, threading, time, psutil
-    def _parent_gone(parent=psutil.Process().ppid()):
-        while psutil.pid_exists(parent):
-            time.sleep(0.2)
+    import ctypes, os, threading
+    class _Basic(ctypes.Structure):   # PROCESS_BASIC_INFORMATION: the last field is the parent's PID
+        _fields_ = [("status", ctypes.c_long), ("peb", ctypes.c_void_p), ("mask", ctypes.c_size_t),
+                    ("priority", ctypes.c_long), ("pid", ctypes.c_size_t), ("parent", ctypes.c_size_t)]
+    def _parent_gone():
+        basic = _Basic()
+        ctypes.windll.ntdll.NtQueryInformationProcess(ctypes.c_void_p(-1), 0, ctypes.byref(basic), ctypes.sizeof(basic),
+                                                      None)
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(0x00100000, False, int(basic.parent))   # SYNCHRONIZE
+        if handle:
+            kernel32.WaitForSingleObject(ctypes.c_void_p(handle), ctypes.c_uint32(0xFFFFFFFF))
         os._exit(0)
     threading.Thread(target=_parent_gone, daemon=True).start()
 ''')
@@ -160,7 +172,7 @@ def runnable(folder: Path, name: str, script: str) -> Path:
     body = folder / f"{name}.py"
     body.write_text(WATCH_PARENT + script)
     path = folder / f"{name}.cmd"
-    path.write_text(f'@"{sys.executable}" "{body}" %*\r\n')
+    path.write_text(f'@"{getattr(sys, "_base_executable", sys.executable)}" "{body}" %*\r\n')
     return path
 
 

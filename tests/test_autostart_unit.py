@@ -14,6 +14,7 @@ import unittest
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 from systems.autostart import AutostartManager
+from windows_skips import every_test_in, linux_only  # noqa: E402
 
 
 class UnitTests(unittest.TestCase):
@@ -33,6 +34,9 @@ class UnitTests(unittest.TestCase):
                               capture_output=True, text=True, timeout=60)
         problems = [line for line in (done.stderr + done.stdout).splitlines() if "bemo-test.service" in line]
         self.assertEqual(problems, [], done.stderr)
+
+
+every_test_in(globals(), linux_only('systemd'))
 
 
 if __name__ == "__main__":

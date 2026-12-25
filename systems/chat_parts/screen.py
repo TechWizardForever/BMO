@@ -142,6 +142,8 @@ class ScreenPart:
         kind = library.open_request(command)
         if kind == "projects":
             return self._open_project_list(command)
+        if kind == "games" and self._open_game_library(command):
+            return True  # ES-DE, rather than his own row of games (the owner's choice, 2026-12-24)
         if kind:
             return self._open_library(command, kind)
         view = getattr(self, "library_view", None)
@@ -172,6 +174,8 @@ class ScreenPart:
             if library.command(command) and library.command(command)[0] == "play":
                 return self._say_local(command, "Say, show my movies, or show my games, and then the number.")
             if self._ALREADY_CLOSED.match(self._plain_words(command)):
+                if re.search(r"\bgames? library$", self._plain_words(command)) and self._game_library_open():
+                    return False  # ES-DE's, the game library app: closed by the Supervisor (the Windows test, 2026-12-24)
                 # The screen closed by itself (live 2026-12-18: "close the weather" then went to Main, which could say it
                 # closed something). Only screens: "close the game" and "close Firefox" are others'.
                 return self._say_local(command, "That's already closed.")
@@ -305,6 +309,23 @@ class ScreenPart:
         except Exception:
             logger.exception("Library command failed")
             return False
+
+    def _open_game_library(self, command):
+        """"Show my games" opens the game library, ES-DE, where it's installed; False shows his own row of games
+        instead (no ES-DE here, or no Supervisor to start it)."""
+        if not self.supervisor or not getattr(config, "ENABLE_GAME_SUBSYSTEM", True):
+            return False
+        try:
+            from systems.games import GameLibrary
+            if not GameLibrary(config.GAME_ROOT, config.APP_ROOT).frontend_binary():
+                return False
+            result = self.supervisor.launch_app("games")
+        except SupervisorError:
+            return False
+        if not result.get("ok"):
+            logger.warning("The game library didn't start: {}", result.get("error"))
+            return False
+        return self._say_local(command, "games is already open." if result.get("already_running") else "Launching games.")
 
     def _open_library(self, command, kind):
         from systems import library

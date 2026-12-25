@@ -521,6 +521,9 @@ class Engine:
         # data folder, so nothing it writes lands beside BMO's code.
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, start_new_session=True, cwd=str(self.saved_dir.parent))
+        if os.name == "nt":   # it ends with what it answers for, a crash of it too (2026-12-24)
+            from systems import windows_jobs
+            windows_jobs.end_with_me(proc.pid)
         while time.monotonic() - started < self.start_timeout:
             if proc.poll() is not None:
                 raise EngineError(f"{model} didn't start (the server stopped with code {proc.returncode})")
@@ -944,7 +947,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 with engine.ollama_turn(model):
                     return self._proxy("POST", json.dumps(dict(body, model=model)).encode())
             return self._send_json({"error": str(exc)}, 500)
-        load_seconds = loaded.load_seconds if loaded.loaded_at >= started else 0.0
+        # ">": a warm answer can start in the very tick its brain finished loading in, on Windows' 15.6 ms clock (Python
+        # 3.12), and it read 1.5 s of loading (2026-12-24)
+        load_seconds = loaded.load_seconds if loaded.loaded_at > started else 0.0
         completed, tokens = False, 0
         progress = {"writing": False}  # set once the brain writes: the prompt is all read
         conn = http.client.HTTPConnection("127.0.0.1", loaded.port, timeout=3600)

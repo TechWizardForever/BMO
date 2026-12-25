@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("BEMO_DATA_DIR", tempfile.mkdtemp())
 
 from systems import own_python as op  # noqa: E402
+from windows_skips import every_test_in, linux_only  # noqa: E402
 
 
 class Runner:
@@ -121,6 +122,9 @@ class WhereItsUsed(unittest.TestCase):
         done = subprocess.run(["bash", str(folder / "start.sh")], capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, 1)
         self.assertIn("probably by a system upgrade", done.stderr)
+
+
+every_test_in(globals(), linux_only("BMO's own Python on Linux"))
 
 
 if __name__ == "__main__":

@@ -562,6 +562,9 @@ class MediaPart:
         """A game, movie, sound or sleep command, said any of the ways BMO knows (2026-10-28)."""
         if self._WATCHING_COMMAND.search(self._plain_words(request)):
             return True
+        said = self._normalize_command_text(str(request)).strip(" .!?")
+        if self._PET_HIDE.match(said) or self._PET_SHOW.match(said):
+            return True  # the desktop pet too (live test 2026-12-24: "hide the desktop pet" over the game library)
         from systems import media, media_phrases, reminders, sound
         # "Go to 10 minutes", "how much time is left?", "turn on subtitles" too (voice test 2026-12-16: dropped as "not a
         # game or video command" while the episode played).

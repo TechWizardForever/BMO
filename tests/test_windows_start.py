@@ -146,6 +146,16 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(self.run_it("--awake"), 0)
         self.assertNotIn("--standby", self.started[0][0])
 
+    def test_clicked_in_the_start_menu_it_lets_his_face_come_to_the_front(self):
+        # The Windows test (2026-12-24): his face came up behind File Explorer. A plain start at sign-in opens none.
+        with mock.patch("systems.adapters.windows_desktop.let_the_next_one_forward") as allowed:
+            self.run_it()
+            self.assertEqual(allowed.call_count, 0)
+            self.run_it("--awake")
+            FakeClient.answers = [False]
+            self.run_it("--awake")
+        self.assertEqual(allowed.call_count, 2)
+
     def test_running_already_awake_wakes_him_and_a_plain_start_does_nothing(self):
         self.assertEqual(self.run_it(), 0)
         self.assertEqual((self.started, FakeClient.woke), ([], []))
@@ -198,15 +208,27 @@ class LauncherTest(unittest.TestCase):
 
     def test_an_update_that_is_due_is_finished_else_missing_downloads_come(self):
         due = {"now": True}
-        finished, fetched = [], []
+        finished, fetched, said = [], [], []
         fake = SimpleNamespace()
         with mock.patch("systems.windows_update.due", lambda updater: due["now"]):
-            bmo_windows.before_start(print, updater=fake, finish=lambda u, log: finished.append(u),
-                                     install_missing=lambda log: fetched.append(True))
+            bmo_windows.before_start(said.append, updater=fake, finish=lambda u, log: finished.append(u),
+                                     install_missing=lambda log: fetched.append(True), left_behind=lambda home: 0)
             due["now"] = False
-            bmo_windows.before_start(print, updater=fake, finish=lambda u, log: finished.append(u),
-                                     install_missing=lambda log: fetched.append(True))
-        self.assertEqual((finished, fetched), ([fake], [True]))
+            bmo_windows.before_start(said.append, updater=fake, finish=lambda u, log: finished.append(u),
+                                     install_missing=lambda log: fetched.append(True), left_behind=lambda home: 0)
+        self.assertEqual((finished, fetched, said), ([fake], [True], []))
+
+    def test_a_face_and_engine_a_stopped_supervisor_left_are_ended_first(self):
+        # Before an update replaces their files, and before another face opens the microphone (the Windows test,
+        # 2026-12-24); systems/windows_jobs.py finds them
+        order, said = [], []
+        with mock.patch("systems.windows_update.due", lambda updater: False):
+            bmo_windows.before_start(said.append, updater=SimpleNamespace(),
+                                     install_missing=lambda log: order.append("downloads"),
+                                     left_behind=lambda home: (order.append(("ended", str(home))), 3)[1])
+        from systems import windows_install
+        self.assertEqual(order, [("ended", str(windows_install.HOME)), "downloads"])
+        self.assertEqual(said, ["ended 3 of his programs that a Supervisor before had left running"])
 
     def test_its_lines_go_in_the_start_log(self):
         with tempfile.TemporaryDirectory() as tmp:

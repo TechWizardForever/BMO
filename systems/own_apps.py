@@ -87,15 +87,17 @@ def data_root_of(env) -> Path:
     return Path(env.get("BEMO_DATA_DIR") or str(Path.home() / ".bemo")).expanduser().resolve()
 
 
-def running(app: OwnApp, root: Path = ROOT, *, processes=None, exclude: int | None = None,
+def running(app: OwnApp, root: Path = ROOT, *, processes=None, exclude=None,
             data_root: Path | None = None) -> list:
     """The processes running this app now, however they were started (by voice, from the menu, from a terminal).
-    With data_root, only those using that data folder: a BMO with another one (a test's) never touches this one's."""
+    With data_root, only those using that data folder: a BMO with another one (a test's) never touches this one's.
+    exclude: a process id, or several."""
     import psutil
+    left_out = {exclude} if isinstance(exclude, int) else set(exclude or ())
     found = []
     for process in (processes if processes is not None else psutil.process_iter(["pid", "cmdline"])):
         try:
-            if process.pid == exclude:
+            if process.pid in left_out:
                 continue
             cmdline = process.info.get("cmdline") if hasattr(process, "info") else process.cmdline()
             if not cmdline or app.script not in " ".join(str(c) for c in cmdline):
@@ -199,15 +201,37 @@ class PetKeeper:
     minimize and restore leaves him away), so BMO's window and his Supervisor never wait for it. Only the pet of this
     BMO's data folder."""
 
+    QUIT_AT_ONCE = 2.0    # seconds: a pet gone by then didn't start
+    BACK_OFF = (30.0, 600.0)   # then it waits this long before another try, doubling up to the second
+
     def __init__(self, data_root: Path, *, log_dir: Path | None = None, root: Path = ROOT, starter=None, stopper=None,
-                 checker=None):
+                 checker=None, clock=None):
+        import time
         self.data_root, self.log_dir, self.root = Path(data_root), log_dir, Path(root)
         self._start = starter or (lambda: start(PET, self.root, log_dir=self.log_dir))
         self._stop = stopper or (lambda: stop(PET, self.root, data_root=self.data_root))
         self._is_out = checker or (lambda: bool(running(PET, self.root, data_root=self.data_root)))
+        self._clock = clock or time.monotonic
         self._lock = threading.Lock()
         self._wanted: bool | None = None
         self._worker: threading.Thread | None = None
+        # A pet that quits at once isn't started again every second (2026-12-24, Windows: 12 in 10 s)
+        self._quiet_until, self._back_off = 0.0, 0.0
+
+    def _started(self) -> None:
+        if self._clock() < self._quiet_until:
+            return
+        process = self._start()
+        if not isinstance(process, subprocess.Popen):   # a test's stand-in
+            return
+        try:
+            process.wait(timeout=self.QUIT_AT_ONCE)
+        except subprocess.TimeoutExpired:   # still there: it started
+            self._back_off = 0.0
+            return
+        low, high = self.BACK_OFF
+        self._back_off = min(high, self._back_off * 2 if self._back_off else low)
+        self._quiet_until = self._clock() + self._back_off
 
     def want(self, out: bool, *, wait: bool = False) -> None:
         with self._lock:
@@ -226,7 +250,7 @@ class PetKeeper:
                 wanted = self._wanted
             try:
                 if wanted and not self._is_out():
-                    self._start()
+                    self._started()
                 elif not wanted and self._is_out():
                     self._stop()
             except Exception:  # a pet that won't start or stop: BMO carries on, as before he had one
@@ -308,8 +332,11 @@ class FaceWatcher:
     SETTLE = 0.7
     BACK = 1.0
 
-    def __init__(self, keeper, *, covered=face_covered, log=None, every: float = 1.0):
+    def __init__(self, keeper, *, covered=face_covered, log=None, every: float = 1.0, busy=None):
         self.keeper, self.covered, self.log, self.every = keeper, covered, log, every
+        # One of his own programs in front of his face (a game, the game library, a movie, the frame editor...): the
+        # pet never sits over it (the owner, 2026-12-24)
+        self.busy = busy or (lambda: False)
         self.minimized, self.focused = False, True
         self._lock = threading.Lock()
         self._stop: threading.Event | None = None
@@ -356,9 +383,10 @@ class FaceWatcher:
                     return
                 continue
             hidden = minimized or bool(self.covered())
+            busy = hidden and bool(self.busy())
             if stop.is_set():
                 return
-            self._show(hidden)
+            self._show(hidden and not busy, busy=busy)
             if stop.wait(self.every):
                 return
 
@@ -373,9 +401,10 @@ class FaceWatcher:
         self._shown = False
         self.keeper.want(False, wait=True)
 
-    def _show(self, out: bool) -> None:
+    def _show(self, out: bool, busy: bool = False) -> None:
         if out != self._shown and self.log is not None:
-            self.log("FACE {}: the desktop pet {}".format("out of sight" if out else "in sight", "out" if out else "away"))
+            self.log("FACE behind one of his programs: the desktop pet stays away" if busy else
+                     "FACE {}: the desktop pet {}".format("out of sight" if out else "in sight", "out" if out else "away"))
         self._shown = out
         self.keeper.want(out)
 
@@ -445,7 +474,13 @@ def one_copy(app: OwnApp, root: Path = ROOT) -> bool:
     its window can be found), so a second click on the menu entry doesn't open a second one."""
     from systems.quiet_failures import noted
     try:
-        others = running(app, root, exclude=os.getpid(), data_root=data_root_of(os.environ))
+        import psutil
+        me = psutil.Process()
+        # and the processes that started this one: on Windows a venv's pythonw.exe is a launcher that starts the real
+        # Python with the same command line, which had every app take its launcher for another copy and quit
+        # (2026-12-24, on a real Windows PC)
+        mine = {me.pid, *(parent.pid for parent in me.parents())}
+        others = running(app, root, exclude=mine, data_root=data_root_of(os.environ))
     except Exception:  # psutil missing or refused: start anyway, as before
         noted("own_apps.one_copy")
         return True

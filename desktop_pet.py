@@ -195,7 +195,12 @@ def main(argv=None) -> int:
     import config
     from systems import characters
     folder = Path(args.frames) if args.frames else characters.pet_source(Path(config.DATA_ROOT), ROOT / "sprites")
-    PetWindow(folder, max(1, min(8, args.scale)), Path(config.DATA_ROOT) / "pet.json").run()
+    # On Windows, real pixels at a whole-number scale for its own: at 125% or 150% Windows had stretched him, blurry
+    # (the Windows test, 2026-12-24)
+    from systems.adapters import windows_display
+    windows_display.ask_for_real_pixels()
+    scale = min(8, windows_display.whole_scale(max(1, min(8, args.scale))))
+    PetWindow(folder, scale, Path(config.DATA_ROOT) / "pet.json").run()
     return 0
 
 

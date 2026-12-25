@@ -620,20 +620,17 @@ class GameLibrary:
             return self.esde_appimage
         return shutil.which("es-de") or shutil.which("emulationstation")
 
-    def frontend_command(self, width: int = 640, height: int = 480) -> list[str]:
+    def frontend_command(self, width: int | None = None, height: int | None = None) -> list[str]:
+        """ES-DE on the whole screen at its own size. A size given (a CRT's 640x480) is drawn at that size in the
+        middle of it, padded: always 640x480 was a small box on a 1920x1080 screen (live test 2026-12-24)."""
         self.ensure_layout()
         binary = self.frontend_binary()
         if not binary:
             raise GameError("ES-DE is not installed; run game_launcher.py setup --fetch-esde")
-        if self.windows:   # the whole screen: the 640x480 window is for the CRT BMO's own PC has
-            return [str(binary), "--home", str(self.esde_home), "--no-splash"]
-        return [
-            str(binary),
-            "--home", str(self.esde_home),
-            "--resolution", str(int(width)), str(int(height)),
-            "--fullscreen-padding", "1",
-            "--no-splash",
-        ]
+        command = [str(binary), "--home", str(self.esde_home), "--no-splash"]
+        if width and height and not self.windows:
+            command += ["--resolution", str(int(width)), str(int(height)), "--fullscreen-padding", "1"]
+        return command
 
     # ------------------------------------------------------------------
     # Setup/download/health

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -151,6 +152,24 @@ class Studio(unittest.TestCase):
         self.assertEqual(len(self.studio.library.characters()), 2)
         self.assertEqual(ch.chosen_face(self.data), ch.BMO)  # the face goes back to BMO
         self.assertTrue(any((self.data / "characters" / ".deleted").iterdir()))
+
+    def test_the_export_box_says_its_type_and_starts_in_documents_on_windows(self):
+        # The Windows test (2026-12-24): it opened in the home folder, its "Save as type" blank
+        robo = self.studio.library.create("Robo")
+        home, asked, real = self.data / "someone", [], studio_app._zenity
+        (home / "Documents").mkdir(parents=True)
+        try:
+            studio_app._zenity = lambda *args: asked.append(args)   # cancelled
+            with mock.patch.object(studio_app.Path, "home", lambda: home), \
+                    mock.patch.object(studio_app, "_zenity_missing", return_value=False):   # a box, cancelled
+                for name in ("posix", "nt"):
+                    with mock.patch.object(studio_app.os, "name", name):
+                        self.studio.export(robo.slug)
+        finally:
+            studio_app._zenity = real
+        self.assertEqual([[arg for arg in args if arg.startswith(("--filename=", "--file-filter="))] for args in asked],
+                         [[f"--filename={home / 'robo.zip'}", "--file-filter=*.zip"],
+                          [f"--filename={home / 'Documents' / 'robo.zip'}", "--file-filter=*.zip"]])
 
     def test_every_screen_draws_at_any_size(self):
         robo = self.studio.library.create("Robo")

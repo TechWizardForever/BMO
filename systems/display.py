@@ -138,6 +138,11 @@ class DisplayManager:
         with self._lock:
             return self._current_state
 
+    def live_mode(self) -> tuple[int, int] | None:
+        """The screen's own size now, (width, height), or None when it doesn't say."""
+        found = self._backend.query(current=True)
+        return (int(found["width"]), int(found["height"])) if found else None
+
     def saved_state(self) -> DisplayState | None:
         with self._lock:
             return self._saved_state

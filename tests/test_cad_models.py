@@ -13,6 +13,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 from systems.engineering import ENGINEERING_TOOL_NAMES, EngineeringToolError, EngineeringToolkit, engineering_tool_schemas
 from chat_source import chat_source  # noqa: E402
+from windows_skips import full_edition  # noqa: E402
 
 FAKE_OPENSCAD = f"""#!{sys.executable}
 import sys
@@ -26,6 +27,7 @@ trimesh.creation.box(extents=[20, 20, 20]).export(out)
 CUBE_WITH_HOLE = "difference() { cube(20, center=true); cylinder(h=30, d=5, center=true, $fn=64); }"
 
 
+@full_edition("the Engineering brain's 3D models, with OpenSCAD")
 class MakeModelTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -117,6 +119,7 @@ class EngineeringBackendTests(unittest.TestCase):
         self.assertEqual(result["extents_native_units"], [5.0, 1.0, 1.0])
         self.assertAlmostEqual(mesh.volume, 2.0)
 
+    @full_edition("the Engineering brain's references")
     def test_reference_search_locations_can_be_read_without_reparsing(self):
         from systems.reference_library import TechnicalReferenceLibrary
 
@@ -202,7 +205,6 @@ class RealOpenSCADTests(unittest.TestCase):
             with self.assertRaisesRegex(EngineeringToolError, "has 0 hole"):
                 kit.make_cad_model({"name": "20mm_cube_8mm_hole", "through_holes": 1, "source":
                                     "cube([20, 20, 20]);\ntranslate([10, 10, 0]) cylinder(h=20, r=4, center=false);"})
-
 
 
 class ShapeCheckTests(unittest.TestCase):

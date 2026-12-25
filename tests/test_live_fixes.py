@@ -14,7 +14,10 @@ os.chdir(ROOT)
 
 import config
 from test_compaction import chat
+from windows_skips import full_edition  # noqa: E402
 
+
+@full_edition('the workbench, project mode')
 class InTheWorkbench(unittest.TestCase):
     def setUp(self):
         self.c = chat()

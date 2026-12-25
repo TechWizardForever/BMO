@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from windows_skips import every_test_in, linux_only  # noqa: E402
 
 ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().parents[1]))
 SCRIPT = ROOT / "installer" / "voice.sh"
@@ -55,6 +56,9 @@ class VoiceDownloadTests(unittest.TestCase):
         self.assertIn("https://github.com/TechWizardForever/BMO/releases/download/voice-1", text)
         self.assertIn("897c58bff4fdd726cd1d465bbc22caa3acca9e82b7b666bedb9d38bd2da5921f", text)
         self.assertIn('bash "$SCRIPT_DIR/installer/voice.sh" python', (ROOT / "install.sh").read_text())
+
+
+every_test_in(globals(), linux_only('the Linux voice download'))
 
 
 if __name__ == "__main__":

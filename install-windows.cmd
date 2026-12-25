@@ -44,17 +44,20 @@ git -c advice.detachedHead=false checkout --quiet --force --detach "%TAG%" || go
 echo Making BMO's Python...
 set "UV_PYTHON_INSTALL_DIR=%BMO_HOME%\python"
 set "UV_CACHE_DIR=%DL%\uv"
-uv python install 3.12 || goto failed
-if not exist ".venv\Scripts\python.exe" (uv venv --seed --managed-python --python 3.12 .venv || goto failed)
+rem 3.12.16, as BMO runs on Linux; nothing of it outside his folder (no python3.12.exe on PATH, no registry entry)
+uv python install 3.12.16 --no-bin --no-registry || goto failed
+if not exist ".venv\Scripts\python.exe" (uv venv --seed --managed-python --python 3.12.16 .venv || goto failed)
 ".venv\Scripts\python.exe" -X utf8 installer\windows_setup.py install || goto failed
 pause
 exit /b 0
 
 :fetch
-rem %1 address, %2 file name, %3 SHA-256. A download that stopped goes on from where it stopped.
+rem %1 address, %2 file name, %3 SHA-256. A download that stopped goes on from where it stopped. Its name, then
+rem curl's bar, not its table of numbers (2026-12-24).
 call :matches "%DL%\%~2" %3 && exit /b 0
 call :matches "%DL%\%~2.part" %3 && (move /y "%DL%\%~2.part" "%DL%\%~2" >nul & exit /b 0)
-curl.exe -fL --retry 5 --retry-all-errors --connect-timeout 20 -C - -o "%DL%\%~2.part" "%~1" || exit /b 1
+echo %~2
+curl.exe -fL -# --retry 5 --retry-all-errors --connect-timeout 20 -C - -o "%DL%\%~2.part" "%~1" || exit /b 1
 call :matches "%DL%\%~2.part" %3 || (del "%DL%\%~2.part" & echo %~2 didn't match its published checksum, so it wasn't used.& exit /b 1)
 move /y "%DL%\%~2.part" "%DL%\%~2" >nul
 exit /b 0

@@ -21,6 +21,7 @@ from systems.chat import Chat
 from systems.projects import ProjectManager
 from systems.typing_box import TypingBox
 from chat_source import chat_source  # noqa: E402
+from windows_skips import full_edition  # noqa: E402
 
 CODE = "x = 1\n" * 12
 
@@ -71,6 +72,7 @@ class WhereOutsideFilesGo(unittest.TestCase):
         c._agent_request = request
         return c._owner_named_place(Path.home() / path)
 
+    @full_edition("the Coding brain's files")
     def test_2_a_file_name_or_on_the_desktop(self):
         for request in ("save snake.py to my desktop", "Save it on the desktop", "put a copy on the Desktop",
                         "write snake.py to ~/Desktop", "save it to my desktop"):

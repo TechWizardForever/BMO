@@ -36,7 +36,9 @@ from systems.chat import State, _CLIPBOARD_CONTROL
 class AppsPart:
     def _match_supervisor_app(self, phrase):
         normalized = self._normalize_command_text(phrase)
-        normalized = re.sub(r"^(?:the|my)\s+", "", normalized).strip()
+        # Whisper's full stop too: "Close the emulator." closed another window, and "Open the game library." asked
+        # "Did you mean Library?" (2026-12-24)
+        normalized = re.sub(r"^(?:the|my)\s+", "", normalized).strip(" .")
         for key, spec in config.SUPERVISOR_APPS.items():
             aliases = {key, *spec.get("aliases", ())}
             for alias in aliases:
@@ -158,14 +160,15 @@ class AppsPart:
                  r"(?:(?:desktop|desk top|desk|desktop s) (?:pet|pets|pat|pats|pad|pads|bet|pit)|desktop(?:pet|pets)|"
                  r"pet|pets|"
                  r"pet (?:bmo|bemo)|(?:little|tiny|mini) (?:bmo|bemo|you)|desktop (?:bmo|bemo))")
+    # Whisper's stray word after the verb too ("hide at the desktop pet", the owner's, 2026-12-24)
     _PET_SHOW = re.compile(
         rf"^{_BE_POLITE}(?:show|open|start|launch|run|bring out|let out|bring up|bring back|put out|turn on|switch on|"
-        rf"summon|call|get|give me|wake up)(?: me)? {_PET_NAME}(?: out| back| on| please| now| for me)*$"
+        rf"summon|call|get|give me|wake up)(?: me)?(?: at| uh| um)? {_PET_NAME}(?: out| back| on| please| now| for me)*$"
         r"|^(?:the |your |my )?(?:desktop|desk top) (?:pet|pets|pat|pad|bet)(?: please)?$"
         r"|^(?:(?:turn|switch|put) on )?(?:the |your )?(?:desktop )?pet mode(?: on| please)?$")
     _PET_HIDE = re.compile(
         rf"^{_BE_POLITE}(?:hide|close|stop|put away|dismiss|get rid of|turn off|switch off|take away|remove|send away|"
-        rf"quit|exit|shut off|put|send)(?: away| back)? {_PET_NAME}(?: away| back| off| please| now)*$"
+        rf"quit|exit|shut off|put|send)(?: away| back)?(?: at| uh| um)? {_PET_NAME}(?: away| back| off| please| now)*$"
         r"|^(?:(?:turn|switch) off )?(?:the |your )?(?:desktop )?pet mode(?: off)$"
         r"|^(?:turn|switch) off (?:the |your )?(?:desktop )?pet mode$"
         rf"|^no more {_PET_NAME}$")
@@ -197,6 +200,8 @@ class AppsPart:
         app = own_apps.EDITOR if which == "editor" else own_apps.PET
         name = "the frame editor" if which == "editor" else "the desktop pet"
         said_name = name[0].upper() + name[1:]
+        if which == "pet" and self._pet_stays_away():   # never over his own programs, even when asked (2026-12-24)
+            return self._say_local(command, self.PET_NOT_OVER_PROGRAMS)
         try:
             if own_apps.running(app, data_root=config.DATA_ROOT):
                 if which == "pet":
@@ -239,8 +244,41 @@ class AppsPart:
         watcher = getattr(self, "_face_watcher", None)
         if watcher is None:
             keeper = own_apps.PetKeeper(config.DATA_ROOT, log_dir=config.SUPERVISOR_LOG_DIR)
-            watcher = self._face_watcher = own_apps.FaceWatcher(keeper, log=logger.info)
+            watcher = self._face_watcher = own_apps.FaceWatcher(keeper, log=logger.info, busy=self._pet_stays_away)
         watcher.seen(**state)
+
+    PET_NOT_OVER_PROGRAMS = "The desktop pet stays away while a game, a movie or one of my programs is on."
+
+    def _pet_stays_away(self, clock=time.monotonic):
+        """One of his programs on, a game, the game library, a movie, the frame editor or the drawing chat: the
+        desktop pet never goes over it (the owner, 2026-12-24). The Supervisor is asked each time: an answer kept for
+        2 s let the pet out over a library just opened. The movie player and his own apps' windows are looked at once
+        every 2 s at most."""
+        try:
+            self._managed_display_cache_until = 0.0
+            if self.managed_display_active():
+                return True
+            now = clock()
+            if now >= getattr(self, "_pet_player_until", 0.0):
+                self._pet_player = bool(self._player().bmo_player_open()) or self._own_app_window_up()
+                self._pet_player_until = now + 2.0
+            return self._pet_player
+        except Exception:
+            noted("apps._pet_stays_away")
+            return False
+
+    @staticmethod
+    def _own_app_window_up(desktop=None):
+        """The frame editor's or the drawing chat's window open, not minimized."""
+        from systems import adapters, own_apps
+        apps = [p for app in (own_apps.EDITOR, own_apps.DRAWING_CHAT)
+                for p in own_apps.running(app, data_root=config.DATA_ROOT)]
+        if not apps:
+            return False
+        desktop = desktop or adapters.desktop()
+        if not desktop.available()[0]:
+            return True   # can't be told: as on, so the pet doesn't go over it
+        return any(not desktop.hidden(window) for process in apps for window in desktop.window_ids(process.pid))
 
     @staticmethod
     def _own_app_window(app, process, *, clock=time.monotonic, sleep=time.sleep):
@@ -907,6 +945,8 @@ class AppsPart:
         return self._say_local(command, response)
 
     def _app_action(self, action, payload):
+        if action in ("launch", "open", "window_focus"):
+            self._let_it_come_forward()
         try:
             return self.supervisor.computer_action(
                 action, payload, requester_role="VOICE_COMMAND",
@@ -914,6 +954,16 @@ class AppsPart:
             )
         except SupervisorError as exc:
             return {"ok": False, "error": f"the Supervisor did not respond ({exc})"}
+
+    @staticmethod
+    def _let_it_come_forward():
+        """On Windows his face, in front, lets what the Supervisor opens or switches to come to the front: Windows lets
+        only the program in front do that (the Windows test, 2026-12-24: "open calculator" opened behind his face)."""
+        from systems.adapters import windows_desktop
+        try:
+            windows_desktop.let_the_next_one_forward()
+        except OSError:
+            noted("chat._let_it_come_forward")
 
     def _desktop_settings(self):
         if getattr(self, "_desktop_settings_backend", None) is None:

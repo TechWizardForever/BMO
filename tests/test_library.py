@@ -12,6 +12,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 from systems import library as lib
 from chat_source import chat_source  # noqa: E402
+from windows_skips import full_edition  # noqa: E402
 
 
 def touch(path, data=b"x"):
@@ -283,6 +284,7 @@ class ChatTests(unittest.TestCase):
         self.chat.speak = lambda text, **kw: self.said.append(text)
         self.chat._archive_local_exchange = lambda *a: None
 
+    @full_edition('projects')
     def test_show_my_projects_is_a_plain_list_with_the_open_one_marked(self):
         self.projects(["Zinc", "Garden", "The Arch"], active="garden")
         self.assertTrue(self.chat._handle_library_command("Hey BMO, show me my projects."))
@@ -291,6 +293,7 @@ class ChatTests(unittest.TestCase):
         self.assertEqual([t["title"] for t in shot["tiles"]], ["The Arch", "Garden (open)", "Zinc"])
         self.assertEqual(self.said[-1], "Project mode, on Garden.")  # 2026-12-09
 
+    @full_edition('projects')
     def test_a_long_project_list_scrolls_up_and_down_without_hey_bmo(self):
         self.projects([f"P{n:02}" for n in range(14)])
         self.chat._handle_library_command("show my projects")
@@ -306,6 +309,7 @@ class ChatTests(unittest.TestCase):
         self.assertTrue(self.chat._handle_library_command("scroll up"))
         self.assertEqual(project_screen._side_pages, 0)
 
+    @full_edition('projects')
     def test_a_project_opens_by_number_beside_the_list(self):
         # The list is the projects screen's sidebar (2026-12-08): it stays, with the opened one picked.
         self.projects(["Arch", "Garden"])
@@ -342,6 +346,7 @@ class ChatTests(unittest.TestCase):
         self.assertTrue(self.chat.library_view.active)
         self.assertEqual(self.chat.library_view.snapshot()["extra"]["slug"], "shed")
 
+    @full_edition('projects')
     def test_how_many_projects_is_said_right(self):
         self.projects([])
         self.chat._handle_library_command("show my projects")

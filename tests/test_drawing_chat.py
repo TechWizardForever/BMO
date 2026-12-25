@@ -401,7 +401,7 @@ class FindingRoomsAtHome(unittest.TestCase):
         relay = dc.LocalRelay(room_id="room0")
         try:
             relay.start()
-            self.assertTrue(relay.answer_home(port))
+            self.assertTrue(relay.answer_home(port, "127.0.0.1"))   # only this PC: no firewall question on Windows
             self.assertEqual(dc.find_rooms_at_home(port, wait=0.5, to="127.0.0.1"), [])   # an empty room doesn't answer
             relay.room.join({"id": "x", "name": "Henry", "token": "t" * 32, "conn": "c", "key": "c"})
             self.assertEqual(dc.find_rooms_at_home(port, wait=0.8, to="127.0.0.1"), [
@@ -411,6 +411,8 @@ class FindingRoomsAtHome(unittest.TestCase):
             relay.stop()
 
     def test_rooms_on_one_pc_all_answer_the_home_network(self):
+        if os.name == "nt":   # the home network itself, which brings up Windows Firewall's question (2026-12-24)
+            self.skipTest("Windows asks its firewall first")
         port = free_udp_port()
         if dc.find_rooms_at_home(port, wait=0.2) is None:
             self.skipTest("no home network to ask")

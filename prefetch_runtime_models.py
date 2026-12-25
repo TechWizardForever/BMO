@@ -65,13 +65,17 @@ def prefetch(force: bool = False) -> int:
         compute_type=config.STT_COMPUTE_TYPE,
         force=force,
     )
-    _prefetch_whisper(
-        state,
-        state_key="whisper_standby",
-        model_name=config.STANDBY_WAKE_STT_MODEL,
-        compute_type=config.STANDBY_WAKE_STT_COMPUTE_TYPE,
-        force=force,
-    )
+    if (config.STANDBY_WAKE_STT_MODEL, config.STANDBY_WAKE_STT_COMPUTE_TYPE) == (config.STT_MODEL, config.STT_COMPUTE_TYPE):
+        state["whisper_standby"] = state.get("whisper_main")   # the same one, ready already (it was made twice, 2026-12-24)
+        _save(state)
+    else:
+        _prefetch_whisper(
+            state,
+            state_key="whisper_standby",
+            model_name=config.STANDBY_WAKE_STT_MODEL,
+            compute_type=config.STANDBY_WAKE_STT_COMPUTE_TYPE,
+            force=force,
+        )
 
     tts_key = f"{config.TTS_BACKEND}:{config.TTS_MODEL}"
     if force or state.get("tts") != tts_key:

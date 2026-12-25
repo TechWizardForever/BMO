@@ -33,6 +33,11 @@ _fonts: dict = {}
 
 
 def font(size: int) -> pygame.font.Font:
+    if not pygame.font.get_init():
+        # pygame was quit since (a test's pygame.quit()), and its fonts with it: drawing with one crashed SDL_ttf on
+        # Windows (2026-12-24), so they're made again
+        _fonts.clear()
+        pygame.font.init()
     if size not in _fonts:
         try:
             _fonts[size] = pygame.font.Font(str(FONT_FILE), size)

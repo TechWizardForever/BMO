@@ -23,6 +23,7 @@ from systems.context_policy import coding_work_request, tool_names_for_request
 from systems.turn_speech import speakable_units
 from systems.computer import ComputerController
 from chat_source import chat_class, chat_source, methods_text  # noqa: E402
+from windows_skips import full_edition  # noqa: E402
 
 # Excerpts of the v1.28.7 terminal log (2026-10-18); the full log isn't published.
 LOG = (ROOT / "tests" / "fixtures" / "v1287_log_excerpts.txt").read_text()
@@ -301,6 +302,7 @@ class Harness(_ns["ChatMini"]):
         self.warmed = True
 
 
+@full_edition('switching brains')
 class ApprovalAndPinTests(unittest.TestCase):
     def setUp(self):
         _clock.now = 0.0

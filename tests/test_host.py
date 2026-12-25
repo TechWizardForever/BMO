@@ -10,6 +10,7 @@ ROOT = Path(os.environ.get("BEMO_TEST_CODE_ROOT", Path(__file__).resolve().paren
 sys.path.insert(0, str(ROOT))
 from systems.host import capabilities, detect_host, printed_report, spoken_report
 from chat_source import chat_class, chat_source  # noqa: E402
+from windows_skips import full_edition  # noqa: E402
 
 MINT = 'NAME="Linux Mint"\nPRETTY_NAME="Linux Mint 22.3"\nID=linuxmint\nID_LIKE="ubuntu debian"\n'
 UBUNTU = 'PRETTY_NAME="Ubuntu 24.04.1 LTS"\nID=ubuntu\nID_LIKE=debian\n'
@@ -78,6 +79,7 @@ class CapabilityTests(unittest.TestCase):
         self.assertFalse(any(headless[k].ok for k in ("apps", "app_controls", "click_by_sight", "screen")))
         self.assertTrue(headless["sound"].ok)
 
+    @full_edition("the full brains' memory")
     def test_too_little_memory_is_said_plainly(self):
         caps = by_key(host(ram=15.6))
         self.assertEqual(caps["models"].why_not, "this computer has 16 GB of memory and I need 28")
@@ -93,6 +95,7 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual(by_key(host(), vision_files=False)["click_by_sight"].why_not,
                          "the vision helper's files aren't installed")
 
+    @full_edition("the full brains' memory")
     def test_printed_report(self):
         text = printed_report(host(ram=15.6), capabilities(host(ram=15.6)))
         self.assertIn("NO   run my brain models: this computer has 16 GB of memory and I need 28", text)

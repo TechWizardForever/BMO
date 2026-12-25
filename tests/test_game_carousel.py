@@ -51,6 +51,30 @@ class OpeningIt(unittest.TestCase):
                      "game time", "it's game time", "show me what games we have", "gamecube games", "video games"):
             self.assertEqual(lib.open_request(said), "games", said)
 
+    def test_they_open_the_game_library_where_it_is_and_his_own_row_where_it_isnt(self):
+        # The owner (2026-12-24) chose ES-DE over BMO's own row of games for "show my games"
+        import command_router
+        from systems.games import GameLibrary
+
+        class Supervisor(command_router.SupervisorStub):
+            def __init__(self):
+                self.started = []
+
+            def launch_app(self, name):
+                self.started.append(name)
+                return {"ok": True, "app": name}
+
+        stub = Supervisor()
+        with mock.patch.object(GameLibrary, "frontend_binary", return_value="/opt/ES-DE.AppImage"):
+            for said in ("show my games", "Show me my games.", "what can I play", "let's play a game"):
+                self.assertEqual(command_router.route(said, supervisor=stub)[1], "Launching games.", said)
+        self.assertEqual(stub.started, ["games"] * 4)
+        stub.started.clear()
+        with mock.patch.object(GameLibrary, "frontend_binary", return_value=None):   # no ES-DE on this PC
+            where, said = command_router.route("show my games", supervisor=stub)
+        self.assertEqual((where, stub.started), ("_handle_library_command", []))
+        self.assertTrue(said.startswith(("Here are your games", "I don't have any games yet")), said)
+
     def test_not_these(self):
         for said in ("open games", "open the game library", "play Wind Waker", "close the game", "the game is broken", "what game is this",
                      "games are fun", "play a game of chess with me later", "game over"):

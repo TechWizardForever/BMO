@@ -20,6 +20,7 @@ import config
 from systems.chat import Chat
 from test_heavy_job_2026_12_15 import job_chat, play, project_manager
 from chat_source import chat_source  # noqa: E402
+from windows_skips import every_test_in, full_edition  # noqa: E402
 
 
 def write(pm, relative, text):
@@ -174,6 +175,9 @@ class Engineering(unittest.TestCase):
         messages = [{"role": "user", "content": "go"}, {"role": "tool", "content": "42"}]
         c._nudge(messages, "Take the next step.")
         self.assertEqual(messages[-1], {"role": "system", "content": "Take the next step."})
+
+
+every_test_in(globals(), full_edition("Heavy Coding's project jobs"))
 
 
 if __name__ == "__main__":

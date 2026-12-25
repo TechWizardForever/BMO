@@ -16,7 +16,10 @@ from __future__ import annotations
 import re
 
 _NAME = r"(?:bemo|beemo|bmo|be mo|bima|beema|beemow|be my|bemos)"
-_WAKE = re.compile(rf"^(?:(?:\w{{1,6}})\s+)?{_NAME}\b\s*|^h[a-z]{{0,4}}(?:bemo|beemo|bmo)\b\s*")
+# His name with a misheard "Hey" in front ("A BMO", "Hay BMO"), but never a command's own first word: "play BMO test
+# clip" is a title that starts with BMO (the Windows test, 2026-12-24: it went to a brain, the title cut to "test clip")
+_WAKE = re.compile(rf"^(?:(?!(?:play|watch|show|put|open|start|launch|queue|pick|choose|find)\s)\w{{1,6}}\s+)?{_NAME}\b\s*"
+                   rf"|^h[a-z]{{0,4}}(?:bemo|beemo|bmo)\b\s*")
 _START_FILLER = re.compile(
     r"^(?:um|uh|er|erm|hmm|well|so|okay|ok|alright|all right|now|just|yeah|yes|oh|hey|and|then|please|actually|"
     r"maybe|right|alrighty|okay so|ok so)\s+")

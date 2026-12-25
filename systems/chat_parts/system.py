@@ -397,6 +397,14 @@ class SystemPart:
         except (SupervisorError, AttributeError):
             return False
 
+    def _game_library_open(self):
+        """ES-DE, the game library, is open (the Windows test, 2026-12-24: "close the game library" and "close games"
+        got "That's already closed." and "The game is already closed." while it was)."""
+        try:
+            return "games" in (self.supervisor.status().get("apps") or {})
+        except (SupervisorError, AttributeError):
+            return False
+
     def _handle_downloads_question(self, command):
         """'Hey BMO, how are the downloads?' (installer plan I4); answered from the saved progress."""
         from systems.downloads import DownloadState, is_progress_question, report
@@ -710,6 +718,11 @@ class SystemPart:
                 result = self.supervisor.close_game()
                 self._watch_started_at = None
                 response = "The game is already closed." if result.get("already_stopped") else "Closed the game."
+                if result.get("already_stopped") and re.search(r"\bgames\b", self._plain_words(command)) \
+                        and self._game_library_open():
+                    # "close games" with no game of its own on: the game library, which BMO calls games
+                    result = self.supervisor.close_app("games")
+                    response = "Closed games." if result.get("ok") else "I couldn't close games."
             except SupervisorError:
                 response = "The supervisor is not responding."
             self.state = State.RESPONDING

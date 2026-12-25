@@ -10,6 +10,7 @@ import config
 from systems import coding_memory
 from systems.adapters import Window
 from systems.chat import Chat
+from windows_skips import full_edition  # noqa: E402
 
 GB = 10 ** 9
 HEAVY = "heavy-coding" in config.MODEL_PROFILES
@@ -117,6 +118,7 @@ class HeavyCoding(unittest.TestCase):
         ram.return_value = 25.0
         self.assertEqual(coding_memory.make_room(24.0, lambda q: self.fail("asked with room to spare")), (True, "", []))
 
+    @full_edition('Heavy Coding')
     def test_close_leaves_save_dialog_open_and_checks_process_exit(self):
         adapter = Mock()
         window = Mock(pid=11)
@@ -177,7 +179,6 @@ class HeavyCoding(unittest.TestCase):
             room.assert_not_called()
             self.assertTrue(chat._finish_heavy_switch(target, False, True)[0])
             self.assertEqual(room.call_args.args[0], 24.0)
-
 
 
 class OddDesktops(unittest.TestCase):

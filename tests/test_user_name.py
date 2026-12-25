@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 import config
 from systems import personal_memory as pm
 from systems.chat import Chat
+from windows_skips import linux_only  # noqa: E402
 
 
 class Words(unittest.TestCase):
@@ -63,6 +64,7 @@ class Kept(unittest.TestCase):
         self.assertTrue(context.startswith("Tech Wizard made you."))
         self.assertIn("- my sister's birthday is May 3rd", context)
 
+    @linux_only('file modes')
     def test_private_and_beside_the_notes(self):
         self.notes.set_name("Sam")
         path = Path(self.folder.name) / "memory" / "user.json"

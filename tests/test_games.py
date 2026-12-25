@@ -69,6 +69,18 @@ class WiringTests(unittest.TestCase):
         self.assertFalse(close_game("close the movie"))
         self.assertIn("media_phrases.close_game(command)", chat_source())
 
+    @unittest.skipIf(os.name == "nt", "Windows runs game_launcher.py on BMO's pythonw")
+    def test_the_launcher_script_can_be_run(self):
+        # The live test (2026-12-24): "open the game library" was "Permission denied", the script having been saved
+        # without its run permission (in git since 1.30.0); ES-DE starts games through it too
+        launcher = ROOT / "game_launcher.sh"
+        self.assertTrue(os.access(launcher, os.X_OK), launcher)
+        if shutil.which("git") and (ROOT / ".git").exists():
+            import subprocess
+            listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-s", "game_launcher.sh"], capture_output=True,
+                                    text=True).stdout.split()
+            self.assertEqual(listed[:1], ["100755"])
+
     def test_flatpak_dolphin_may_write_its_save_folder(self):
         # The Flatpak sees home read-only, so saves in ~/.bemo/games/dolphin-user were lost without this.
         self.assertIn('flatpak override --user --filesystem="$BEMO_DATA_DIR/games/dolphin-user" org.DolphinEmu.dolphin-emu',

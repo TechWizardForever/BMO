@@ -17,11 +17,13 @@ import config
 from systems import compaction, handoff
 from test_compaction import chat
 from chat_source import chat_source, method_source  # noqa: E402
+from windows_skips import full_edition, linux_only  # noqa: E402
 
 SOURCE = chat_source()
 
 
 class Stored(unittest.TestCase):
+    @linux_only('file modes')
     def test_a_handoff_is_kept_until_the_notes_change(self):
         folder = Path(__import__("tempfile").mkdtemp())
         data = handoff.record(handoff.load(folder), "coding", text="Battery: 600 Ah.", from_id=40, source="normal",
@@ -50,6 +52,7 @@ class Stored(unittest.TestCase):
             self.assertIn(words, asked)
 
 
+@full_edition("project mode's hand-offs")
 class InAProject(unittest.TestCase):
     def setUp(self):
         self.c = chat()

@@ -19,6 +19,7 @@ from systems.chat import Chat
 from systems.projects import ProjectManager
 from systems.render import FaceRenderer
 from chat_source import chat_source  # noqa: E402
+from windows_skips import full_edition  # noqa: E402
 
 
 def make_manager(root):
@@ -110,6 +111,7 @@ class Trash(unittest.TestCase):
             self.assertNotIn(forbidden, body)
 
 
+@full_edition('projects')
 class TheList(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()

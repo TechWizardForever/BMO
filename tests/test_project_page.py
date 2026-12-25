@@ -25,6 +25,7 @@ from systems.persistence import MemoryStore
 from systems.projects import ProjectManager
 from systems.typing_box import Clicked, TypingBox
 from chat_source import chat_source, methods_text  # noqa: E402
+from windows_skips import full_edition  # noqa: E402
 
 SOURCE = chat_source()
 STEPS = [("Measure the wall space", "Main"), ("Design the bracket", "Engineering"), ("Write the cut list script", "Coding"),
@@ -97,6 +98,7 @@ class WhatItShows(unittest.TestCase):
         self.assertEqual((shown["now"], shown["hint"]), ("Every step of the plan is done.", "Say: add a step, or go back"))
 
 
+@full_edition('project mode')
 class Saying(unittest.TestCase):
     def chat(self):
         root = Path(tempfile.mkdtemp())

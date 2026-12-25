@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 import config  # noqa: E402
 from systems import downloads, updates, vision_upgrade as vu  # noqa: E402
+from windows_skips import every_test_in, full_edition  # noqa: E402
 
 
 class Files(http.server.BaseHTTPRequestHandler):
@@ -368,6 +369,9 @@ class Upgrade(unittest.TestCase):
         except FileNotFoundError:
             self.skipTest("no tesseract")
         self.assertIn(vu.CHECK_NUMBER, read)
+
+
+every_test_in(globals(), full_edition('the vision brain'))
 
 
 if __name__ == "__main__":
