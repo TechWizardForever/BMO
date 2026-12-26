@@ -41,6 +41,15 @@ class StandbyBrainTests(unittest.TestCase):
             supervisor._enter_standby(self.service)
         self.assertEqual(self.unloads, [1])
 
+    def test_with_no_brain_loaded_it_says_so(self):
+        # The Windows test (2026-12-25) logged "keeping the brain loaded for 60 minutes" when none had loaded
+        for loaded, said in (([], "Standby: no brain loaded to keep"), (["nemotron-lite:4b"], "keeping the brain")):
+            self.service._loaded_ollama_models = lambda: loaded
+            with mock.patch.object(config, "STANDBY_KEEP_BRAIN_MINUTES", 60.0), \
+                    self.assertLogs("bemo-supervisor", "INFO") as logs:
+                supervisor._enter_standby(self.service)
+            self.assertIn(said, "\n".join(logs.output))
+
     def test_wired_in(self):
         src = (ROOT / "supervisor.py").read_text()
         self.assertEqual(src.count("_enter_standby(service)"), 2)        # "go to sleep", and Esc

@@ -287,6 +287,8 @@ def _day_and_time(rest: str, now: datetime, past_too: bool = False):
         spans.append(found.span())
         break
     clock = re.search(rf" at (?P<clock>{_CLOCK})(?= )", rest)
+    if day == today and groups.get("weekday") and not clock and not part:
+        day += timedelta(days=7)   # "by Friday" said on a Friday: next Friday (2026-12-25: no day was set at all)
     if clock:
         spans.append(clock.span())
         if day is None:

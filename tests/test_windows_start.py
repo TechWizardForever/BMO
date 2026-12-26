@@ -144,7 +144,8 @@ class LauncherTest(unittest.TestCase):
     def test_awake_starts_him_with_his_face_up(self):
         FakeClient.answers = [False]
         self.assertEqual(self.run_it("--awake"), 0)
-        self.assertNotIn("--standby", self.started[0][0])
+        # with his "Hey BMO" listener too (the Windows test, 2026-12-25: closed, he couldn't be woken till sign-in)
+        self.assertEqual(self.started[0][0][1:5], ["supervisor.py", "run", "--standby", "--awake"])
 
     def test_clicked_in_the_start_menu_it_lets_his_face_come_to_the_front(self):
         # The Windows test (2026-12-24): his face came up behind File Explorer. A plain start at sign-in opens none.
@@ -204,7 +205,7 @@ class LauncherTest(unittest.TestCase):
         with mock.patch.object(bmo_windows, "wait_gone", waited.append):
             self.run_it("--awake", "--after", "4242")
         self.assertEqual(waited, [4242])
-        self.assertNotIn("--standby", self.started[0][0])
+        self.assertEqual(self.started[0][0][1:5], ["supervisor.py", "run", "--standby", "--awake"])
 
     def test_an_update_that_is_due_is_finished_else_missing_downloads_come(self):
         due = {"now": True}

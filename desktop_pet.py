@@ -86,6 +86,7 @@ class PetWindow:
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.mode, self.helper = pet_window.see_through(self.root)
+        pet_window.never_takes_the_keyboard(self.root)
         background = pet_window.KEY if self.mode == "key" else "#%02x%02x%02x" % pf.FACE_BACKGROUND[:3]
         size = max(frames.images[n].width for n in frames.names), max(frames.images[n].height for n in frames.names)
         self.width, self.height = size[0] * scale, size[1] * scale

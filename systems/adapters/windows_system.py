@@ -74,6 +74,31 @@ def recycle(path, shell=None, kernel=None) -> None:
         raise OSError(f"Windows couldn't move {os.path.basename(path)} to the Recycle Bin (code {result})")
 
 
+FOLDERID_DOCUMENTS = "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}"
+
+
+def documents_folder(shell32=None, ole32=None) -> Path | None:
+    """The person's Documents as Windows has it: moved into OneDrive it isn't %USERPROFILE%\\Documents (the Windows
+    test, 2026-12-25). None when Windows can't say."""
+    import ctypes
+    import uuid
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16),
+                    ("Data4", ctypes.c_ubyte * 8)]
+
+    if shell32 is None:
+        shell32, ole32 = ctypes.windll.shell32, ctypes.windll.ole32
+    folder = GUID.from_buffer_copy(uuid.UUID(FOLDERID_DOCUMENTS).bytes_le)
+    found = ctypes.c_wchar_p()
+    if shell32.SHGetKnownFolderPath(ctypes.byref(folder), 0, None, ctypes.byref(found)) != 0:
+        return None
+    try:
+        return Path(found.value) if found.value else None
+    finally:
+        ole32.CoTaskMemFree(found)
+
+
 def open_with_default(path, start=None) -> None:
     (start or os.startfile)(os.path.abspath(str(path)))
 

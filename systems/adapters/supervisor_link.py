@@ -9,10 +9,12 @@ tests. The messages are the same either way: one JSON line each way.
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 import secrets
 import socket
 import socketserver
+import sys
 from pathlib import Path
 
 
@@ -24,6 +26,16 @@ def use_tcp(env=None) -> bool:
 class _Threaded(socketserver.ThreadingMixIn):
     daemon_threads = True
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        """A part of BMO gone mid-request (his face closing, WinError 10054) is one line in the Supervisor's log, not
+        socketserver's traceback in his start log (the Windows test, 2026-12-25); anything else as before."""
+        error = sys.exc_info()[1]
+        if isinstance(error, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            logging.getLogger("bemo-supervisor").info("Supervisor client went away mid-request (%s)",
+                                                      type(error).__name__)
+            return
+        super().handle_error(request, client_address)
 
 
 def _write_private(path: Path, text: str) -> None:

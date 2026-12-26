@@ -89,7 +89,7 @@ PERSONAL_NOTES_PATH = DATA_ROOT / "memory" / "notes.json"
 BMO_CREATOR = "Tech Wizard"  # who made him: every brain is told, and he says it himself when asked
 PROJECTS_ROOT = DATA_ROOT / "projects"
 TASKS_ROOT = DATA_ROOT / "tasks"
-APP_VERSION = "supervisor-v1.46.1-windows-fixes"
+APP_VERSION = "supervisor-v1.46.2-windows-round2"
 
 # Raw messages stay indefinitely on disk. New sessions start with an empty
 # live prompt. Historical summary and archive hits are retrieved on recall.
@@ -1319,7 +1319,9 @@ LITE_MODEL = os.environ.get("BEMO_LITE_MODEL", "nemotron-lite:4b")
 # Its own file, where there's no Ollama to keep it (Windows): the installer downloads it here
 LITE_FILE = ENGINE_ROOT / "models" / "nemotron-3.5-bolt-e4b" / "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf"
 LITE_CONTEXT = 8192
-LITE_MIN_FREE_GIB = 8.0
+# 7 GiB, not 8 (2026-12-25): on a 16 GB Windows PC 7.1 to 7.6 GiB was free with his face up, so at 8 his brain never
+# loaded. Its file is 5.76 GiB, which leaves about 1.2 GiB for the context and its work.
+LITE_MIN_FREE_GIB = 7.0
 LITE_PLAY = ("You love games, songs and make-believe: when asked, sing a short made-up song or play along. "
              "Only offer to do things when they fit what was asked. ")
 

@@ -478,6 +478,7 @@ class RealWindowsPassingARoomAlong(unittest.TestCase):
     def window(self, name):
         places = app.Places(Path(tempfile.mkdtemp()) / "s.json", ask_port=self.ask, to="127.0.0.1", host="127.0.0.1",
                             relay_ports=(0,))
+        places.remember_firewall_asked()   # a PC that has opened rooms before: Windows' own question is behind it
         self.windows[name] = app.DrawingChat(places, name, ask_name=False)
         return self.windows[name]
 

@@ -63,7 +63,7 @@ class VoiceSessionGate:
         # First accept the canonical configured forms exactly.
         for phrase in self.wake_aliases:
             match = re.match(
-                rf"^\s*{re.escape(phrase)}\b[\s,.:;!\-]*",
+                rf"^\s*{re.escape(phrase)}\b[\s,.:;!?\-]*",
                 cleaned,
                 flags=re.IGNORECASE,
             )
@@ -102,7 +102,9 @@ class VoiceSessionGate:
     @classmethod
     def _is_wake_residue(cls, text: str) -> bool:
         tokens = re.findall(r"[a-z'\-]+", str(text or "").lower())
-        return bool(tokens) and all(cls._WAKE_RESIDUE.match(token) for token in tokens)
+        if not tokens:   # "Hey BMO?" or "Hey BMO..." went to his brain as the request "?" (the Windows test, 2026-12-25)
+            return not re.search(r"[0-9]", str(text or ""))
+        return all(cls._WAKE_RESIDUE.match(token) for token in tokens)
 
     def parse(self, text: str, *, preserve_lines=False) -> tuple[bool, str]:
         """Return (woke, command) without changing session state.

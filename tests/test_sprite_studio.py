@@ -160,16 +160,21 @@ class Studio(unittest.TestCase):
         (home / "Documents").mkdir(parents=True)
         try:
             studio_app._zenity = lambda *args: asked.append(args)   # cancelled
+            # Windows' own Documents first (2026-12-25: moved into OneDrive, it isn't the one in the home folder)
+            onedrive = home / "OneDrive" / "Documents"
+            onedrive.mkdir(parents=True)
             with mock.patch.object(studio_app.Path, "home", lambda: home), \
                     mock.patch.object(studio_app, "_zenity_missing", return_value=False):   # a box, cancelled
-                for name in ("posix", "nt"):
-                    with mock.patch.object(studio_app.os, "name", name):
+                for name, known in (("posix", None), ("nt", None), ("nt", onedrive)):
+                    with mock.patch.object(studio_app.windows_system, "documents_folder", return_value=known), \
+                            mock.patch.object(studio_app.os, "name", name):
                         self.studio.export(robo.slug)
         finally:
             studio_app._zenity = real
         self.assertEqual([[arg for arg in args if arg.startswith(("--filename=", "--file-filter="))] for args in asked],
                          [[f"--filename={home / 'robo.zip'}", "--file-filter=*.zip"],
-                          [f"--filename={home / 'Documents' / 'robo.zip'}", "--file-filter=*.zip"]])
+                          [f"--filename={home / 'Documents' / 'robo.zip'}", "--file-filter=*.zip"],
+                          [f"--filename={onedrive / 'robo.zip'}", "--file-filter=*.zip"]])
 
     def test_every_screen_draws_at_any_size(self):
         robo = self.studio.library.create("Robo")

@@ -9,6 +9,10 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 PY="${BEMO_TEST_PYTHON:-$ROOT/.venv/bin/python}"  # another Python folder to test with (BMO's own Python, 2026-12-22)
 TMP_DATA="$(mktemp -d)"
 trap 'rm -rf "$TMP_DATA"' EXIT
+# The tests' own temporary files go in it too, so they go when the run ends. Left in /tmp, the next boot cleared them
+# before the desktop came up: 238,000 files from one day's runs, up to two minutes of black screen (2026-12-24).
+export TMPDIR="$TMP_DATA/tmp"
+mkdir -p "$TMPDIR"
 export BEMO_TEST_CODE_ROOT="$ROOT" BEMO_DATA_DIR="$TMP_DATA" PYTHONDONTWRITEBYTECODE=1
 HALF=$(( $(nproc 2>/dev/null || echo 2) / 2 ))
 JOBS="${BEMO_TEST_JOBS:-$(( HALF < 1 ? 1 : HALF > 8 ? 8 : HALF ))}"

@@ -1617,7 +1617,8 @@ class Chat(CadPart, SpeakingPart, MemoryPart, TimeWeatherPart, HearingPart, Medi
     def _confirm_by_voice(self, question, *, tag, target, extra_yes=(), extra_no=(), timeout=None):
         """Speak a yes/no question and wait for the owner's answer.
 
-        A bare "no" declines (always safe); "yes" needs the Hey Bemo prefix.
+        A bare "no" declines (always safe); "yes" needs the Hey Bemo prefix, except for a brain switch or the weather
+        town.
         Silence, timeout, or a missing microphone all mean NO.
         """
         source = self._active_microphone
@@ -1696,7 +1697,10 @@ class Chat(CadPart, SpeakingPart, MemoryPart, TimeWeatherPart, HearingPart, Medi
                 # A brain switch BMO just asked about takes a plain "yes" (decided 2026-10-19:
                 # "yes" was refused twice). Everything else (computer actions, replacing files) still
                 # needs "Hey BMO, yes".
-                if not woke and tag != "MODEL_APPROVAL":
+                # Questions that change only his own settings take a bare "yes" too: saving the weather town (the
+                # Windows test, 2026-12-25: its "yes" was refused). Anything acting on the computer or on files still
+                # needs "Hey BMO, yes", so the TV can't approve it.
+                if not woke and tag not in {"MODEL_APPROVAL", "WEATHER_LOCATION"}:
                     logger.info("{} ignored unprefixed yes; Hey Bemo, yes is required", tag)
                     if not hinted:
                         hinted = True

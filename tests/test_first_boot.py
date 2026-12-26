@@ -472,7 +472,8 @@ class WiringTests(unittest.TestCase):
             self.assertTrue(supervisor._first_boot_open())
         finally:
             fb.FirstBootState.default = original
-        self.assertIn('service.request_start_bemo("first_boot")', (ROOT / "supervisor.py").read_text())
+        self.assertIn("reason = _start_reason(standby, awake, _first_boot_open)", (ROOT / "supervisor.py").read_text())
+        self.assertEqual(supervisor._start_reason(True, False, lambda: True), "first_boot")
 
 
 if __name__ == "__main__":

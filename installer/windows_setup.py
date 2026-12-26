@@ -13,6 +13,7 @@ can be uninstalled. Everything is for this person only: no administrator needed.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -272,7 +273,33 @@ def stop_bmo(processes=None, keep=None, wait=None) -> int:
     return len(stopped)
 
 
+ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x00000001, 0x00000002
+
+
+@contextlib.contextmanager
+def kept_awake(kernel=None):
+    """The PC awake, its screen on, while BMO installs: on the Windows test (2026-12-24) a laptop on battery went to
+    sleep twice partway through the 6.2 GB brain, and Windows cut its network."""
+    try:
+        if kernel is None:
+            import ctypes
+            kernel = ctypes.windll.kernel32
+        kernel.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+    except (AttributeError, OSError):   # not on Windows (the tests), or no kernel32: it installs as before
+        kernel = None
+    try:
+        yield
+    finally:
+        if kernel is not None:
+            kernel.SetThreadExecutionState(ES_CONTINUOUS)
+
+
 def install(args) -> int:
+    with kept_awake():
+        return _install(args)
+
+
+def _install(args) -> int:
     # pip's download cache inside BMO's folder (several GB of packages): used again on a repair, gone on uninstall
     os.environ.setdefault("PIP_CACHE_DIR", str(windows_install.DOWNLOADS / "pip"))
     stop_bmo()   # a BMO that's running holds his packages and programs open, and Windows can't replace those
@@ -285,7 +312,9 @@ def install(args) -> int:
     say("Putting BMO in the Start menu...")
     add_entries()
     open_first_boot()
-    say("BMO is installed. He starts when you sign in to Windows; say \"Hey BMO\" to wake him up.")
+    # Windows starts what runs at sign-in a while after the desktop comes up: on the test PC his "Hey BMO" worked about
+    # a minute after it (2026-12-25)
+    say("BMO is installed. He starts about a minute after you sign in to Windows; then say \"Hey BMO\" to wake him up.")
     if not args.no_start:
         start_bmo()
     return 0
@@ -304,13 +333,16 @@ def uninstall(args, box=None) -> int:
     remove_entries()
     remove_video_folders()
     data = windows_install.data_root()
+    rooms_opened = _firewall_asked(data)
     last = []
     if args.everything:
         shutil.rmtree(data, ignore_errors=True)
     else:
         last.append(f"His memories and settings stay in {data} (delete that folder to remove them too).")
-    # This Python runs from BMO's folder, so the folder goes once it has stopped: a small batch file outside it tries
-    # for half a minute, then removes itself.
+    if rooms_opened:   # Windows' own rules, which only an administrator can take off (the Windows test, 2026-12-25)
+        last.append(FIREWALL_RULES_LEFT)
+    # This Python runs from BMO's folder, so the folder goes once it has stopped: a small batch file outside it waits
+    # for that, removes the folder, then removes itself.
     remove_later(HOME)
     last.append("BMO is uninstalled.")
     for line in last:
@@ -320,14 +352,37 @@ def uninstall(args, box=None) -> int:
     return 0
 
 
-def message_box(text: str) -> None:
+FIREWALL_RULES_LEFT = ("Windows keeps the firewall rules it made when a drawing chat room opened. To take them off: "
+                       "Windows Security, Firewall & network protection, Allow an app through firewall, then Python "
+                       "(it needs an administrator).")
+
+
+def _firewall_asked(data: Path) -> bool:
+    try:
+        return bool(json.loads((data / "drawing-chat.json").read_text(encoding="utf-8")).get("firewall_asked"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def message_box(text: str, user32=None) -> None:
     import ctypes
-    ctypes.windll.user32.MessageBoxW(None, text, NAME, 0x40 | 0x10000)   # MB_ICONINFORMATION, MB_SETFOREGROUND
+    user32 = user32 or ctypes.windll.user32
+    try:   # in real pixels, so a screen at 125% or 150% doesn't stretch it blurry (the Windows test, 2026-12-25)
+        from systems.adapters import windows_display
+        windows_display.ask_for_real_pixels(user32)
+    except (ImportError, AttributeError, OSError):
+        pass
+    user32.MessageBoxW(None, text, NAME, 0x40 | 0x10000)   # MB_ICONINFORMATION, MB_SETFOREGROUND
 
 
-def remove_later(folder: Path, popen=subprocess.Popen) -> Path:
+def remove_later(folder: Path, popen=subprocess.Popen, pid: int | None = None) -> Path:
+    """His folder, removed once this uninstaller (its Python runs from the folder) has ended, however long its box
+    stays open: tried for 30 s from the start, a box left open longer left the folder (the Windows test, 2026-12-25)."""
     script = Path(os.environ.get("TEMP") or Path.home()) / "bmo-uninstall.cmd"
-    lines = ["@echo off", "set /a tries=0", ":again", f'if not exist "{folder}" goto done',
+    pid = int(pid or os.getpid())
+    waiting = (f'tasklist /fi "PID eq {pid}" /fo csv /nh 2>nul | find """{pid}""" >nul && '
+               f'(ping -n 2 127.0.0.1 >nul & goto wait)')
+    lines = ["@echo off", ":wait", waiting, "set /a tries=0", ":again", f'if not exist "{folder}" goto done',
              f'rmdir /s /q "{folder}" 2>nul', "set /a tries+=1", "if %tries% geq 30 goto done",
              "ping -n 2 127.0.0.1 >nul", "goto again", ":done", 'del "%~f0"']
     script.write_bytes(("\r\n".join(lines) + "\r\n").encode("utf-8"))

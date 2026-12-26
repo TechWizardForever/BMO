@@ -11,6 +11,8 @@ import pygame
 
 from systems import characters as ch
 from systems import pixel_frames as pf
+from systems.adapters import windows_system
+from systems.quiet_failures import noted
 from systems.sprite_studio import look
 from systems.sprite_studio.editor import FrameEditor, _zenity
 from systems.sprite_studio.face_preview import FacePreview
@@ -450,8 +452,14 @@ class Studio:
 
     def export(self, slug):
         character = self.library.get(slug)
-        # Documents on Windows, where a home folder isn't somewhere people keep files; its type shown (2026-12-24)
+        # Documents on Windows, where a home folder isn't somewhere people keep files; its type shown (2026-12-24).
+        # Asked of Windows, which may keep it in OneDrive (2026-12-25)
         documents = Path.home() / "Documents"
+        if os.name == "nt":
+            try:
+                documents = windows_system.documents_folder() or documents
+            except (AttributeError, OSError):
+                noted("sprite_studio.export")
         default = (documents if os.name == "nt" and documents.is_dir() else Path.home()) / f"{character.slug}.zip"
         chosen = _zenity("--file-selection", "--save", "--confirm-overwrite", f"--filename={default}",
                          "--title=Save the character as a .zip", "--file-filter=*.zip")

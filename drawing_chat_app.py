@@ -139,6 +139,9 @@ def internet_rooms(base: str, settings_path: Path) -> list:
     return rooms
 
 
+FIREWALL_NOTE = ("Windows will ask if Python may use the network. Allow it so other PCs at home can join, then click "
+                 "Open my own room again.")
+
 class Places:
     """Where rooms are, for the window: at home (BMOs answering on the home network) and on the relay on the internet
     this BMO has joined before. look() searches in the background, open() and take_over() make a room, client() joins
@@ -155,6 +158,17 @@ class Places:
             safe_files.write_json(self.settings, {**_settings(self.settings), "name": name})
         except OSError:
             noted("drawing_chat_app.remember_name")
+
+    def asked_by_the_firewall(self) -> bool:
+        """A room was opened on this PC before, so Windows has asked its firewall question already."""
+        return bool(_settings(self.settings).get("firewall_asked"))
+
+    def remember_firewall_asked(self) -> None:
+        from systems import safe_files
+        try:
+            safe_files.write_json(self.settings, {**_settings(self.settings), "firewall_asked": True})
+        except OSError:
+            noted("drawing_chat_app.remember_firewall_asked")
 
     def look(self, on_found) -> None:
         """on_found(rooms), from its own thread: the rooms at home and on the internet (None: no network to ask)."""
@@ -231,6 +245,7 @@ class DrawingChat:
         self.paper = pygame.Surface(self.canvas.size)
         self.token, self.me = uuid.uuid4().hex, uuid.uuid4().hex[:8]    # this window's own, in every room
         self.typed, self.name = typed, None if ask_name else dc.given_name(typed)
+        self.windows, self._firewall_noted = os.name == "nt", False
         self.view, self.status, self.then = ("lobby" if self.name else "name"), "", None
         self.rooms, self.next_look, self.looking = None, 0.0, False
         self.place, self.relay, self.client = None, None, None           # the room it's in, and its relay if it runs it
@@ -291,12 +306,21 @@ class DrawingChat:
         self._enter(place, None)
 
     def open_room(self) -> None:
+        # The first room opened on Windows brings Windows' own firewall question (the Windows test, 2026-12-25): said
+        # first, and the next click opens the room
+        windows = self.windows
+        if windows and not self._firewall_noted and not getattr(self.places, "asked_by_the_firewall", lambda: True)():
+            self._firewall_noted = True
+            self.status = FIREWALL_NOTE
+            return
         try:
             place, relay = self.places.open()
         except OSError:
             noted("drawing_chat_app.open_room")
             self.status = "A room couldn't be opened on this PC."
             return
+        if windows:
+            getattr(self.places, "remember_firewall_asked", lambda: None)()
         self._enter(place, relay)
 
     # --- in a room --------------------------------------------------------------------------------------------

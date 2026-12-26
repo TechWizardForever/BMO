@@ -25,6 +25,7 @@ Nothing heard is logged or kept: only whether the phrase matched and how loud it
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -39,6 +40,7 @@ from pathlib import Path
 
 import numpy as np
 from systems import programs
+from systems.quiet_failures import noted
 
 RATE = 16000
 RECORD_SECONDS = 5.0
@@ -152,10 +154,16 @@ def heard_phrase(text: str | None) -> bool:
 
 def spoken_device(description: str) -> str:
     """'Scarlett Solo (3rd Gen.) Analog Stereo' -> 'Scarlett Solo'; 'ATR4650-USB Mono' -> 'ATR4650 USB';
-    the motherboard's 'HD Audio Controller' -> its microphone socket."""
-    if re.search(r"\b(?:hd audio|built-in|internal)\b", str(description or ""), re.I):
+    the motherboard's 'HD Audio Controller' -> its microphone socket. Windows names the device in brackets after
+    what it is: 'Microphone (2- ATR4650-USB)' -> 'ATR4650 USB' (the "2- " when it came back on another port; the
+    Windows test, 2026-12-25, heard it said as just "the Microphone")."""
+    text = str(description or "microphone")
+    if re.search(r"\b(?:hd audio|built-in|internal)\b", text, re.I):
         return "computer's own microphone socket"
-    name = re.sub(r"\([^)]*\)", " ", str(description or "microphone"))
+    windows = re.fullmatch(r"\s*(?:microphone|mic|headset|line in)\b[^(]*\((?:\s*\d+\s*-\s*)?(.+)\)\s*", text, re.I)
+    if windows:
+        text = re.sub(r"\((?:R|TM|C)\)", "", windows.group(1), flags=re.I)
+    name = re.sub(r"\([^)]*\)", " ", text)
     name = re.sub(r"\b(?:analog|digital|stereo|mono|fallback|input|multichannel)\b", " ", name, flags=re.I)
     name = re.sub(r"[-_]+", " ", name)
     return re.sub(r"\s+", " ", name).strip() or "microphone"
@@ -220,6 +228,12 @@ class VoiceStep:
     WAKES, WAKE_SECONDS, TALK_SECONDS = 6, 2.5, 10.0
 
     def run(self, io) -> StepResult:
+        # The microphone stays open for all of it: opened for each one, it started listening 0.6 to 1.2 s after "Go.",
+        # when a "Hey BMO" said straight away was mostly over (the Windows test, 2026-12-25: 4 of 8 not heard)
+        with getattr(io, "microphone_kept_open", contextlib.nullcontext)():
+            return self._run(io)
+
+    def _run(self, io) -> StepResult:
         io.say("Now let me learn your voice, so I wake up for you and not for the TV. Each time I say go, "
                f"say: Hey BMO. We'll do it {self.WAKES} times.")
         wakes, misses = [], 0
@@ -906,6 +920,43 @@ def record_default(seconds: float, audio=None) -> bytes:
             audio.terminate()
 
 
+class OpenMicrophone:
+    """The microphone BMO listens on, opened once for recordings one after another (Windows' PortAudio). Each one
+    starts with what came in since the last, left out: BMO's own "Go." among it."""
+
+    def __init__(self, audio=None):
+        import config
+        self._made = audio is None
+        if self._made:
+            import pyaudio
+            audio = pyaudio.PyAudio()
+        self.audio = audio
+        try:
+            self.stream = audio.open(format=PA_INT16, channels=1, rate=RATE, input=True, frames_per_buffer=1024,
+                                     input_device_index=getattr(config, "DEVICE_INDEX", None))
+        except Exception:
+            if self._made:
+                audio.terminate()
+            raise
+
+    def record(self, seconds: float) -> bytes:
+        waiting = self.stream.get_read_available()
+        if waiting:
+            self.stream.read(waiting, exception_on_overflow=False)
+        wanted, data = int(RATE * seconds), bytearray()
+        while len(data) < wanted * 2:
+            data.extend(self.stream.read(min(1024, wanted - len(data) // 2), exception_on_overflow=False))
+        return bytes(data)
+
+    def close(self) -> None:
+        try:
+            self.stream.stop_stream()
+            self.stream.close()
+        finally:
+            if self._made:
+                self.audio.terminate()
+
+
 def record_sources(names: list[str], seconds: float, popen=programs.popen) -> dict[str, bytes]:
     """Record every input at once (16 kHz mono), so one "Hey BMO, hello" tests them all."""
     wanted = int(RATE * seconds) * 2
@@ -949,6 +1000,7 @@ class ChatIO:
         # Windows (2026-12-23): its own sound settings, and only the default microphone is recorded (PortAudio's
         # devices aren't named the way Windows' sound settings name them), with no parec there
         self.windows = windows
+        self._open_microphone = None
         self.wifi = wifi or Wifi()
         self.view = getattr(chat, "setup_view", None) or SetupView()
 
@@ -1057,12 +1109,28 @@ class ChatIO:
         finally:
             self.chat.state = State.THINKING
 
+    @contextlib.contextmanager
+    def microphone_kept_open(self, opener=OpenMicrophone):
+        """On Windows, one open microphone for the recordings made meanwhile (if it can't open, each opens its own)."""
+        if self.windows and self._open_microphone is None:
+            try:
+                self._open_microphone = opener()
+            except Exception:
+                noted("first_boot.ChatIO.microphone_kept_open")
+        try:
+            yield
+        finally:
+            kept, self._open_microphone = self._open_microphone, None
+            if kept is not None:
+                kept.close()
+
     def record_voice(self, seconds: float):
         """The default microphone, for voice enrollment (kept in memory only)."""
         from systems.chat import State
         self.chat.state = State.LISTENING
         try:
-            pcm = (record_default(seconds) if self.windows else
+            pcm = (self._open_microphone.record(seconds) if self._open_microphone is not None else
+                   record_default(seconds) if self.windows else
                    record_sources(["@DEFAULT_SOURCE@"], seconds).get("@DEFAULT_SOURCE@", b""))
         finally:
             self.chat.state = State.THINKING

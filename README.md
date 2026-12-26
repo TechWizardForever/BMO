@@ -76,7 +76,7 @@ screensavers when nobody's using him. He also updates himself from this repo, bu
 - 32 GB of RAM and a CPU with AVX2 (8 threads or more is better). Everything runs on the CPU, so no graphics
   card needed.
 - Around 100 GB of free space. The brains alone are about 78 GB.
-- Or BMO Lite (`./install.sh --lite`): one smaller brain and no project mode, for a PC with 16 GB of RAM (8 GB free
+- Or BMO Lite (`./install.sh --lite`): one smaller brain and no project mode, for a PC with 16 GB of RAM (7 GB free
   while he runs) and around 20 GB of free space.
 - A mic, speakers, and internet for the install.
 

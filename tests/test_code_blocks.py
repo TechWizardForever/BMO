@@ -331,7 +331,7 @@ class SwitchWordingTests(unittest.TestCase):
     def test_plain_yes_only_for_brain_switches(self):
         src = chat_source()
         body = methods_text('_confirm_by_voice', source=src)
-        self.assertIn('if not woke and tag != "MODEL_APPROVAL":', body)
+        self.assertIn('if not woke and tag not in {"MODEL_APPROVAL", "WEATHER_LOCATION"}:', body)   # the weather town too (2026-12-25)
         self.assertIn('"Would you like me to switch to {label}? Say yes or no."', src)
         # Replacing a file still needs the wake prefix.
         self.assertIn('tag="CODE_OVERWRITE"', src)

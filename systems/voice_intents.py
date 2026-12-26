@@ -17,9 +17,11 @@ _NAME = r"(?:bemo|beemo|bmo|be mo|bima|beema|beemow|nemo|yemo)"
 # "bemo switched to maine" (live 2026-10-19).
 # Fillers count only before the name: "a little quieter" keeps its "a" (V3 bench, 2026-10-19).
 _WAKE_RESIDUE = re.compile(rf"^(?:(?:hey|he|hi|hit|a|okay|ok)\s+)*{_NAME}\s+")
-# Words that don't change what is asked: "you need to switch to coding brain" (live 2026-10-19).
+# Words that don't change what is asked: "you need to switch to coding brain" (live 2026-10-19), and the sounds people
+# start with: "Oh, open calculator." went to his brain (the Windows test, 2026-12-25), and "Oh. Set a timer for one
+# minute." too, with Whisper's full stop (live, the same day).
 _FILLERS = re.compile(r"^(?:(?:can|could|would|will) you|please|i need you to|you need to|i want you to|"
-                      r"okay so|so|um|uh|now|just)\s+")
+                      r"okay so|so|um|uh|oh|ah|aah|hmm|hm|mm|er|erm|now|just)\.?\s+")
 _VERB_FORMS = {"switched": "switch", "switching": "switch", "switches": "switch", "swapped": "swap",
                "swapping": "swap", "changed": "change", "closed": "close", "opened": "open"}
 # heard -> meant, for matching only. (where it was heard)

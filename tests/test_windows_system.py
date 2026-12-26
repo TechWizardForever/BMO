@@ -23,7 +23,10 @@ class FakeShell:
 
     def SHFileOperationW(self, ref):
         operation = ref._obj
-        listed = ctypes.wstring_at(operation.pFrom, len(operation.pFrom) + 2)
+        # The list as Windows reads it, from the address in pFrom. Reading the field gives a new copy that ends at its
+        # first \0, and reading two past that went beyond the copy: garbage with a longer temporary path (2026-12-24).
+        start = ctypes.c_void_p.from_address(ctypes.addressof(operation) + type(operation).pFrom.offset).value
+        listed = ctypes.wstring_at(start, len(operation.pFrom) + 2)
         self.seen.append((operation.wFunc, listed, operation.fFlags))
         operation.fAnyOperationsAborted = self.aborted
         return self.result

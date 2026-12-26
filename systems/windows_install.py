@@ -9,6 +9,7 @@ BMO's packages are in."""
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -167,19 +168,27 @@ def installed(piece: Piece) -> bool:
 def fetch(piece: Piece, target: Path, progress=None, opener=urllib.request.urlopen, tries: int = 3,
           sleep=time.sleep) -> Path:
     """The piece's file at target, downloaded (going on from target.part) and checked. Raises DownloadError when it
-    doesn't match its SHA-256 or can't be downloaded."""
+    doesn't match its SHA-256 or can't be downloaded. A try that brought more of the file doesn't count as one of the
+    tries, and a file cut short keeps its .part, so the next run goes on from there."""
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_file() and target.stat().st_size == piece.size and sha256_of(target) == piece.sha256:
         return target
     part = target.with_name(target.name + ".part")
-    for attempt in range(1, tries + 1):
+    failed = 0
+    while True:
+        before = part.stat().st_size if part.is_file() else 0
         try:
             _download(piece, part, progress, opener)
             break
-        except OSError as exc:   # urllib's errors are OSErrors: no connection, a reset, a timeout
-            if attempt == tries:
+        except (OSError, http.client.HTTPException) as exc:   # no connection, a reset, a timeout, a cut-short reply
+            failed = 0 if part.is_file() and part.stat().st_size > before else failed
+            failed += 1
+            if failed >= tries:
+                have = part.stat().st_size if part.is_file() else 0
+                if have:   # kept: the next run goes on from here
+                    raise DownloadError(f"{piece.what} stopped downloading at {have * 100 // piece.size}%") from exc
                 raise DownloadError(f"{piece.what} didn't download: {exc}") from exc
-            sleep(5 * attempt)
+            sleep(5 * failed)
     if part.stat().st_size != piece.size or sha256_of(part) != piece.sha256:
         part.unlink()
         raise DownloadError(f"{piece.what} didn't match its published checksum, so it wasn't used")
@@ -204,6 +213,12 @@ def _download(piece: Piece, part: Path, progress, opener) -> None:
                 have += len(chunk)
                 if progress:
                     progress(piece, have)
+    if have < piece.size:   # a closed connection reads as the end, with no error (the Windows test, 2026-12-24)
+        raise CutShort(f"the reply ended at {have:,} of {piece.size:,} bytes")
+
+
+class CutShort(ConnectionError):
+    """The server's reply ended before the whole file came."""
 
 
 def unpack(piece: Piece, archive: Path, run=subprocess.run) -> None:

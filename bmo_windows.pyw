@@ -105,7 +105,10 @@ def main(argv=None, popen=subprocess.Popen, sleep=time.sleep, clock=time.monoton
                 noted("bmo_windows.before_start")
                 log(f"getting ready didn't work: {exc!r}")
             python = console_python()
-            command = [python, "supervisor.py", "run", *([] if awake else ["--standby"]), "--", python, "__init__.py"]
+            # Always with his "Hey BMO" listener: one started awake had none, so once his face was closed he couldn't be
+            # woken until the next sign-in (the Windows test, 2026-12-25). --awake brings his face up at once too.
+            command = [python, "supervisor.py", "run", "--standby", *(["--awake"] if awake else []), "--", python,
+                       "__init__.py"]
             with open_log(Path(config.SUPERVISOR_LOG_DIR)) as log:
                 child = popen(command, cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                               creationflags=CREATE_NO_WINDOW)

@@ -168,7 +168,7 @@ class TimeWeatherPart:
         if place is None:
             return self._say_local(command, f"I couldn't find a place called {query}. Try a town and state, or a ZIP code.")
         approved = self._confirm_by_voice(
-            f"I found {place.spoken}. Should I use that for the weather? Say Hey BMO, yes, or just say no.",
+            f"I found {place.spoken}. Should I use that for the weather? Say yes or no.",   # a bare yes does (2026-12-25)
             tag="WEATHER_LOCATION", target=place.spoken,
         )
         if not approved:

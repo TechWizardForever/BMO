@@ -9,11 +9,31 @@ import time
 from loguru import logger
 from pathlib import Path
 from systems.apps import spoken_app_name
+from systems.quiet_failures import noted
 from systems.stt_guard import implausible_speech_rate
 from systems.stt_guard import is_runaway_repetition
 from voice_commands import VoiceSessionGate
 from systems.chat import State
 
+
+
+def reopen_microphone(source) -> None:
+    """The same speech_recognition Microphone with a new PortAudio and stream, which finds the device anew."""
+    old_stream, old_audio = getattr(source, "stream", None), getattr(source, "audio", None)
+    for closing in (getattr(old_stream, "close", None), getattr(old_audio, "terminate", None)):
+        if closing is not None:
+            try:
+                closing()
+            except Exception:   # a stream whose device has gone may not close cleanly
+                noted("hearing.reopen_microphone")
+    audio = source.pyaudio_module.PyAudio()
+    try:
+        raw = audio.open(input_device_index=source.device_index, channels=1, format=source.format,
+                         rate=source.SAMPLE_RATE, frames_per_buffer=source.CHUNK, input=True)
+    except Exception:
+        audio.terminate()
+        raise
+    source.audio, source.stream = audio, sr.Microphone.MicrophoneStream(raw)
 
 class HearingPart:
     def _heard_speech_start(self):
@@ -122,6 +142,30 @@ class HearingPart:
         )
         logger.info("Microphone energy threshold: {:.0f}", self.rec.energy_threshold)
 
+    def _microphone_back(self, source, exc, tries: int = 5, wait: float = 1.0) -> bool:
+        """The microphone opened again after its stream failed under him, PortAudio's error: Windows moved a USB
+        microphone to another port ("Unanticipated host error"), and his face used to end with it (the Windows test,
+        2026-12-25). False when it isn't that, or it won't open again: then he restarts as before."""
+        code = getattr(exc, "errno", None)
+        if not isinstance(code, int) or not -10000 <= code <= -9970 or self.stop_event.is_set():
+            return False
+        logger.warning("MIC stream failed ({}); opening the default microphone again", code)
+        for attempt in range(1, tries + 1):
+            if self.stop_event.wait(wait):
+                return False
+            try:
+                reopen_microphone(source)
+            except Exception:
+                noted("hearing._microphone_back")
+                continue
+            self._mic_capture_suspended = False
+            endpointer = getattr(self, "_endpointer", None)
+            if endpointer is not None:
+                endpointer.reset()
+            logger.info("MIC opened again (try {})", attempt)
+            return True
+        return False
+
     def _microphone_stream(self, source):
         stream = getattr(source, "stream", None)
         raw = getattr(stream, "pyaudio_stream", None)
@@ -174,7 +218,11 @@ class HearingPart:
             if typed is not None:
                 self._suspend_microphone_capture(source)  # as after a phrase: nothing buffers while he answers
                 return typed
-        self._resume_microphone_capture(source)
+        try:
+            self._resume_microphone_capture(source)
+        except OSError as exc:
+            if not self._microphone_back(source, exc):
+                raise
         if show:
             self.state = State.LISTENING
         self._woken = False
@@ -220,6 +268,10 @@ class HearingPart:
             heard = True
         except sr.WaitTimeoutError:
             return None
+        except OSError as exc:
+            if self._microphone_back(source, exc):
+                return None   # nothing heard this time; he listens again on the microphone opened anew
+            raise
         finally:
             # Pause before Whisper inference starts. This also covers failed
             # transcription, rejected wakes, and model approval turns. When

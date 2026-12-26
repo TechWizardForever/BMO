@@ -1192,7 +1192,15 @@ def _enter_standby(service: SupervisorService) -> None:
         _unload_active_model_for_standby(service)
         return
     service.standby_unload_at = time.monotonic() + minutes * 60
-    LOG.info("Standby: keeping the brain loaded for %.0f minutes", minutes)
+    try:   # the Windows test (2026-12-25) logged it kept when no brain had loaded
+        loaded = service._loaded_ollama_models()
+    except Exception:
+        noted("supervisor._enter_standby")
+        loaded = None
+    if loaded == []:
+        LOG.info("Standby: no brain loaded to keep")
+    else:
+        LOG.info("Standby: keeping the brain loaded for %.0f minutes", minutes)
 
 
 def _watching_something(service: SupervisorService) -> bool:
@@ -1364,16 +1372,17 @@ def _first_boot_open() -> bool:
         return False
 
 
-def run_supervised(command: list[str], *, standby: bool = False) -> int:
+def run_supervised(command: list[str], *, standby: bool = False, awake: bool = False) -> int:
     """Run the permanent Supervisor and optionally wait in Hey-Bemo standby.
 
     In appliance mode (standby=True), the Supervisor and a tiny wake listener are
     the only Bemo components started at login.  A bare "Hey Bemo" launches the
     full UI/conversation process.  A deliberate full-Bemo shutdown returns here
-    rather than terminating the Supervisor.
+    rather than terminating the Supervisor.  awake=True with standby starts the
+    full process at once too (Windows starts every Supervisor that way).
     """
     _configure_logging()
-    if _hand_over_to_running_supervisor(standby=standby):
+    if _hand_over_to_running_supervisor(standby=standby and not awake):
         return 0
     try:
         from systems.autostart import AutostartManager
@@ -1503,12 +1512,12 @@ def run_supervised(command: list[str], *, standby: bool = False) -> int:
     except Exception:
         LOG.exception("Could not start the weather alerts")
 
-    if not standby:
-        service.request_start_bemo("startup")
-    elif _first_boot_open():
+    reason = _start_reason(standby, awake, _first_boot_open)
+    if reason == "first_boot":
         # Installer plan I2: the first boot is spoken, so BMO starts without waiting for "Hey BMO".
         LOG.info("First boot is not finished; starting BMO without the wake phrase.")
-        service.request_start_bemo("first_boot")
+    if reason:
+        service.request_start_bemo(reason)
 
     restarts = 0
     child_started = time.monotonic()
@@ -1635,6 +1644,13 @@ def run_supervised(command: list[str], *, standby: bool = False) -> int:
     return exit_code
 
 
+def _start_reason(standby: bool, awake: bool, first_boot_open) -> str | None:
+    """Why BMO's full process starts as the Supervisor comes up, or None to wait for "Hey BMO"."""
+    if not standby or awake:
+        return "startup"
+    return "first_boot" if first_boot_open() else None
+
+
 def _start_engine() -> None:
     """BMO's engine layer (systems/engine.py) on config.ENGINE_HOST, before anything asks a brain for something."""
     if not getattr(config, "ENGINE_READY", False):
@@ -1720,6 +1736,11 @@ def main() -> int:
         action="store_true",
         help="start only Supervisor + Hey-Bemo wake listener until the wake phrase is heard",
     )
+    run.add_argument(
+        "--awake",
+        action="store_true",
+        help="with --standby: the full process starts at once too, and the wake listener waits for its exit",
+    )
     run.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.cmd == "run":
@@ -1728,7 +1749,7 @@ def main() -> int:
             command = command[1:]
         if not command:
             command = [sys.executable, "__init__.py"]
-        return run_supervised(command, standby=bool(args.standby))
+        return run_supervised(command, standby=bool(args.standby), awake=bool(args.awake))
     return 2
 
 

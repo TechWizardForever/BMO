@@ -12,6 +12,7 @@ ENUM_CURRENT_SETTINGS = -1
 IDENTITY = "1,0,0,0,1,0,0,0,1"
 PER_MONITOR_AWARE_V2 = -4   # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
 SPI_GETWORKAREA = 0x0030
+WS_OVERLAPPEDWINDOW = 0x00CF0000
 
 
 class DEVMODEW(ctypes.Structure):
@@ -105,13 +106,30 @@ def work_area(user32=None) -> tuple[int, int] | None:
     return area.right - area.left, area.bottom - area.top
 
 
+def frame(dpi: int, user32=None) -> tuple[int, int]:
+    """What Windows puts around a resizable window's inside at that DPI, its borders and title bar: (width, height)."""
+    user32 = _user32(user32)
+    if user32 is None:
+        return 0, 0
+    rect = wintypes.RECT(0, 0, 0, 0)
+    try:
+        if not user32.AdjustWindowRectExForDpi(ctypes.byref(rect), WS_OVERLAPPEDWINDOW, False, 0, dpi):
+            return 0, 0
+    except AttributeError:   # Windows 10 before 1607
+        return 0, 0
+    return rect.right - rect.left, rect.bottom - rect.top
+
+
 def window_size(size, user32=None) -> tuple[int, int]:
-    """A window made for a screen at 100%, sized for Windows' scale and kept inside the screen; as it is elsewhere."""
+    """A window made for a screen at 100%, sized for Windows' scale and kept inside the screen with its borders and
+    title bar (the Windows test, 2026-12-25: at 125% and 150% the Frame Editor's bottom went under the taskbar, those
+    left out); as it is elsewhere."""
     factor = scale(user32)
     width, height = round(size[0] * factor), round(size[1] * factor)
     area = work_area(user32)
     if area:
-        width, height = min(width, area[0]), min(height, area[1])
+        around = frame(round(96 * factor), user32)
+        width, height = min(width, area[0] - around[0]), min(height, area[1] - around[1])
     return width, height
 
 

@@ -146,7 +146,7 @@ class AnswerTests(unittest.TestCase):
         self.assertIn('if tag == "MODEL_APPROVAL" and answer in {"yeah", "yep", "yup", "sure", "okay", "ok", "go ahead",',
                       body)
         # Everything else still needs "Hey BMO, yes".
-        self.assertIn('if not woke and tag != "MODEL_APPROVAL":', body)
+        self.assertIn('if not woke and tag not in {"MODEL_APPROVAL", "WEATHER_LOCATION"}:', body)   # the weather town too (2026-12-25)
 
 
 class SplitTests(unittest.TestCase):

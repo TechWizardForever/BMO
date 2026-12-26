@@ -290,7 +290,7 @@ class LiteEdition(unittest.TestCase):
         self.assertLessEqual(limit + 1024, 8192)  # the chat and a whole answer always fit (the owner's rule)
         # BMO's own personality and Main's rules, less what Lite hasn't got (2026-12-23: Bolt kept them all)
         self.assertEqual(out[4], "True True False False False")
-        self.assertEqual(out[5], "{'ctx': 8192, 'pictures': False, 'min_available_gib': 8.0, 'label': \"Lite's brain\", "
+        self.assertEqual(out[5], "{'ctx': 8192, 'pictures': False, 'min_available_gib': 7.0, 'label': \"Lite's brain\", "
                                  "'request': {'chat_template_kwargs': {'enable_thinking': False}}}")
         # thinking off, its picture reader left out, and 8 GB free to load (the owner: 16 GB for the PC, 8 free is enough)
 

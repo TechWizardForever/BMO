@@ -98,6 +98,29 @@ def see_through(root) -> tuple[str, object]:
     return "none", None
 
 
+GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = -20, 0x00000080, 0x08000000
+
+
+def never_takes_the_keyboard(root, user32=None) -> bool:
+    """On Windows, the pet's window never becomes the one typing goes to: it came up over an app BMO had just opened
+    and took its keyboard (the Windows test, 2026-12-25). Clicks and drags still reach it. Before it's first shown."""
+    if user32 is None:
+        if not sys.platform.startswith("win"):
+            return False
+        user32 = ctypes.windll.user32
+    root.withdraw()
+    root.update_idletasks()
+    window = user32.GetParent(root.winfo_id()) or root.winfo_id()
+    style = user32.GetWindowLongW(window, GWL_EXSTYLE)
+    user32.SetWindowLongW(window, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+    in_front = user32.GetForegroundWindow()
+    root.deiconify()
+    root.update_idletasks()
+    if in_front and user32.GetForegroundWindow() == window:   # shown as the active one anyway: handed back
+        user32.SetForegroundWindow(in_front)
+    return True
+
+
 def bring_up(title: str) -> bool:
     """BMO's own window to the front (and out of the taskbar); False when it isn't found."""
     if sys.platform.startswith("win"):
